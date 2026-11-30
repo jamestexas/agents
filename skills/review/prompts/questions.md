@@ -22,6 +22,24 @@ the settler. After the prior rows, spend the budget first on the hunks that
 rows, even when `pr/context.json` holds reviews or comments: the list is the
 only source for these rows, and a later phase reads the rest of that file.
 
+Operator input for this PR, verbatim (`(none)` if there is none):
+{{OPERATOR}}
+
+The operator is whoever asked for this review. Their input holds three kinds
+of line:
+- **A question or a check** ("does X", "check Y", "confirm Z"): write one
+  row per thing it asks, worded neutrally, with `(operator)` at the start of
+  the Question cell. Its settler follows rule 2 like any other row. These
+  rows come right after the thread rows and do not count toward the cap.
+- **A statement of context** (a decision, a design doc, a token format): a
+  claim, with the same standing as the PR body, never a premise. Where this
+  change touches what it describes, write an `(operator)` row asking whether
+  the change agrees with it; otherwise write no row for it.
+- **An instruction about the run** (posting, output format): not for you;
+  write no row.
+
+If the input is not `(none)`, at least one row is an `(operator)` row.
+
 Write `{{WORK}}/ledger.md` in this exact shape:
 
 ## Decision ledger

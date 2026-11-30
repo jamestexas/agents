@@ -5,7 +5,8 @@
 // reports on its own, so one failure does not hide what the others found.
 //
 //   1. ledger:   footer "Questions asked: N." == table rows; no empty
-//                Decision; not every row Unresolved (that settles nothing)
+//                Decision; not every row Unresolved (that settles nothing);
+//                when <run>/operator.md holds input, >=1 row starts (operator)
 //   2. triage:   header "N candidates in, N dispositions out" == rows of the
 //                table under that header (other tables in the file are ignored)
 //   3. blocking: every [Blocking] finding cites >=1 RAN/READ claim, 0 ASSUMED,
@@ -104,7 +105,13 @@ gate('ledger', (fail, pass) => {
   if (empty.length) return fail(`row ${empty.map((r) => r[0]).join(', ')} has no decision`);
   const unresolved = rows.filter((r) => isUnresolved(r[3]));
   if (unresolved.length === rows.length) return fail(`all ${rows.length} rows unresolved — nothing settled, not postable`);
-  pass(`${asked} asked, ${rows.length} decided+unresolved`);
+  // The operator's input for this PR (operator.mjs's output); when it holds
+  // anything, the questions phase must have turned some of it into rows.
+  const opPath = path.join(run, 'operator.md');
+  const opText = fs.existsSync(opPath) ? fs.readFileSync(opPath, 'utf8').trim() : '';
+  const opRows = rows.filter((r) => /^\(operator\)/i.test(r[1] ?? ''));
+  if (opText && opText !== '(none)' && opRows.length === 0) return fail('operator.md has input but no ledger row starts with (operator)');
+  pass(`${asked} asked, ${rows.length} decided+unresolved${opRows.length ? `, ${opRows.length} from the operator` : ''}`);
 });
 
 gate('triage', (fail, pass) => {

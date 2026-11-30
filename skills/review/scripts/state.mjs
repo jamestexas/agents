@@ -175,7 +175,7 @@ const startOver = ({ dirs = false } = {}) => {
     if (!prior) { try { prior = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { prior = {}; } }
   }
   if (members.length === 0) return;
-  if (dirs) for (const d of ['evidence', 'work', 'recheck', 'evidence.log', 'evidence.exit']) if (fs.existsSync(path.join(run, d))) members.push(d);
+  if (dirs) for (const d of ['evidence', 'work', 'recheck', 'evidence.log', 'evidence.exit', 'operator.md']) if (fs.existsSync(path.join(run, d))) members.push(d);
   // The note sits outside the run directory, so it goes in under its own -C.
   const hud = process.env.HUD_ROOT || path.join(os.homedir(), 'hud');
   const note = dirs && typeof prior?.note === 'string' && !path.isAbsolute(prior.note) && fs.existsSync(path.join(hud, prior.note))
