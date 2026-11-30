@@ -88,3 +88,28 @@ test('await.mjs exits 3 at --max and names what is missing', () => {
   assert.equal(r.status, 3);
   assert.match(r.stdout, /still waiting after 1s for: never; run await.mjs again/);
 });
+
+test('await.mjs --budget caps the wait across calls and exits 4, then starts fresh', () => {
+  const dir = newRun();
+  fs.mkdirSync(dir, { recursive: true });
+  const call = (...a) => spawnSync(process.execPath, [awaitJs, dir, 'never', ...a], { encoding: 'utf8' });
+  // first call records the start and runs out its --max before the budget
+  assert.equal(call('--max', '1', '--budget', '3').status, 3);
+  assert.ok(fs.readdirSync(path.join(dir, '.await')).length === 1, 'the budget start is recorded');
+  // the next call counts from that recorded start, so it gives up
+  const spent = call('--max', '5', '--budget', '2');
+  assert.equal(spent.status, 4);
+  assert.match(spent.stdout, /gave up after \d+s \(budget 2s\) waiting for: never/);
+  assert.equal(fs.readdirSync(path.join(dir, '.await')).length, 0, 'exit 4 clears the record');
+  // a re-dispatched phase gets a fresh budget
+  assert.equal(call('--max', '1', '--budget', '60').status, 3);
+});
+
+test('await.mjs --budget clears its record on success', () => {
+  const dir = newRun();
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'done'), '');
+  const r = spawnSync(process.execPath, [awaitJs, dir, 'done', '--budget', '60'], { encoding: 'utf8' });
+  assert.equal(r.status, 0);
+  assert.equal(fs.readdirSync(path.join(dir, '.await')).length, 0);
+});
