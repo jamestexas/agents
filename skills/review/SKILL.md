@@ -32,6 +32,22 @@ You cannot ask the operator anything; where a step would ask, it says what
 to do instead. Your final message is the hand-over, the only thing the
 operator sees (format under Phase 6).
 
+**Never end your turn before the hand-over.** The harness may run this fork
+in the foreground, and then your turn ending is the run ending: a background
+task's notification will never resume you. Whenever you need to wait (the
+evidence script, the sub-agents of a phase, the explain pass), wait with a
+foreground call to `await.mjs`, which blocks until the files exist and
+touches `<run>/heartbeat` while it does:
+
+```bash
+node ~/.claude/skills/review/scripts/await.mjs <run> <file> [<file> ...]   # exit 0: ready; exit 3: call it again
+```
+
+Each call returns within 9 minutes, under the Bash tool's ceiling; on exit 3,
+call it again. Wait on the file the work leaves (`evidence.exit`,
+`work/ledger.md`, a reader's decision file, `explain.md` beside the note),
+not on the sub-agent's reply.
+
 **First, check you can dispatch.** The phases need the Agent tool. If you
 do not have it, stop before phase 1 and make your whole hand-over: "Cannot
 run /review: this agent has no Agent tool, so the phases cannot be
@@ -101,14 +117,21 @@ else `inbox`.
 ```bash
 SKILL=~/.claude/skills/review
 node $SKILL/scripts/state.mjs <run> init --pending pr=<owner/repo#N> mode=<light|default|deep|fast>
-bash $SKILL/scripts/review-evidence.sh --pr <owner/repo#N> --repo-dir <local clone> --out <run>
+rm -f <run>/evidence.exit
+# in the background (run_in_background):
+bash $SKILL/scripts/review-evidence.sh --pr <owner/repo#N> --repo-dir <local clone> --out <run> > <run>/evidence.log 2>&1; echo $? > <run>/evidence.exit
+# then in the foreground, again on exit 3:
+node $SKILL/scripts/await.mjs <run> evidence.exit
 jq -r '.probes[] | "\(.status)\t\(.name)"' <run>/evidence/manifest.json
 ```
 
 Run the evidence script in the background (the Bash tool's
 `run_in_background`), not as a foreground call: a foreground call is killed
 at its 10-minute ceiling, and on a large change the builds and tests alone
-can pass that. Each probe carries its own time limit (pack `timeout:`, else
+can pass that. Then wait for `evidence.exit` with `await.mjs` in the
+foreground; never end the turn to wait for the background task's
+notification. A non-zero `evidence.exit` means the script died; read
+`evidence.log` and fail the run. Each probe carries its own time limit (pack `timeout:`, else
 `REVIEW_PROBE_TIMEOUT`, else 300s); a probe killed at its limit is recorded
 UNAVAILABLE with reason `timeout: ...`, so it becomes a ledger question
 instead of taking every later probe with it.
@@ -177,6 +200,11 @@ the background; evidence runs against one clone are safe in parallel (each
 fetches into its own `refs/review/<N>` and `refs/review-base/<N>`). Then
 drive each run through its phases; the sub-agents of different PRs may run
 concurrently, but never share a prompt.
+
+Each PR's waits go through `await.mjs` like a single run's. Several
+`/review` invocations at once (one PR each) are also safe: each owns one run
+directory, and one that finds an open run there takes it over only once that
+run has been quiet for the stale limit (see Run state).
 
 With no PR argument and a request for "my queue", build the list first
 (`zen_inbox` when the zen MCP is connected, else `gh search prs
@@ -457,7 +485,7 @@ node $SKILL/scripts/state.mjs <run> output teach
 node $SKILL/scripts/render.mjs <run> --title "PR N — <title>" --out <notes path>
 node $SKILL/scripts/check.mjs <run>
 node $SKILL/scripts/state.mjs <run> finish note=<notes path relative to $HUD_ROOT>
-# wait for the explain pass, then join (no model)
+node $SKILL/scripts/await.mjs <run> <PR folder>/explain.md   # the explain pass; again on exit 3
 node $SKILL/scripts/focus-map.mjs <PR folder> --run <run>   # also removes the PR worktree
 ```
 
@@ -533,6 +561,16 @@ Use SessionEnd only, never Stop: Stop fires at the end of every turn and
 would abandon live runs. Without the hook the HUD still shows a dead
 owner's run as `abandoned` and a quiet one as `stale`, but nothing records
 it.
+
+The hook cannot help when the run's orchestrator was a fork that ended
+while its session lives on, and forks of one session share its session id
+and pid, so the owner alone cannot tell such a run from a live one. Quiet
+time can: every `state.mjs` op appends an event and `await.mjs` touches
+`<run>/heartbeat` while it waits, so a live orchestrator is never quiet for
+long. `init --pending` abandons an open run with no event and no heartbeat
+for `REVIEW_STALE_MINUTES` (default 20), with reason `stale: no activity for
+Nm`, and the new run takes the directory. A younger open run is still
+refused.
 
 ## Phase 7 — Post (`--post` only)
 

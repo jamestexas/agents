@@ -164,7 +164,7 @@ const startOver = ({ dirs = false } = {}) => {
   const events = readEvents();
   let prior = events.length > 0 ? fold(events) : null;
   if (prior && prior.ended == null) {
-    console.error(`state.mjs ${op}: ${run} holds a run still open at ${prior.phase}; finish it, or \`state.mjs ${run} abandon\` it if its session is gone`);
+    console.error(`state.mjs ${op}: ${run} holds a run still open at ${prior.phase}, last active ${Math.round(idleMs(events) / 60_000)}m ago; init --pending takes it over once quiet for ${STALE_MS / 60_000}m, or \`state.mjs ${run} abandon\` it now if its orchestrator is gone`);
     process.exit(1);
   }
   const members = [];
@@ -175,7 +175,7 @@ const startOver = ({ dirs = false } = {}) => {
     if (!prior) { try { prior = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { prior = {}; } }
   }
   if (members.length === 0) return;
-  if (dirs) for (const d of ['evidence', 'work', 'recheck', 'evidence.log']) if (fs.existsSync(path.join(run, d))) members.push(d);
+  if (dirs) for (const d of ['evidence', 'work', 'recheck', 'evidence.log', 'evidence.exit']) if (fs.existsSync(path.join(run, d))) members.push(d);
   // The note sits outside the run directory, so it goes in under its own -C.
   const hud = process.env.HUD_ROOT || path.join(os.homedir(), 'hud');
   const note = dirs && typeof prior?.note === 'string' && !path.isAbsolute(prior.note) && fs.existsSync(path.join(hud, prior.note))
@@ -196,6 +196,31 @@ const startOver = ({ dirs = false } = {}) => {
   for (const m of members) fs.rmSync(path.join(run, m), { recursive: true, force: true });
   const line = { archive, started: prior?.started ?? null, ended: prior?.ended ?? null, mode: prior?.mode ?? null, verdict: prior?.verdict ?? null, head: prior?.head ?? null, posted: prior?.posted ?? null };
   fs.appendFileSync(path.join(run, RUNS, 'history.jsonl'), `${JSON.stringify(line)}\n`);
+};
+// An orchestrator shows its run is alive by writing: every op here appends an
+// event, and await.mjs touches <run>/heartbeat while it waits. The recorded
+// owner cannot tell a dead run from a live one when both are forks of one
+// session (same session id, same pid), but quiet time can. init --pending
+// abandons an open run quiet for REVIEW_STALE_MINUTES (default 20), so the
+// next /review takes the directory over instead of standing down.
+const STALE_MS = (Number(process.env.REVIEW_STALE_MINUTES) || 20) * 60_000;
+const idleMs = (events) => {
+  const hb = path.join(run, 'heartbeat');
+  const last = Math.max(Date.parse(events.at(-1)?.at) || 0, fs.existsSync(hb) ? fs.statSync(hb).mtimeMs : 0);
+  return Date.now() - last;
+};
+const takeOverStale = () => {
+  const events = readEvents();
+  if (events.length === 0) return;
+  const s = fold(events);
+  if (s.ended != null) return;
+  const idle = idleMs(events);
+  if (idle < STALE_MS) return;
+  const reason = `stale: no activity for ${Math.round(idle / 60_000)}m`;
+  transition(s, 'abandoned');
+  append('abandon', { reason });
+  removeRunWorktree(run);
+  console.error(`state.mjs init: ${run} held a run open at ${s.phase}; ${reason}, so it is abandoned and this run takes over`);
 };
 const priorEnded = () => { const es = readEvents(); return es.length > 0 && fold(es).ended != null; };
 
@@ -230,6 +255,7 @@ const ops = {
       fs.mkdirSync(run, { recursive: true });
       const o = owner();
       const data = { repo: m[1], pr: Number(m[2]), mode, ...(o ? { owner: o } : {}) };
+      takeOverStale();
       if (!(fresh && priorEnded()) && replayed('init-pending', data)) return;
       startOver({ dirs: true });
       append('init-pending', data);
