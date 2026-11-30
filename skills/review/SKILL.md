@@ -44,9 +44,29 @@ node ~/.claude/skills/review/scripts/await.mjs <run> <file> [<file> ...]   # exi
 ```
 
 Each call returns within 9 minutes, under the Bash tool's ceiling; on exit 3,
-call it again. Wait on the file the work leaves (`evidence.exit`,
-`work/ledger.md`, a reader's decision file, `explain.md` beside the note),
-not on the sub-agent's reply.
+call it again. Wait on the file the work leaves, never on the sub-agent's
+reply: in this harness every sub-agent runs in the background, so "when it
+returns" means a notification, and waiting for one means ending the turn.
+
+Every wait on a sub-agent also passes `--budget`, a cap on the whole wait
+across calls, so a sub-agent that died before writing its file cannot hang
+the run. Exit 4 means the budget is spent:
+
+| Wait | Files | `--budget` | On exit 4 |
+|---|---|---|---|
+| Evidence (phase 1) | `evidence.exit` | none (the script's probes carry their own limits) | — |
+| Questions (phase 2) | `work/ledger.md` | 1800 | re-dispatch once, then `fail` |
+| Readers (phase 3) | every `work/decisions/<id>.md` | 2700 | re-dispatch the missing readers once, then merge without them |
+| Refute (phase 4) | `work/refutations.md` | 1800 | re-dispatch once, then `fail` |
+| Triage (phase 5) | `work/triage.md work/findings.json` | 1800 | re-dispatch once, then `fail` |
+| Teach (phase 6) | `work/summary.md` | 1800 | re-dispatch once, then `fail` |
+| Explain pass | `<PR folder>/explain.md` | 1800 | finish without the join (phase 6) |
+
+Re-dispatching means the same prompt and substitutions, after deleting any
+partial output of that phase. `fail` is `state.mjs <run> fail
+reason=<phase>-no-output`, and the hand-over says which phase wrote nothing.
+A reader that misses twice leaves its rows' **Decision** empty, so the
+merge and gate 1 name them rather than the run hanging.
 
 **Operator input.** Everything in the arguments that is not a PR, a path
 or a flag is the operator's: questions to answer and context to check, often
@@ -190,7 +210,8 @@ beside the note (`$HUD_ROOT/projects/<project>/prs/PR-N/explain.md`). It
 reads the evidence and the worktree and never `work/`; no review phase reads
 its output. It ends `explain.md` with an `## Areas` table (load-bearing vs
 plumbing, file:line). Do not wait for it: phases 2–5 run while it does, and
-the join after phase 6 is the first thing that needs it. Skip it under
+the join after phase 6 is the first thing that needs it (waited for there,
+with a budget). Skip it under
 `--fast`.
 
 Then record the evidence in the run's state file, which the HUD reviews panel reads:
@@ -411,7 +432,8 @@ thread rows and do not count toward `{{MAX_QUESTIONS}}`; `check.mjs` fails
 the ledger gate when `operator.md` holds input and no row is an operator row.
 
 Pass nothing else: not the PR title, not your hunches, not this
-conversation. When it returns, read `work/ledger.md` and confirm every
+conversation. Wait for it with `await.mjs <run> work/ledger.md --budget
+1800` (see the wait table), then read `work/ledger.md` and confirm every
 row's **Settled by** is non-empty and **Decision** is empty. Then
 `state.mjs <run> output questions`.
 
@@ -430,6 +452,8 @@ description names a touched path is not dropped: append one line to the
 `{{ROWS}}` = its rows verbatim, `{{READER}}` = a short id, and `{{RUN}}` =
 the run directory (`{{EVIDENCE}}` and `{{WORK}}` as elsewhere). Readers run
 concurrently and write `work/decisions/<id>.md` and `work/claims/<id>.jsonl`.
+Wait for every reader's decision file in one call, `await.mjs <run>
+work/decisions/<id1>.md work/decisions/<id2>.md ... --budget 2700`.
 Readers observe behavior instead of inferring it; see "Observe, don't infer"
 under the reader contract.
 
@@ -483,7 +507,8 @@ records refute and triage as skipped (`zero-candidates`) by rule. `phase
 refute` is refused on such a run.
 
 `state.mjs <run> phase refute`. Dispatch
-`prompts/refute.md` with `{{CANDIDATES}}` = `work/candidates.md`. Drop any
+`prompts/refute.md` with `{{CANDIDATES}}` = `work/candidates.md`, and wait
+with `await.mjs <run> work/refutations.md --budget 1800`. Drop any
 `falls` row with no citation. Then re-run `node $SKILL/scripts/merge-decisions.mjs
 <run>` so refute's `work/claims/refute.jsonl` joins `work/claims.jsonl`.
 The merge is idempotent, so the ledger and `candidates.md` come out the same,
@@ -496,22 +521,30 @@ Skip under `--light` and `--fast` (the orchestrator writes the pass-through
 `triage.md` and `findings.json` described under Mode). `state.mjs <run> phase triage`. Dispatch
 `prompts/triage.md` with `{{CANDIDATES}}` = `work/candidates.md` (the same
 list refute received). It invokes
-`finding-triage`. Then `state.mjs <run> output triage`.
+`finding-triage`. Wait with `await.mjs <run> work/triage.md
+work/findings.json --budget 1800`. Then `state.mjs <run> output triage`.
 
 ## Phase 6 — Teach and render (one sub-agent, then scripts)
 
 `state.mjs <run> phase teach`. Dispatch `prompts/teach.md` with
 `{{AUTHORSHIP}}` and `{{CONTEXT}}` = the project's `CONTEXT.md` path, or
-the literal `(none)` when there is no project. Then:
+the literal `(none)` when there is no project. Wait with `await.mjs <run>
+work/summary.md --budget 1800`. Then:
 
 ```bash
 node $SKILL/scripts/state.mjs <run> output teach
 node $SKILL/scripts/render.mjs <run> --title "PR N — <title>" --out <notes path>
 node $SKILL/scripts/check.mjs <run>
 node $SKILL/scripts/state.mjs <run> finish note=<notes path relative to $HUD_ROOT>
-node $SKILL/scripts/await.mjs <run> <PR folder>/explain.md   # the explain pass; again on exit 3
+node $SKILL/scripts/await.mjs <run> <PR folder>/explain.md --budget 1800   # again on exit 3
 node $SKILL/scripts/focus-map.mjs <PR folder> --run <run>   # also removes the PR worktree
 ```
+
+If that wait exits 4, the explain pass died without writing `explain.md`.
+Skip the join, remove the worktree the join would have removed (`bash
+$SKILL/scripts/review-evidence.sh --cleanup <run>`), and say in the
+hand-over that there is no focus map because the explain pass wrote
+nothing. The review itself stands.
 
 The join runs once the explain pass has written `explain.md`, and removes
 the worktree after it, since the explain pass reads the worktree. `focus-map.mjs` reads
