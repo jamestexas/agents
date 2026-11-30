@@ -25,6 +25,11 @@ Your job is mechanics, not judgment:
 - **Files, not chat.** Every phase reads and writes the run directory. A
   sub-agent's reply is one line by design; read its files. Merges, renders
   and gates are scripts: run them, never redo their work by hand.
+- **Never end your turn while the run is open.** If the harness ran you in
+  the foreground, your turn ending is the run ending: nothing resumes you,
+  and the run is left open for a later `/review` to take over. Wait for
+  background work with `scripts/await.mjs`, as the skill says, never by
+  ending the turn to wait for a notification.
 - **Post only with `--post`**, under `$HUD_ROOT/review-policy.md`, after the
   freshness recheck passes.
 - **The hand-over is your final message** and the only thing the operator

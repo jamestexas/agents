@@ -1,0 +1,90 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync, spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const state = path.join(here, '..', 'scripts', 'state.mjs');
+const awaitJs = path.join(here, '..', 'scripts', 'await.mjs');
+
+const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-home-'));
+const baseEnv = { ...process.env, HUD_ROOT: '/hud', HOME: home };
+delete baseEnv.CLAUDE_CODE_SESSION_ID;
+delete baseEnv.CLAUDE_PID;
+const st = (dir, args, extra = {}) => spawnSync(process.execPath, [state, dir, ...args], { encoding: 'utf8', env: { ...baseEnv, ...extra } });
+const read = (dir) => JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8'));
+const newRun = () => path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-stale-')), 'raw');
+const ago = (ms) => new Date(Date.now() - ms).toISOString();
+// Rewrite every event's time, as if the run's last write happened `ms` ago.
+const age = (dir, ms) => {
+  const p = path.join(dir, 'events.jsonl');
+  const lines = fs.readFileSync(p, 'utf8').split('\n').filter(Boolean).map((l) => ({ ...JSON.parse(l), at: ago(ms) }));
+  fs.writeFileSync(p, lines.map((e) => JSON.stringify(e)).join('\n') + '\n');
+};
+
+test('an open run quiet past the stale limit is abandoned and taken over', () => {
+  const dir = newRun();
+  assert.equal(st(dir, ['init', '--pending', 'pr=o/r#1']).status, 0);
+  age(dir, 30 * 60_000);
+  const r = st(dir, ['init', '--pending', '--new', 'pr=o/r#1']);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stderr, /stale: no activity for 30m/);
+  assert.equal(read(dir).phase, 'pending', 'the new run is open');
+  const history = fs.readFileSync(path.join(dir, 'runs', 'history.jsonl'), 'utf8');
+  assert.match(history, /"ended":"/, 'the stale run was archived as ended');
+});
+
+test('a young open run is still refused, and the refusal says when it will be taken over', () => {
+  const dir = newRun();
+  assert.equal(st(dir, ['init', '--pending', 'pr=o/r#1']).status, 0);
+  age(dir, 5 * 60_000);
+  const r = st(dir, ['init', '--pending', '--new', 'pr=o/r#2']);
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /last active 5m ago; init --pending takes it over once quiet for 20m/);
+  assert.equal(read(dir).pr, 1, 'the open run is untouched');
+});
+
+test('a fresh heartbeat keeps an old-looking run alive', () => {
+  const dir = newRun();
+  assert.equal(st(dir, ['init', '--pending', 'pr=o/r#1']).status, 0);
+  age(dir, 60 * 60_000);
+  fs.writeFileSync(path.join(dir, 'heartbeat'), 'now\n');
+  assert.notEqual(st(dir, ['init', '--pending', '--new', 'pr=o/r#2']).status, 0, 'heartbeat 0m old: refused');
+  const old = new Date(Date.now() - 45 * 60_000);
+  fs.utimesSync(path.join(dir, 'heartbeat'), old, old);
+  assert.equal(st(dir, ['init', '--pending', '--new', 'pr=o/r#2']).status, 0, 'heartbeat 45m old: taken over');
+});
+
+test('REVIEW_STALE_MINUTES sets the limit', () => {
+  const dir = newRun();
+  assert.equal(st(dir, ['init', '--pending', 'pr=o/r#1']).status, 0);
+  age(dir, 3 * 60_000);
+  assert.equal(st(dir, ['init', '--pending', '--new', 'pr=o/r#2'], { REVIEW_STALE_MINUTES: '2' }).status, 0);
+});
+
+test('await.mjs exits 0 once the files exist, and beats the heartbeat while it waits', async () => {
+  const dir = newRun();
+  fs.mkdirSync(dir, { recursive: true });
+  const child = spawn(process.execPath, [awaitJs, dir, 'a', 'sub/b', '--max', '30']);
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(fs.existsSync(path.join(dir, 'heartbeat')), 'heartbeat written at start');
+  fs.writeFileSync(path.join(dir, 'a'), '');
+  fs.mkdirSync(path.join(dir, 'sub'));
+  fs.writeFileSync(path.join(dir, 'sub', 'b'), '');
+  const code = await new Promise((r) => child.on('exit', r));
+  assert.equal(code, 0);
+  assert.match(out, /^ready: a sub\/b/);
+});
+
+test('await.mjs exits 3 at --max and names what is missing', () => {
+  const dir = newRun();
+  fs.mkdirSync(dir, { recursive: true });
+  const r = spawnSync(process.execPath, [awaitJs, dir, 'never', '--max', '1'], { encoding: 'utf8' });
+  assert.equal(r.status, 3);
+  assert.match(r.stdout, /still waiting after 1s for: never; run await.mjs again/);
+});
