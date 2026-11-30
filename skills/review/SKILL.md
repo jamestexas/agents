@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--post] [--beads]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -47,6 +47,14 @@ Each call returns within 9 minutes, under the Bash tool's ceiling; on exit 3,
 call it again. Wait on the file the work leaves (`evidence.exit`,
 `work/ledger.md`, a reader's decision file, `explain.md` beside the note),
 not on the sub-agent's reply.
+
+**Operator input.** Everything in the arguments that is not a PR, a path
+or a flag is the operator's: questions to answer and context to check, often
+with "per PR" bullets. `--ask-file <path>` adds that file's text to it. Write
+it verbatim to one file before phase 1 (in the scratch or temp directory);
+phase 1 cuts each PR's share out of it with a script, and phase 2 turns that
+share into `(operator)` ledger rows. Never paraphrase it, and never hand it
+to any phase but the questions phase: readers see only the rows' wording.
 
 **First, check you can dispatch.** The phases need the Agent tool. If you
 do not have it, stop before phase 1 and make your whole hand-over: "Cannot
@@ -155,6 +163,17 @@ section. Without it, the same arguments read as a replay
 of the ended run and nothing moves, so the new readers would merge the old
 run's decision files. Leave `--new` off only when repeating a call within
 the same invocation.
+
+Write this PR's share of the operator input, with no model:
+
+```bash
+node $SKILL/scripts/operator.mjs <operator input file> <owner/repo#N> [<other PRs of this invocation> ...] > <run>/operator.md
+```
+
+Pass every other PR of the invocation, so a "per PR" bullet naming one of
+them stays out of this run. In path mode there is no PR to match, so copy
+the whole input. With no operator input, write `(none)` to
+`<run>/operator.md`.
 
 Read the manifest before anything else. Every UNAVAILABLE row becomes a
 ledger question in phase 2. Do not re-fetch what the script fetched.
@@ -359,7 +378,8 @@ early signal, and every other candidate on it is unrefuted.
 
 `state.mjs <run> phase questions`. Dispatch one `general-purpose` agent with
 `prompts/questions.md`, substituting `{{EVIDENCE}}`, `{{WORK}}`,
-`{{MAX_QUESTIONS}}`, `{{THREADS}}` and `{{MODE}}` (the resolved mode). `{{MAX_QUESTIONS}}` is `8` under
+`{{MAX_QUESTIONS}}`, `{{THREADS}}`, `{{OPERATOR}}` (the contents of
+`<run>/operator.md`) and `{{MODE}}` (the resolved mode). `{{MAX_QUESTIONS}}` is `8` under
 `--light`, `14` by default; under `--deep` delete the "Ask at most
 {{MAX_QUESTIONS}} questions;" clause instead, so the count is unbounded. The
 cap is a budget, not a target, and UNAVAILABLE rows count toward it.
@@ -385,6 +405,10 @@ own review would see that. Outside `--deep`, one row always asks whether
 skipping the deep pass is safe (diff fully read, zero code reach, every
 load-bearing claim checked against an artifact); when it settles "no", say
 in the hand-over to rerun with `--deep`.
+
+`{{OPERATOR}}` rows (Question cell starting `(operator)`) come after the
+thread rows and do not count toward `{{MAX_QUESTIONS}}`; `check.mjs` fails
+the ledger gate when `operator.md` holds input and no row is an operator row.
 
 Pass nothing else: not the PR title, not your hunches, not this
 conversation. When it returns, read `work/ledger.md` and confirm every
@@ -530,10 +554,16 @@ append one line to `$HUD_ROOT/log.md`. Stop here unless `--post`.
 **The hand-over** is your final message, and the only part of the run the
 operator sees, so it stands alone. In this order: the verdict and the ledger
 row it turned on; focus.md's "Look here first"; the findings, most severe
-first (tag, title, `file:line`, one line of why); a "Since the last review"
+first (tag, title, `file:line`, one line of why); when `operator.md` holds
+input, an **Operator questions** section with one line per `(operator)` row:
+the question, the row number, and its decision, `Unresolved` said plainly;
+a "Since the last review"
 table on a re-review; the check lines; UNAVAILABLE probes; the paths of
 `review.md`, `explain.md` and `focus.md`; and, after `--post`, the review
-URL. Keep it under about 300 words; the artifacts hold the rest.
+URL. Keep it under about 300 words, plus the operator section; the
+artifacts hold the rest. If the operator input asks for the findings in a
+given shape (say, a table to paste elsewhere), add the findings in that
+shape too.
 
 ## Run state
 
