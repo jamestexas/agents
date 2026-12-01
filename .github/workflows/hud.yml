@@ -1,0 +1,40 @@
+name: HUD tests
+
+on:
+  pull_request:
+    paths:
+      - 'hud/**'
+      - '.github/workflows/hud.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'hud/**'
+      - '.github/workflows/hud.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      # The packaged HUD runs on nodejs-24 (hud/melange.yaml); test on the same.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      # The suite is hermetic: fixture trees under the runner's tmpdir, a
+      # file:// remote and an in-process fake of GCS. Its git fixtures commit,
+      # so they need an identity, and must not inherit a signing config.
+      - name: Run the HUD suite
+        env:
+          GIT_AUTHOR_NAME: hud ci
+          GIT_AUTHOR_EMAIL: hud-ci@example.invalid
+          GIT_COMMITTER_NAME: hud ci
+          GIT_COMMITTER_EMAIL: hud-ci@example.invalid
+        # A quoted glob: Node 24 does not take a directory here.
+        run: node --test 'hud/test/*.test.mjs'

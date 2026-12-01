@@ -41,7 +41,7 @@ HUD_ROOT=~/hud node hud/server.mjs     # then open http://127.0.0.1:4870
 ```
 
 ```bash
-node --test hud/test/                  # hermetic suite; touches no real tree
+node --test 'hud/test/*.test.mjs'     # hermetic suite; touches no real tree
 bash hud/smoke.sh                      # asserts against a real HUD_ROOT
 bash hud/container-smoke.sh            # asserts against the built image; skips if absent
 bash hud/service/install.sh            # optional macOS launchd agent
@@ -81,7 +81,7 @@ is the fastest way to see what this HUD is wired to and what it is not.
 | `hud board validate\|render\|list` | `boards.mjs` — a `hud.board/1` JSON status document under `projects/<p>/boards/`, rendered to the markdown page beside it (mermaid graph + table + provenance) with a history snapshot per changed generation. See [docs/BOARDS.md](docs/BOARDS.md). |
 | `hud index` | `hud-index.mjs` — rebuilds the mache index. |
 | `hud smoke` | `smoke.sh` — the integration gate against the real tree. |
-| `hud test` | `node --test test/` — the hermetic suite. |
+| `hud test` | `node --test 'test/*.test.mjs'` — the hermetic suite. |
 
 Upstream endpoints, the launchd label, and the port the *service* runs on all
 come from `$HUD_ROOT/hud.toml`; `HUD_ROOT`, `HUD_PORT`, `HUD_HOST` and
