@@ -63,7 +63,8 @@ async function doPush({ root, rc }, dryRun) {
   if (!rc.host) return true; // remoteConfig already said why
   const at = new Date().toISOString();
   try {
-    const r = await push({ root, backend: openBackend(rc.url, { auth: rc.auth }), host: rc.host, dryRun });
+    const lockPath = path.join(remoteCacheBase(), `push-${rc.host}.lock`);
+    const r = await push({ root, backend: openBackend(rc.url, { auth: rc.auth }), host: rc.host, dryRun, lockPath });
     if (dryRun) {
       process.stdout.write(`would push ${rc.host}: ${r.put} to send, ${r.unchanged} unchanged, ${r.deleted} to delete\n`);
     } else {

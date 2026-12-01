@@ -250,3 +250,78 @@ test("an expired ADC login names the OAuth error and both fixes", async (t) => {
 test("an unknown auth value is refused", () => {
   assert.throws(() => tokenSource({ auth: "magic" }), /auth must be one of/);
 });
+
+// ------------------------------------------------------------------ retries
+
+/** A fetch that answers with `script` in order (an Error rejects), then delegates. */
+function scripted(script, real) {
+  const calls = [];
+  const fn = async (url, init) => {
+    calls.push(String(url));
+    const step = script.shift();
+    if (step === undefined) return real(url, init);
+    if (step instanceof Error) throw step;
+    return new Response(step.body ?? "", { status: step.status });
+  };
+  fn.calls = calls;
+  return fn;
+}
+
+function netError(code, message) {
+  const err = new TypeError("fetch failed");
+  err.cause = Object.assign(new Error(message), { code });
+  return err;
+}
+
+const noSleep = async () => {};
+
+test("a network error, a 429 and a 503 are retried, and the call then succeeds", async (t) => {
+  const gcs = await fakeGcs(t);
+  const fetch = scripted([netError("ECONNRESET", "socket hang up"), { status: 429 }, { status: 503 }], globalThis.fetch);
+  const backend = openBackend("gs://bkt", { endpoint: gcs.endpoint, token: async () => "tok", fetch, sleep: noSleep });
+  await backend.put("hosts/w/a.md", Buffer.from("x"));
+  assert.equal(fetch.calls.length, 4);
+  assert.equal(gcs.objects.get("bkt/hosts/w/a.md").toString(), "x");
+});
+
+test("a request that keeps failing gives up after `retries` attempts, naming the cause", async (t) => {
+  const always = async () => {
+    throw netError("ETIMEDOUT", "connect timed out");
+  };
+  let n = 0;
+  const fetch = async (...a) => {
+    n++;
+    return always(...a);
+  };
+  const backend = openBackend("gs://bkt", { endpoint: "http://127.0.0.1:1", token: async () => "tok", fetch, sleep: noSleep, retries: 4 });
+  await assert.rejects(backend.get("hosts/w/a.md"), (err) => {
+    assert.match(err.message, /fetch failed/);
+    assert.match(err.message, /ETIMEDOUT/);
+    assert.match(err.message, /connect timed out/);
+    assert.match(err.message, /4 attempts/);
+    return true;
+  });
+  assert.equal(n, 4);
+});
+
+test("other 4xx answers are not retried", async () => {
+  for (const status of [400, 401, 403, 404]) {
+    const fetch = scripted([{ status, body: JSON.stringify({ error: { message: "no" } }) }], async () => {
+      throw new Error("retried");
+    });
+    const backend = openBackend("gs://bkt", { endpoint: "http://x", token: async () => "tok", fetch, sleep: noSleep });
+    await assert.rejects(backend.get("a"), new RegExp(`HTTP ${status}`));
+    assert.equal(fetch.calls.length, 1, `HTTP ${status} was retried`);
+  }
+});
+
+test("retries back off: each wait is longer than the last", async () => {
+  const waits = [];
+  const fetch = scripted([{ status: 500 }, { status: 500 }, { status: 500 }, { status: 500 }], async () => {
+    throw new Error("unused");
+  });
+  const backend = openBackend("gs://bkt", { endpoint: "http://x", token: async () => "tok", fetch, retries: 4, sleep: async (ms) => waits.push(ms) });
+  await assert.rejects(backend.get("a"), /HTTP 500/);
+  assert.equal(waits.length, 3);
+  assert.ok(waits[0] > 0 && waits[1] > waits[0] && waits[2] > waits[1], `waits ${waits}`);
+});

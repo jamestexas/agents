@@ -402,6 +402,20 @@ typed. It re-reads the config every cycle, records every result for
 `status`, and keeps going after a failure. `--once` runs one cycle and exits
 1 if any part failed.
 
+A sync is thousands of requests, so it is built to survive one failing:
+
+- **Each request is retried** on a network error, 408, 429 or 5xx: up to 5
+  attempts in all, with doubling, jittered backoff. Any other 4xx is an
+  answer, not a hiccup, and fails at once. A network error names its cause
+  (`fetch failed (ECONNRESET: socket hang up)`).
+- **A failed pull keeps what it downloaded** as `partial/` in the store's
+  cache, and the next pull reuses every file whose md5 still matches. `current`
+  never points at a partial copy.
+- **One push per host and one pull per store at a time.** A `hud sync` while
+  `hud remote run` is pushing waits for it (up to two minutes), then fails
+  naming the pid that holds the lock. A lock left by a process that has died
+  is taken over.
+
 Two refusals:
 
 - **An empty or missing tree is never pushed.** Deleting the remote copy is the
