@@ -309,6 +309,9 @@ meta slot already shows a size instead of a date for exactly those entries.
 | Key | Type | Read by |
 | --- | --- | --- |
 | `path` | string, `~` expanded | `readStores()` in `server.mjs` |
+| `remote` | string, a host name under `[remote]` | `readStores()`, which reads that host's pulled cache; see [`[remote]`](#remote) |
+
+Name exactly one of the two. A store with both is refused with a warning.
 
 ```toml
 [read.work]
@@ -418,6 +421,57 @@ keys mean:
 
 `HUD_ROOT`, `HUD_PORT`, `HUD_HOST` and `HUD_LABEL` in the environment win over
 this table, everywhere in the HUD.
+
+## `[remote]`
+
+Read by `hud remote`, `hud sync`, `hud pull` and `hud status`, and **never
+served by `/api/config`**. Put it in `hud.local.toml`: the URL names a private
+bucket, which `hud.toml` promises never to hold.
+
+| Key | Type | Effect |
+| --- | --- | --- |
+| `url` | string, `gs://<bucket>[/<path>]` or `file://<dir>` | The remote. Unset means no remote: nothing is pushed and `[read.<name>] remote` stores are ignored with a warning. |
+| `host` | string, one path segment | This machine's prefix. Defaults to the hostname. |
+| `auth` | `auto` (default), `adc`, `metadata` or `gcloud` | Which credential source `gs://` uses. `auto` is the order below; set `metadata` on a machine that syncs unattended, so an expired personal login there cannot stop it. |
+
+```toml
+# hud.local.toml on the workspace
+[remote]
+url  = "gs://<bucket>/hud"
+host = "workspace"
+auth = "metadata"
+
+# hud.local.toml on the laptop
+[remote]
+url  = "gs://<bucket>/hud"
+host = "laptop"
+
+[read.workspace]
+remote = "workspace"
+```
+
+Each machine **pushes only** `<url>/hosts/<host>/` and pulls any other host's
+prefix into its cache (`$HUD_REMOTE_CACHE`, else `$XDG_CACHE_HOME/hud/remote`,
+else `~/.cache/hud/remote`). Write 1:1 carries over: two machines never write
+the same object, so there is nothing to merge. What a push sends is the tree
+walk's own view (dotfiles, `.git`, `.generated` and `_hud` are skipped, and so
+are symlinks and `hud.local.toml`).
+
+A pull builds a complete copy beside the current one and swaps a `current`
+symlink onto it, so the HUD serves the old tree or the new one and never a
+mix. A pull that fails keeps the last good copy, and `hud status` marks the
+store `failed` with the reason. A remote store that has never been pulled is
+`not pulled`, not an empty store.
+
+With `auth = "auto"`, `gs://` uses Google's credential order: application
+default credentials (`authorized_user` only), then the metadata server, then
+`gcloud auth print-access-token`. A credentials file that exists but cannot
+be used is an error, not a reason to fall through to another identity: the
+error names the fix (`gcloud auth application-default login`, or
+`auth = "metadata"`). The
+caller needs `storage.objects.{list,get,create,delete}` on the bucket.
+
+Verbs and their output: [CLI.md](CLI.md#syncing-through-a-remote).
 
 ## `[backup]`
 

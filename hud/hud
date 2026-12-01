@@ -91,6 +91,12 @@
 #                of updated | current | skipped | refused per store, and exits
 #                non-zero only if something was refused. --dry-run uses
 #                ls-remote, so it writes nothing, not even to .git.
+#   remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]
+#                sync through the [remote] bucket: push this tree to
+#                hosts/<host>/, pull other hosts' prefixes into the cache that
+#                [read.<name>] remote = "<host>" stores are read from. sync and
+#                pull call these when [remote] is set; run is the loop a
+#                service keeps going. Details: docs/CLI.md.
 #
 #   install      install the launchd SERVICE, so the HUD runs without you
 #                (service/install.sh). Does NOT put `hud` on your PATH.
@@ -259,7 +265,13 @@ emit("sessions.lectio", table(sources, "sessions").lectio);
 // rejections (absent path, reserved name, not a directory) are decided there,
 // and a warning nobody prints is the same as no warning at all.
 const rs = m.readStores(root);
-for (const st of rs.stores) emit("read.store", st.name + " " + st.path);
+// A remote store is refreshed by `hud remote pull`, not git, so the git loop
+// in `hud pull` never sees it; it is listed separately, pulled or not.
+for (const st of rs.stores) if (!st.remote) emit("read.store", st.name + " " + st.path);
+const rc = m.remoteConfig(cfg);
+if (rc.url) emit("remote.on", "true");
+for (const st of rc.stores) emit("read.remote", st.name + " " + st.host);
+for (const row of m.remoteStoreRows(cfg)) emit("read.remote.row", JSON.stringify(row));
 for (const w of rs.warns) emit("read.warn", w);
 '
 
@@ -273,6 +285,9 @@ BACKUP_PUSH="false" BACKUP_CMD="" BACKUP_ARGV=()
 CONFIG_WARNS=()
 READ_STORES=()
 READ_WARNS=()
+# [remote]: REMOTE_ON when a url is set; READ_REMOTES is "<name> <host>" per
+# [read.<name>] remote store. Both are handled by remote/cli.mjs.
+REMOTE_ON="" READ_REMOTES=() READ_REMOTE_ROWS=()
 
 load_config() {
     [[ -z "$CFG_LOADED" ]] || return 0
@@ -294,6 +309,9 @@ load_config() {
             config.warn) CONFIG_WARNS+=("$value") ;;
             read.store) READ_STORES+=("$value") ;;
             read.warn) READ_WARNS+=("$value") ;;
+            remote.on) REMOTE_ON="$value" ;;
+            read.remote) READ_REMOTES+=("$value") ;;
+            read.remote.row) READ_REMOTE_ROWS+=("$value") ;;
             default.port) CFG_DEFAULT_PORT="$value" ;;
             serve.host) CFG_HOST="$value" ;;
             serve.port) CFG_PORT="$value" ;;
@@ -883,7 +901,13 @@ emit_status_json() {  # port-holder pid, HTTP code, service pid
         stores="$(jq -n --argjson acc "$stores" --arg name "$nm" --arg path "$pth" \
             '$acc + [{name: $name, writable: false, path: $path, status: "ok", reason: null}]')"
     done
+    for entry in ${READ_REMOTE_ROWS[@]+"${READ_REMOTE_ROWS[@]}"}; do
+        stores="$(jq -n --argjson acc "$stores" --argjson r "$entry" \
+            '$acc + [{name: $r.name, writable: false, remote: $r.host, path: null,
+                      status: $r.status, reason: $r.error, pulled_at: $r.at}]')"
+    done
     for entry in ${READ_WARNS[@]+"${READ_WARNS[@]}"}; do
+        [[ "$entry" == *"has not been pulled yet"* ]] && continue
         stores="$(jq -n --argjson acc "$stores" --arg reason "$entry" \
             '$acc + [{name: null, writable: false, path: null, status: "ignored", reason: $reason}]')"
     done
@@ -1001,14 +1025,22 @@ cmd_status() {
 
     # Stores are printed only when there are some, or something was refused:
     # a single-store machine is the common case and does not need a heading.
-    if [[ ${#READ_STORES[@]} -gt 0 || ${#READ_WARNS[@]} -gt 0 ]]; then
+    if [[ ${#READ_STORES[@]} -gt 0 || ${#READ_WARNS[@]} -gt 0 || ${#READ_REMOTE_ROWS[@]} -gt 0 ]]; then
         printf '\nstores\n'
         printf '  %-9s %-10s %s\n' 'local' 'writable' "$HUD_ROOT_R"
         local entry
         for entry in ${READ_STORES[@]+"${READ_STORES[@]}"}; do
             printf '  %-9s %-10s %s\n' "${entry%% *}" 'read-only' "${entry#* }"
         done
+        for entry in ${READ_REMOTE_ROWS[@]+"${READ_REMOTE_ROWS[@]}"}; do
+            jq -r '"  \(.name | . + (" " * ([9 - length, 0] | max))) remote     hosts/\(.host)/ — " +
+                (if .status == "ok" then "pulled ok at \(.at // "an unrecorded time")"
+                 elif .status == "failed" then "last pull FAILED at \(.at): \(.error)"
+                 else "not pulled yet (hud pull)" end)' <<<"$entry"
+        done
         for entry in ${READ_WARNS[@]+"${READ_WARNS[@]}"}; do
+            # A remote store not pulled yet has its own row above.
+            [[ "$entry" == *"has not been pulled yet"* ]] && continue
             printf '  %-9s %-10s %s\n' '!' 'ignored' "$entry"
         done
         printf '\nOnly the writable store is backed up by '"'"'hud sync'"'"'. A read-only store is\n'
@@ -1370,12 +1402,15 @@ Nothing was staged."
         if [[ -n "$push" ]]; then
             printf 'nothing to sync — %s is clean and in sync with %s/%s\n' \
                 "$HUD_ROOT_R" "$BACKUP_REMOTE" "$BACKUP_BRANCH"
-        elif [[ -n "$BACKUP_CMD" ]]; then
+        elif [[ -n "$BACKUP_CMD" || -n "$REMOTE_ON" ]]; then
             printf 'nothing to commit — %s is clean\n' "$HUD_ROOT_R"
         else
             printf 'nothing to sync — %s is clean, and local-only (no [backup] configured)\n' \
                 "$HUD_ROOT_R"
         fi
+        # Like the command below, a clean tree still pushes: the last push may
+        # have failed, and the remote copy is compared file by file anyway.
+        [[ -z "$REMOTE_ON" ]] || run_remote_push "$dry" || exit 1
         [[ -n "$BACKUP_CMD" ]] || return 0
         # A clean tree still runs the command: the last one may have failed,
         # and a retry that waited for a new note would wait indefinitely.
@@ -1415,7 +1450,11 @@ Nothing was staged."
         if [[ -n "$BACKUP_CMD" ]]; then
             printf '\nwould run: %s\n  in %s, with HUD_ROOT set\n' "$(backup_argv_text)" "$HUD_ROOT_R"
         fi
-        if [[ -z "$push" && -z "$BACKUP_CMD" ]]; then
+        if [[ -n "$REMOTE_ON" ]]; then
+            printf '\n'
+            run_remote_push yes || true
+        fi
+        if [[ -z "$push" && -z "$BACKUP_CMD" && -z "$REMOTE_ON" ]]; then
             printf '\nwould copy nowhere: the tree is local-only (no [backup] configured)\n'
         fi
         printf '\nGitignored paths are never staged, so nothing under .generated/ and\n'
@@ -1448,9 +1487,19 @@ Nothing was staged."
 
     if [[ -n "$BACKUP_CMD" ]]; then
         run_backup_cmd
-    elif [[ -z "$push" ]]; then
+    fi
+    if [[ -n "$REMOTE_ON" ]]; then
+        # The commit stays either way: like the command, a push to the remote
+        # has no history here to diverge from, so the next sync retries it.
+        run_remote_push "" || exit 1
+    elif [[ -z "$push" && -z "$BACKUP_CMD" ]]; then
         local_only_hint
     fi
+}
+
+# Push the tree to [remote] (remote/cli.mjs). $1 non-empty means dry run.
+run_remote_push() {
+    HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/remote/cli.mjs" push ${1:+--dry-run}
 }
 
 # Where the `hud` COMMAND goes — as opposed to `install`, which is the launchd
@@ -1720,7 +1769,7 @@ cmd_pull() {
     load_config
     command -v git >/dev/null 2>&1 || die "no 'git' on PATH — 'hud pull' needs it."
 
-    if [[ ${#READ_STORES[@]} -eq 0 ]]; then
+    if [[ ${#READ_STORES[@]} -eq 0 && ${#READ_REMOTES[@]} -eq 0 ]]; then
         printf 'no read-only stores configured — nothing to pull.\n\n'
         printf 'Add one in %s:\n\n    [read.<name>]\n    path = "~/stores/<name>"\n' \
             "${CFG_FILE:-hud.toml}"
@@ -1794,8 +1843,16 @@ cmd_pull() {
         fi
     done
 
+    # Remote stores: pulled into their cache by remote/cli.mjs, which prints
+    # one row per store and exits 1 if any failed.
+    if [[ ${#READ_REMOTES[@]} -gt 0 ]]; then
+        if ! HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/remote/cli.mjs" pull --quiet ${dry:+--dry-run}; then
+            refused=1
+        fi
+    fi
+
     printf '\nThe writable store is untouched: '"'"'hud pull'"'"' never reads it and\n'
-    printf "'hud sync' never reads these. Only a 'refused' row needs you.\n"
+    printf "'hud sync' never reads these. Only a 'refused' or 'failed' row needs you.\n"
     return "$refused"
 }
 
@@ -2324,6 +2381,7 @@ case "$command" in
     root) load_config; printf '%s\n' "$HUD_ROOT_R" ;;
     sync) cmd_sync "$@" ;;
     pull) cmd_pull "$@" ;;
+    remote) load_config; HUD_ROOT="$HUD_ROOT_R" exec node "$MACHINERY_DIR/remote/cli.mjs" "$@" ;;
     link) cmd_link "$@" ;;
     unlink) cmd_unlink "$@" ;;
     install) exec bash "$MACHINERY_DIR/service/install.sh" "$@" ;;
