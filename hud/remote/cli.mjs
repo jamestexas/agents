@@ -6,6 +6,9 @@
 //                          push then pull, repeatedly (default every 60s); the
 //                          loop a service runs so nothing has to be typed
 //   status [--json]        the last result of each, from any of the above
+//   restore <host> [--to <dir>] [--force]
+//                          bring <host>'s pushed tree back into HUD_ROOT (or
+//                          --to): the first-boot step on a new home disk
 //
 // Every push and pull, whichever verb ran it, records its outcome in
 // <cache>/status.json, so `status` answers "is this machine syncing?" without
@@ -18,7 +21,7 @@ import path from "node:path";
 import { configWarnLine, defaultRoot, loadConfigDetail } from "../server.mjs";
 import { openBackend } from "./backend.mjs";
 import { remoteCacheBase, remoteCacheDir, remoteConfig } from "./config.mjs";
-import { pull, push } from "./sync.mjs";
+import { pull, push, restore } from "./sync.mjs";
 
 const DEFAULT_INTERVAL_S = 60;
 
@@ -128,20 +131,55 @@ function printStatus(json) {
   for (const [name, r] of Object.entries(st.pull || {})) process.stdout.write(row(`pull ${name}`, r));
 }
 
+const USAGE =
+  "usage: hud remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]\n" +
+  "       hud remote restore <host> [--to <dir>] [--force]\n";
+
+async function doRestore({ root, rc }, rest) {
+  const host = rest[0];
+  const i = rest.indexOf("--to");
+  const dest = i >= 0 ? path.resolve(rest[i + 1] || "") : root;
+  const r = await restore({ backend: openBackend(rc.url, { auth: rc.auth }), host, dest, force: rest.includes("--force") });
+  process.stdout.write(
+    `restored ${host}: ${r.restored} file(s) into ${dest} (${r.unchanged} already current, ${r.fetched} fetched, ${r.reused} from an earlier attempt)\n`,
+  );
+  if (!fs.existsSync(path.join(dest, ".git"))) {
+    process.stdout.write(
+      `\n${dest} is not a git repository, and 'hud sync' commits into one. Either\n` +
+        `    git -C ${dest} init\n` +
+        "or clone your tree's git remote first and restore into it with --force.\n",
+    );
+  }
+  return 0;
+}
+
 async function main(argv) {
   const [verb, ...rest] = argv;
   const flag = (f) => rest.includes(f);
+  if (verb === "restore" && (!rest[0] || rest[0].startsWith("-"))) {
+    process.stderr.write(USAGE);
+    return 2;
+  }
   const env = setup();
 
   if (verb === "status") return printStatus(flag("--json")), 0;
-  if (!["push", "pull", "run"].includes(verb)) {
-    process.stderr.write("usage: hud remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]\n");
+  if (!["push", "pull", "run", "restore"].includes(verb)) {
+    process.stderr.write(USAGE);
     return 2;
   }
   if (!env.rc.url) {
     // `hud pull` calls this for every machine; only an explicit verb explains.
     if (!flag("--quiet")) noRemote();
-    return 0;
+    // A restore that cannot reach anything has not restored anything.
+    return verb === "restore" ? 1 : 0;
+  }
+  if (verb === "restore") {
+    try {
+      return await doRestore(env, rest);
+    } catch (err) {
+      process.stdout.write(`failed restore ${rest[0]}: ${err.message}\n`);
+      return 1;
+    }
   }
   const dryRun = flag("--dry-run") || flag("-n");
   if (verb === "push") return (await doPush(env, dryRun)) ? 0 : 1;

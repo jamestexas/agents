@@ -215,3 +215,70 @@ async function pullUnlocked({ backend, host, cacheDir, dryRun = false, concurren
   }
   return { fetched: fetch.length, reused, gen };
 }
+
+// Files a fresh target may already hold without counting as a tree: setup
+// writes hud.local.toml first, since restore needs it to find the remote.
+const RESTORE_IGNORES = (name) => name.startsWith(".") || PRIVATE_FILES.has(name);
+const STAGING = ".hud-restore";
+
+/**
+ * Restore hosts/<host>/ into `dest`, a working tree rather than a cache.
+ *
+ * A non-empty `dest` is refused unless `force`; with it, files that differ
+ * are replaced and nothing is deleted, so local work survives. Everything is
+ * downloaded into <dest>/.hud-restore first and moved into place only once it
+ * has all arrived, so a restore that fails leaves the tree as it was, and the
+ * rerun reuses whatever the staging copy already holds.
+ */
+export async function restore(opts) {
+  hostPrefix(opts.host);
+  fs.mkdirSync(opts.dest, { recursive: true });
+  return withLock(path.join(opts.dest, `${STAGING}.lock`), () => restoreUnlocked(opts), { waitMs: opts.lockWaitMs });
+}
+
+async function restoreUnlocked({ backend, host, dest, force = false, concurrency = DEFAULT_CONCURRENCY }) {
+  const prefix = hostPrefix(host);
+  const objects = await backend.list(prefix);
+  if (!objects.length) throw new Error(`restore: nothing under ${prefix}; has that host pushed?`);
+  for (const o of objects) {
+    if (!safeRel(o.name.slice(prefix.length))) throw new Error(`restore: unsafe object name: ${o.name}`);
+  }
+  const occupied = fs.readdirSync(dest).filter((n) => !RESTORE_IGNORES(n));
+  if (occupied.length && !force) {
+    throw new Error(
+      `restore: ${dest} is not empty (${occupied.slice(0, 3).join(", ")}${occupied.length > 3 ? ", ..." : ""}); ` +
+        "pass --force to restore into it (files that differ are replaced, nothing is deleted), or --to another directory",
+    );
+  }
+
+  const staging = path.join(dest, STAGING);
+  const same = (file, o) => fs.existsSync(file) && fs.statSync(file).isFile() && md5(fs.readFileSync(file)) === o.md5;
+  const move = [];
+  const fetch = [];
+  let unchanged = 0;
+  let reused = 0;
+  for (const o of objects) {
+    const rel = o.name.slice(prefix.length).split("/");
+    const target = path.join(dest, ...rel);
+    const staged = path.join(staging, ...rel);
+    if (same(target, o)) {
+      unchanged++;
+      continue;
+    }
+    move.push({ staged, target });
+    if (same(staged, o)) reused++;
+    else fetch.push({ o, staged });
+  }
+  await eachLimit(fetch, concurrency, async ({ o, staged }) => {
+    const buf = await backend.get(o.name);
+    if (md5(buf) !== o.md5) throw new Error(`restore: md5 mismatch for ${o.name}`);
+    fs.mkdirSync(path.dirname(staged), { recursive: true });
+    fs.writeFileSync(staged, buf);
+  });
+  for (const { staged, target } of move) {
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.renameSync(staged, target);
+  }
+  fs.rmSync(staging, { recursive: true, force: true });
+  return { restored: move.length, unchanged, fetched: fetch.length, reused };
+}
