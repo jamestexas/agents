@@ -65,6 +65,11 @@ pipeline:
         [ -f "$f" ] || continue
         install -Dm644 "$f" "${{targets.destdir}}/usr/share/hud/$f"
       done
+      # server.mjs imports remote/config.mjs for [read.<name>] remote stores,
+      # which pulls in the rest of remote/; the same missing-module failure.
+      for f in remote/*.mjs; do
+        install -Dm644 "$f" "${{targets.destdir}}/usr/share/hud/$f"
+      done
       # The container's main(); see the header of that file for why the image
       # cannot simply exec server.mjs.
       install -Dm644 container-entry.mjs \

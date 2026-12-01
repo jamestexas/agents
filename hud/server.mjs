@@ -66,6 +66,10 @@ import { forJoin } from "./cards/normalize/review-state.mjs";
 import { rowKey as boardRowKey } from "./cards/normalize/work-board.mjs";
 import { collectRows, joinPayload, serveCard } from "./cards/serve.mjs";
 import { tokenizeCommand } from "./cmdline.mjs";
+import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.mjs";
+
+// Re-exported for the `hud` script's config probe, which imports only this module.
+export { remoteConfig, remoteStoreRows };
 import { renderBoardMarkdown, validateBoard } from "./boards.mjs";
 
 export { tokenizeCommand };
@@ -746,13 +750,32 @@ export function readStores(root) {
   const stores = [];
   const warns = [];
 
+  const remote = remoteConfig(cfg || {});
+  warns.push(...remote.warns.filter((w) => w.startsWith("read store ")));
+  const remoteHosts = new Map(remote.stores.map((s) => [s.name, s.host]));
+
   for (const name of Object.keys(table)) {
     const entry = table[name];
-    const raw = entry && typeof entry === "object" ? entry.path : undefined;
+    let raw = entry && typeof entry === "object" ? entry.path : undefined;
+    const isRemote = entry && typeof entry === "object" && "remote" in entry;
 
     if (name === WRITABLE_STORE) {
       warns.push(`read store '${name}' uses the reserved writable-store name; ignored`);
       continue;
+    }
+    if (isRemote) {
+      if (raw !== undefined) {
+        warns.push(`read store '${name}' names both path and remote; ignored`);
+        continue;
+      }
+      if (!remoteHosts.has(name)) continue; // already warned by remoteConfig
+      // A remote store is read from its pulled cache, which exists only once
+      // `hud pull` has run; until then it is absent, said with the fix.
+      raw = path.join(remoteCacheDir(name), "current");
+      if (!fs.existsSync(raw)) {
+        warns.push(`read store '${name}' has not been pulled yet; run 'hud pull'`);
+        continue;
+      }
     }
     if (typeof raw !== "string" || raw === "") {
       warns.push(`read store '${name}' has no path; ignored`);
@@ -776,7 +799,7 @@ export function readStores(root) {
       continue;
     }
 
-    stores.push({ name, path: abs });
+    stores.push(isRemote ? { name, path: abs, remote: remoteHosts.get(name) } : { name, path: abs });
   }
 
   return { stores, warns };
@@ -973,8 +996,8 @@ function mergeConfig(base, over) {
  * the port.
  */
 export function servedConfig(cfg) {
-  if (!cfg || typeof cfg !== "object" || !("backup" in cfg)) return cfg;
-  const { backup: _backup, ...rest } = cfg;
+  if (!cfg || typeof cfg !== "object" || !("backup" in cfg || "remote" in cfg)) return cfg;
+  const { backup: _backup, remote: _remote, ...rest } = cfg;
   return rest;
 }
 

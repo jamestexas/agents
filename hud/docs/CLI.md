@@ -374,3 +374,39 @@ flag: the merge is attempted only once `HEAD` is already an ancestor of the
 fetched ref. The flag is there for the window between those two steps, where an
 upstream that moved would otherwise produce a merge commit in a store you do
 not own.
+
+## Syncing through a remote
+
+`[remote]` ([SOURCES.md](SOURCES.md#remote)) gives two machines one bucket
+without either one rsyncing by hand:
+
+```sh
+hud remote push [--dry-run]       # this tree -> <url>/hosts/<host>/
+hud remote pull [--dry-run]       # every [read.<name>] remote store -> its cache
+hud remote run [--once] [--interval <s>]   # push then pull, every 60s by default
+hud remote status [--json]        # the last push and each store's last pull
+```
+
+The existing verbs call these, so nothing new has to be typed:
+
+- **`hud sync`** pushes after it commits (and after `[backup]`, if set). A
+  clean tree still pushes, so a failed push is retried by the next sync. A
+  failed push exits 1 and keeps the commit.
+- **`hud pull`** pulls every remote store after the git stores, one
+  `pulled` or `failed` row each. A failure exits 1.
+- **`hud status`** lists each remote store as `remote`, with its host and the
+  time and result of its last pull.
+
+`run` is the loop a service runs so a machine stays current with nothing
+typed. It re-reads the config every cycle, records every result for
+`status`, and keeps going after a failure. `--once` runs one cycle and exits
+1 if any part failed.
+
+Two refusals:
+
+- **An empty or missing tree is never pushed.** Deleting the remote copy is the
+  one step that cannot be undone from this machine, and an empty `HUD_ROOT` is
+  far more often a missing mount than a deliberate wipe.
+- **An object name that would land outside the cache, or bytes that do not
+  match the listed md5, fail the pull.** The last good copy stays.
+
