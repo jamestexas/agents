@@ -37,7 +37,9 @@ function world(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
   const upstream = path.join(dir, "upstream.git");
-  execFileSync("git", ["init", "-q", "--bare", upstream]);
+  // -b main: without it the bare repo's HEAD names init.defaultBranch
+  // (master when unset), so the clone below would check out nothing.
+  execFileSync("git", ["init", "-q", "--bare", "-b", "main", upstream]);
 
   const src = path.join(dir, "src");
   fs.mkdirSync(path.join(src, "inbox"), { recursive: true });
