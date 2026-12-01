@@ -92,11 +92,13 @@
 #                non-zero only if something was refused. --dry-run uses
 #                ls-remote, so it writes nothing, not even to .git.
 #   remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]
+#          | restore <host> [--to <dir>] [--force]
 #                sync through the [remote] bucket: push this tree to
 #                hosts/<host>/, pull other hosts' prefixes into the cache that
 #                [read.<name>] remote = "<host>" stores are read from. sync and
 #                pull call these when [remote] is set; run is the loop a
-#                service keeps going. Details: docs/CLI.md.
+#                service keeps going; restore brings a host's tree back onto a
+#                new disk. Details: docs/CLI.md.
 #
 #   install      install the launchd SERVICE, so the HUD runs without you
 #                (service/install.sh). Does NOT put `hud` on your PATH.

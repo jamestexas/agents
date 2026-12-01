@@ -385,7 +385,26 @@ hud remote push [--dry-run]       # this tree -> <url>/hosts/<host>/
 hud remote pull [--dry-run]       # every [read.<name>] remote store -> its cache
 hud remote run [--once] [--interval <s>]   # push then pull, every 60s by default
 hud remote status [--json]        # the last push and each store's last pull
+hud remote restore <host> [--to <dir>] [--force]   # a host's tree back into HUD_ROOT
 ```
+
+`restore` is the first-boot step on a machine whose home disk is new: write
+`hud.local.toml` (restore needs it to find the remote), then
+`hud remote restore <this host>`. Unlike `pull`, its target is a working tree,
+so:
+
+- **A non-empty target is refused** unless `--force`. `hud.local.toml` and
+  dotfiles don't count, which is what lets setup write the config first. With
+  `--force`, files that differ are replaced and **nothing is deleted**.
+  `--to` restores somewhere else instead, e.g. another host's tree to look at.
+- **Nothing moves until everything has arrived.** Files download into
+  `<target>/.hud-restore/` and are moved into place at the end, so a failed
+  restore leaves the tree as it was, and the rerun reuses what the staging copy
+  already holds.
+- **It restores files, not history.** `.git` is never pushed, so the restored
+  tree is not a repository; restore says so, and how to fix it. Empty
+  directories are not pushed either, so a section with nothing in it comes back
+  when something is written there.
 
 The existing verbs call these, so nothing new has to be typed:
 
