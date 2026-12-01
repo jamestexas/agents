@@ -212,3 +212,95 @@ test("push and pull with dryRun count what they would do and change nothing", as
   assert.deepEqual({ fetched: pplan.fetched, reused: pplan.reused }, { fetched: 2, reused: 0 });
   assert.deepEqual(fs.readdirSync(cache), []);
 });
+
+/** Wrap a backend so every call waits `ms` and the peak number in flight is recorded. */
+function slow(backend, ms = 15) {
+  const stats = { inFlight: 0, peak: 0 };
+  const wrap = (fn) => async (...args) => {
+    stats.inFlight++;
+    stats.peak = Math.max(stats.peak, stats.inFlight);
+    try {
+      await new Promise((r) => setTimeout(r, ms));
+      return await fn(...args);
+    } finally {
+      stats.inFlight--;
+    }
+  };
+  return {
+    stats,
+    backend: { list: (p) => backend.list(p), get: wrap(backend.get), put: wrap(backend.put), del: wrap(backend.del) },
+  };
+}
+
+test("push and pull run transfers concurrently, never more than `concurrency` at once", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  const files = {};
+  for (let i = 0; i < 20; i++) files[`f${i}.md`] = `body ${i}`;
+  write(root, files);
+
+  const up = slow(backend);
+  const r = await push({ root, backend: up.backend, host: "h", concurrency: 4 });
+  assert.equal(r.put, 20);
+  assert.equal(up.stats.peak, 4);
+
+  const down = slow(backend);
+  const cache = tmp(t, "cache");
+  const p = await pull({ backend: down.backend, host: "h", cacheDir: cache, concurrency: 3 });
+  assert.equal(p.fetched, 20);
+  assert.equal(down.stats.peak, 3);
+  assert.equal(fs.readFileSync(path.join(cache, "current", "f7.md"), "utf8"), "body 7");
+});
+
+test("deletes run concurrently too", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  const files = { "keep.md": "k" };
+  for (let i = 0; i < 10; i++) files[`gone${i}.md`] = "x";
+  write(root, files);
+  await push({ root, backend, host: "h" });
+  for (let i = 0; i < 10; i++) fs.rmSync(path.join(root, `gone${i}.md`));
+
+  const s = slow(backend);
+  const r = await push({ root, backend: s.backend, host: "h", concurrency: 5 });
+  assert.equal(r.deleted, 10);
+  assert.equal(s.stats.peak, 5);
+});
+
+test("one failed upload fails the push, and no delete runs after it", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  write(root, { "a.md": "1", "b.md": "2", "c.md": "3", "old.md": "x" });
+  await push({ root, backend, host: "h" });
+  fs.rmSync(path.join(root, "old.md"));
+  write(root, { "a.md": "changed", "b.md": "changed", "c.md": "changed" });
+
+  let deletes = 0;
+  const flaky = {
+    list: (p) => backend.list(p),
+    get: (n) => backend.get(n),
+    put: async (n, b) => {
+      if (n.endsWith("b.md")) throw new Error("upload refused");
+      return backend.put(n, b);
+    },
+    del: async (n) => {
+      deletes++;
+      return backend.del(n);
+    },
+  };
+  await assert.rejects(push({ root, backend: flaky, host: "h", concurrency: 8 }), /upload refused/);
+  // Deleting before every upload has landed could leave the remote with less
+  // than either the old tree or the new one.
+  assert.equal(deletes, 0);
+});
+
+test("the default concurrency is above one", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  const files = {};
+  for (let i = 0; i < 12; i++) files[`f${i}.md`] = `${i}`;
+  write(root, files);
+  const s = slow(backend);
+  await push({ root, backend: s.backend, host: "h" });
+  assert.ok(s.stats.peak > 1, `peak was ${s.stats.peak}`);
+});
