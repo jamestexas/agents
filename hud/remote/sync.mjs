@@ -17,6 +17,33 @@ import { randomBytes } from "node:crypto";
 import { SKIP_NAMES } from "../cards/kinds/fs.mjs";
 import { md5 } from "./backend.mjs";
 
+// Transfers in flight at once. Each one is a round trip to the object store,
+// so sending them one at a time spends nearly all its time waiting: a first
+// push of ~10k files took ~30 minutes sequentially.
+export const DEFAULT_CONCURRENCY = 16;
+
+/**
+ * Run fn over items with at most `limit` calls in flight. The first failure
+ * stops new calls from starting, waits for those already running, and
+ * rejects with that failure.
+ */
+async function eachLimit(items, limit, fn) {
+  let next = 0;
+  let failed = null;
+  const worker = async () => {
+    while (failed === null && next < items.length) {
+      const item = items[next++];
+      try {
+        await fn(item);
+      } catch (err) {
+        if (failed === null) failed = err;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker));
+  if (failed !== null) throw failed;
+}
+
 // Machine-private config: it is where the remote URL itself lives.
 const PRIVATE_FILES = new Set(["hud.local.toml"]);
 
@@ -47,7 +74,7 @@ export function localFiles(root) {
   return out;
 }
 
-export async function push({ root, backend, host, dryRun = false }) {
+export async function push({ root, backend, host, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
   const prefix = hostPrefix(host);
   let st;
   try {
@@ -63,22 +90,25 @@ export async function push({ root, backend, host, dryRun = false }) {
   if (!files.length) throw new Error(`push: no files under ${root}; refusing to empty ${prefix}`);
 
   const remote = new Map((await backend.list(prefix)).map((o) => [o.name, o]));
-  let put = 0;
+  const send = [];
   let unchanged = 0;
   for (const f of files) {
     const name = prefix + f.rel;
-    const buf = fs.readFileSync(f.abs);
     const have = remote.get(name);
     remote.delete(name);
-    if (have && have.md5 === md5(buf)) {
-      unchanged++;
-      continue;
-    }
-    if (!dryRun) await backend.put(name, buf);
-    put++;
+    if (have && have.md5 === md5(fs.readFileSync(f.abs))) unchanged++;
+    else send.push({ name, abs: f.abs });
   }
-  if (!dryRun) for (const name of remote.keys()) await backend.del(name);
-  return { put, unchanged, deleted: remote.size };
+  const gone = [...remote.keys()];
+  if (!dryRun) {
+    // Read each file when it is sent, not up front, so memory holds at most
+    // `concurrency` files rather than the whole tree.
+    await eachLimit(send, concurrency, (f) => backend.put(f.name, fs.readFileSync(f.abs)));
+    // Deletes start only once every upload has landed: deleting first could
+    // leave the remote with less than either the old tree or the new one.
+    await eachLimit(gone, concurrency, (name) => backend.del(name));
+  }
+  return { put: send.length, unchanged, deleted: gone.length };
 }
 
 function safeRel(rel) {
@@ -88,7 +118,7 @@ function safeRel(rel) {
 
 const CURRENT = "current";
 
-export async function pull({ backend, host, cacheDir, dryRun = false }) {
+export async function pull({ backend, host, cacheDir, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
   const prefix = hostPrefix(host);
   const objects = await backend.list(prefix);
   if (!objects.length) throw new Error(`pull: nothing under ${prefix}; has that host pushed?`);
@@ -116,8 +146,8 @@ export async function pull({ backend, host, cacheDir, dryRun = false }) {
   const gen = `gen-${Date.now()}-${randomBytes(3).toString("hex")}`;
   const genDir = path.join(cacheDir, gen);
 
-  let fetched = 0;
   let reused = 0;
+  const fetch = [];
   try {
     for (const o of objects) {
       const rel = o.name.slice(prefix.length);
@@ -127,13 +157,15 @@ export async function pull({ backend, host, cacheDir, dryRun = false }) {
       if (old) {
         fs.copyFileSync(old, dest);
         reused++;
-        continue;
+      } else {
+        fetch.push({ o, dest });
       }
+    }
+    await eachLimit(fetch, concurrency, async ({ o, dest }) => {
       const buf = await backend.get(o.name);
       if (md5(buf) !== o.md5) throw new Error(`pull: md5 mismatch for ${o.name}`);
       fs.writeFileSync(dest, buf);
-      fetched++;
-    }
+    });
   } catch (err) {
     fs.rmSync(genDir, { recursive: true, force: true });
     throw err;
@@ -149,5 +181,5 @@ export async function pull({ backend, host, cacheDir, dryRun = false }) {
   for (const name of fs.readdirSync(cacheDir)) {
     if (name.startsWith("gen-") && !keep.has(name)) fs.rmSync(path.join(cacheDir, name), { recursive: true, force: true });
   }
-  return { fetched, reused, gen };
+  return { fetched: fetch.length, reused, gen };
 }
