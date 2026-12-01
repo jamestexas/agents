@@ -36,4 +36,5 @@ jobs:
           GIT_AUTHOR_EMAIL: hud-ci@example.invalid
           GIT_COMMITTER_NAME: hud ci
           GIT_COMMITTER_EMAIL: hud-ci@example.invalid
-        run: node --test hud/test/
+        # A quoted glob: Node 24 does not take a directory here.
+        run: node --test 'hud/test/*.test.mjs'
