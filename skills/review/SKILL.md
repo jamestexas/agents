@@ -244,7 +244,8 @@ concurrently, but never share a prompt.
 Each PR's waits go through `await.mjs` like a single run's. Several
 `/review` invocations at once (one PR each) are also safe: each owns one run
 directory, and one that finds an open run there takes it over only once that
-run has been quiet for the stale limit (see Run state).
+run has been quiet for the stale limit, resuming it where it can (see Run
+state).
 
 With no PR argument and a request for "my queue", build the list first
 (`zen_inbox` when the zen MCP is connected, else `gh search prs
@@ -630,10 +631,51 @@ while its session lives on, and forks of one session share its session id
 and pid, so the owner alone cannot tell such a run from a live one. Quiet
 time can: every `state.mjs` op appends an event and `await.mjs` touches
 `<run>/heartbeat` while it waits, so a live orchestrator is never quiet for
-long. `init --pending` abandons an open run with no event and no heartbeat
-for `REVIEW_STALE_MINUTES` (default 20), with reason `stale: no activity for
-Nm`, and the new run takes the directory. A younger open run is still
-refused.
+long. An open run with no event and no heartbeat for `REVIEW_STALE_MINUTES`
+(default 20) is taken over by the next `init --pending`: resumed when it
+can be (below), otherwise abandoned with reason `stale: no activity for Nm`,
+and the new run takes the directory. A younger open run is still refused.
+
+### Resume
+
+A stale run of the same PR, in the same mode, whose evidence finished, whose
+worktree still exists, and whose recorded head is still the PR's head (`gh
+pr view`), is resumed instead of abandoned. Nothing is archived. `init
+--pending` records a `resume` event under the new owner and backfills the
+`output` of any earlier phase whose file exists but which never recorded
+one; entering a later phase proves it finished. It prints a plan on stdout,
+exit 0:
+
+```
+RESUME phase=<p> step=<start|closing|dispatch> idle=<N>m
+backfilled output: <phases>          (only when there were any)
+next: <what to do>
+```
+
+When the first line is `RESUME`, skip phase 1. Read the manifest and
+`operator.md` as phase 1 would, and do not run `init` again: its head is
+the evidence's. Then continue from `<p>`:
+
+- `start`: evidence is recorded; begin phase 2.
+- `closing`: the phase's sub-agent wrote its file. Run that phase's steps
+  that come after its wait. For questions that's the ledger check. For
+  settle it's `merge-decisions.mjs`, the conflicts, and `early-signal.mjs`.
+  For refute it's the no-citation drop and the re-merge. Then `output <p>`
+  and the next phase as usual.
+- `dispatch`: the file is missing; dispatch the phase's sub-agent again with
+  a fresh budget. For settle, dispatch only the readers whose
+  `work/decisions/<id>.md` is missing; the ledger names the rows each
+  reader held.
+
+The explain pass was the dead orchestrator's background agent, so it died
+with it. If `explain.md` is not beside the note, dispatch it again right
+after reading the manifest, as phase 1 does. Say in the hand-over that the
+run was resumed, from which phase, and what was backfilled.
+
+A run is abandoned instead when its head moved, the mode differs, its
+evidence never finished, the worktree is gone, `gh` cannot read the head,
+or the run is `--fast` (cheaper to rerun). Pass `--fresh` after `--new`
+(`init --pending --new --fresh pr=...`) to abandon a resumable run anyway.
 
 ## Phase 7 — Post (`--post` only)
 

@@ -83,6 +83,12 @@ const apply = {
     if (s.ended === null) s.ended = at;
     s.posted = { url: d.url ?? null, state: d.state ?? null, at };
   },
+  // A new orchestrator took over an open run whose orchestrator died. The
+  // phase is unchanged: the run carries on from where it stopped.
+  resume(s, d, at) {
+    if (d.owner) s.owner = d.owner;
+    s.resumed = [...(s.resumed ?? []), { at, phase: d.phase ?? s.phase, idle_m: d.idle_m ?? null }];
+  },
   abandon(s, d, at) { closeOpen(s, at); s.phase = 'abandoned'; s.ended = at; s.abandoned = d.reason ?? 'unknown'; },
   fail(s, d, at) { closeOpen(s, at); s.phase = 'failed'; s.ended = at; s.failed = d.reason ?? 'unknown'; },
 };
@@ -121,4 +127,32 @@ export function checkTransition(s, target) {
     else return { ok: false, skipped: [], reason: `cannot jump ${s.phase} → ${target}: ${p} has not run; allowed next: ${allowed()}` };
   }
   return { ok: true, skipped };
+}
+
+// What each model phase leaves behind; a phase is complete when this exists.
+// state.mjs's `output` counts the same files.
+export const PHASE_FILES = Object.freeze({
+  questions: 'work/ledger.md', settle: 'work/candidates.md', refute: 'work/refutations.md',
+  triage: 'work/findings.json', teach: 'work/summary.md',
+});
+
+/**
+ * Where a resumed run picks up. `exists(rel)` says whether a file exists under
+ * the run directory. Returns {resumable, reason?, backfill, phase, step}:
+ * backfill lists earlier phases whose file exists but whose `output` was never
+ * recorded (entering a later phase proves they finished); step is `closing`
+ * when the open phase's sub-agent wrote its file and only the orchestrator's
+ * closing steps are left, `dispatch` when its sub-agent must run again, and
+ * `start` when the open phase is evidence and phase 2 has not begun.
+ */
+export function resumePlan(s, exists) {
+  if (s.ended != null) return { resumable: false, reason: `run ended at ${s.phase}`, backfill: [] };
+  if (!s.head || s.phase === 'pending') return { resumable: false, reason: 'evidence never finished', backfill: [] };
+  if (s.mode === 'fast') return { resumable: false, reason: 'a --fast run is cheaper to rerun', backfill: [] };
+  const backfill = Object.keys(PHASE_FILES).filter((p) => p !== s.phase && s.phases[p]
+    && !s.outputs?.[p] && !(s.skipped ?? []).some((x) => x.phase === p) && exists(PHASE_FILES[p]));
+  if (s.phase === 'evidence') return { resumable: true, backfill, phase: 'evidence', step: 'start' };
+  const file = PHASE_FILES[s.phase];
+  const done = s.outputs?.[s.phase] != null || (file && exists(file) && (s.phase !== 'triage' || exists('work/triage.md')));
+  return { resumable: true, backfill, phase: s.phase, step: done ? 'closing' : 'dispatch' };
 }

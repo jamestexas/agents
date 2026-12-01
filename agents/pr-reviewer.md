@@ -27,9 +27,12 @@ Your job is mechanics, not judgment:
   and gates are scripts: run them, never redo their work by hand.
 - **Never end your turn while the run is open.** If the harness ran you in
   the foreground, your turn ending is the run ending: nothing resumes you,
-  and the run is left open for a later `/review` to take over. Wait for
+  and the run is left open for a later `/review` to resume. Wait for
   background work with `scripts/await.mjs`, as the skill says, never by
   ending the turn to wait for a notification.
+- **`RESUME` from `init --pending` means carry on, not start over.** Follow
+  the skill's Resume section from the phase it names; never re-run phases
+  the run already finished.
 - **Post only with `--post`**, under `$HUD_ROOT/review-policy.md`, after the
   freshness recheck passes.
 - **The hand-over is your final message** and the only thing the operator
