@@ -7,8 +7,9 @@
 //
 // A pull builds a complete new copy beside the current one and then swaps a
 // `current` symlink onto it with one rename, so a reader sees the old tree or
-// the new one and never a mix. A pull that fails part-way removes its partial
-// copy and leaves `current` where it was.
+// the new one and never a mix. A pull that fails part-way leaves `current`
+// where it was and keeps what it downloaded as `partial`, which the next pull
+// reuses wherever the md5 still matches.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -16,6 +17,7 @@ import { randomBytes } from "node:crypto";
 
 import { SKIP_NAMES } from "../cards/kinds/fs.mjs";
 import { md5 } from "./backend.mjs";
+import { withLock } from "./lock.mjs";
 
 // Transfers in flight at once. Each one is a round trip to the object store,
 // so sending them one at a time spends nearly all its time waiting: a first
@@ -74,7 +76,16 @@ export function localFiles(root) {
   return out;
 }
 
-export async function push({ root, backend, host, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
+/**
+ * `lockPath`, when given, serializes pushes across processes (lock.mjs);
+ * `hud remote` passes one per host. A dry run takes no lock.
+ */
+export async function push(opts) {
+  if (!opts.lockPath || opts.dryRun) return pushUnlocked(opts);
+  return withLock(opts.lockPath, () => pushUnlocked(opts), { waitMs: opts.lockWaitMs });
+}
+
+async function pushUnlocked({ root, backend, host, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
   const prefix = hostPrefix(host);
   let st;
   try {
@@ -117,8 +128,15 @@ function safeRel(rel) {
 }
 
 const CURRENT = "current";
+const PARTIAL = "partial";
 
-export async function pull({ backend, host, cacheDir, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
+export async function pull(opts) {
+  hostPrefix(opts.host);
+  if (opts.dryRun) return pullUnlocked(opts);
+  return withLock(path.join(opts.cacheDir, ".lock"), () => pullUnlocked(opts), { waitMs: opts.lockWaitMs });
+}
+
+async function pullUnlocked({ backend, host, cacheDir, dryRun = false, concurrency = DEFAULT_CONCURRENCY }) {
   const prefix = hostPrefix(host);
   const objects = await backend.list(prefix);
   if (!objects.length) throw new Error(`pull: nothing under ${prefix}; has that host pushed?`);
@@ -134,9 +152,15 @@ export async function pull({ backend, host, cacheDir, dryRun = false, concurrenc
     prev = null;
   }
   const prevDir = prev ? path.resolve(cacheDir, prev) : null;
+  const partialDir = path.join(cacheDir, PARTIAL);
   const reusable = (o) => {
-    const old = prevDir ? path.join(prevDir, ...o.name.slice(prefix.length).split("/")) : null;
-    return old && fs.existsSync(old) && md5(fs.readFileSync(old)) === o.md5 ? old : null;
+    const rel = o.name.slice(prefix.length).split("/");
+    for (const dir of [prevDir, partialDir]) {
+      if (!dir) continue;
+      const old = path.join(dir, ...rel);
+      if (fs.existsSync(old) && md5(fs.readFileSync(old)) === o.md5) return old;
+    }
+    return null;
   };
   if (dryRun) {
     const reused = objects.filter(reusable).length;
@@ -167,9 +191,17 @@ export async function pull({ backend, host, cacheDir, dryRun = false, concurrenc
       fs.writeFileSync(dest, buf);
     });
   } catch (err) {
-    fs.rmSync(genDir, { recursive: true, force: true });
+    // Keep what landed: genDir already holds everything reused from the old
+    // partial copy, so it replaces it.
+    fs.rmSync(partialDir, { recursive: true, force: true });
+    try {
+      fs.renameSync(genDir, partialDir);
+    } catch {
+      fs.rmSync(genDir, { recursive: true, force: true });
+    }
     throw err;
   }
+  fs.rmSync(partialDir, { recursive: true, force: true });
 
   const link = path.join(cacheDir, `.current-${randomBytes(3).toString("hex")}`);
   fs.symlinkSync(gen, link);

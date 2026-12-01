@@ -142,7 +142,8 @@ test("pull swaps a complete tree into place, and a failed pull leaves the last g
 
   const ok = await pull({ backend, host: "h", cacheDir: cache });
   assert.deepEqual(read(path.join(cache, "current")), { "a.md": "v2", "b.md": "new" });
-  assert.equal(ok.fetched, 2);
+  // a.md v2 landed before b.md failed, so it comes from the kept partial copy.
+  assert.deepEqual({ fetched: ok.fetched, reused: ok.reused }, { fetched: 1, reused: 1 });
 });
 
 test("pull reuses unchanged files from the current copy instead of downloading them", async (t) => {
@@ -303,4 +304,90 @@ test("the default concurrency is above one", async (t) => {
   const s = slow(backend);
   await push({ root, backend: s.backend, host: "h" });
   assert.ok(s.stats.peak > 1, `peak was ${s.stats.peak}`);
+});
+
+test("a failed pull keeps what it downloaded, and the next pull reuses it", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  const files = {};
+  for (let i = 0; i < 6; i++) files[`f${i}.md`] = `${i}`;
+  write(root, files);
+  await push({ root, backend, host: "h" });
+
+  const gets = [];
+  const failLast = {
+    list: (p) => backend.list(p),
+    get: async (name) => {
+      gets.push(name);
+      if (name.endsWith("f5.md")) throw new Error("network down");
+      return backend.get(name);
+    },
+  };
+  const cache = tmp(t, "cache");
+  await assert.rejects(pull({ backend: failLast, host: "h", cacheDir: cache, concurrency: 1 }), /network down/);
+  assert.equal(fs.existsSync(path.join(cache, "current")), false, "current must never point at a partial copy");
+
+  const r = await pull({ backend, host: "h", cacheDir: cache, concurrency: 1 });
+  assert.deepEqual({ fetched: r.fetched, reused: r.reused }, { fetched: 1, reused: 5 });
+  assert.deepEqual(Object.keys(read(path.join(cache, "current"))).sort(), Object.keys(files).sort());
+  assert.deepEqual(fs.readdirSync(cache).filter((n) => n.startsWith("partial")), [], "the partial copy is cleared once a pull succeeds");
+});
+
+test("two pulls into one cache, or two pushes of one host, run one at a time", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  const files = {};
+  for (let i = 0; i < 10; i++) files[`f${i}.md`] = `${i}`;
+  write(root, files);
+  const locks = tmp(t, "locks");
+  const lockPath = path.join(locks, "push-h.lock");
+
+  let inFlight = 0;
+  let peak = 0;
+  const counting = {
+    list: (p) => backend.list(p),
+    get: (n) => backend.get(n),
+    del: (n) => backend.del(n),
+    put: async (n, b) => {
+      inFlight++;
+      peak = Math.max(peak, inFlight);
+      await new Promise((r) => setTimeout(r, 5));
+      inFlight--;
+      return backend.put(n, b);
+    },
+  };
+  await Promise.all([
+    push({ root, backend: counting, host: "h", concurrency: 1, lockPath }),
+    push({ root, backend: counting, host: "h", concurrency: 1, lockPath }),
+  ]);
+  assert.equal(peak, 1, "two pushes overlapped");
+  assert.equal(fs.existsSync(lockPath), false, "the lock is released");
+
+  const cache = tmp(t, "cache");
+  const [a, b] = await Promise.all([
+    pull({ backend, host: "h", cacheDir: cache }),
+    pull({ backend, host: "h", cacheDir: cache }),
+  ]);
+  assert.equal(a.fetched + a.reused, 10);
+  assert.equal(b.fetched + b.reused, 10);
+  assert.equal(Object.keys(read(path.join(cache, "current"))).length, 10);
+});
+
+test("a lock left by a process that no longer exists is taken over", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  write(root, { "a.md": "1" });
+  const lockPath = path.join(tmp(t, "locks"), "push.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 2 ** 22 + 12345, at: new Date().toISOString() }));
+  const r = await push({ root, backend, host: "h", lockPath });
+  assert.equal(r.put, 1);
+});
+
+test("a lock held by a live process makes the other wait, then fail with its pid", async (t) => {
+  const { backend } = setup(t);
+  const root = tmp(t, "root");
+  write(root, { "a.md": "1" });
+  const lockPath = path.join(tmp(t, "locks"), "push.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, at: new Date().toISOString() }));
+  await assert.rejects(push({ root, backend, host: "h", lockPath, lockWaitMs: 50 }), new RegExp(`held by pid ${process.pid}`));
 });
