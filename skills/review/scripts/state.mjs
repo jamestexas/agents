@@ -11,6 +11,10 @@
 //          HUD shows the run at dispatch and can tell when its session died.
 //          --new starts the next review of a PR whose last run ended, even
 //          with the same arguments; without it the same call is a replay.
+//          An open run quiet past REVIEW_STALE_MINUTES is resumed (same PR,
+//          mode and head, worktree present): a `resume` event, and a
+//          `RESUME phase=... step=...` plan on stdout. Otherwise it is
+//          abandoned. --fresh (after --new) always abandons it.
 //          Either way, starting over packs the ended run's log, evidence/,
 //          work/ and note into runs/<stamp>.tar.gz and adds a line to
 //          runs/history.jsonl.
@@ -63,7 +67,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { eventId, eventKey, fold, checkTransition } from './runstate.mjs';
+import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } from './runstate.mjs';
 import { removeRunWorktree } from './worktree.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
@@ -209,19 +213,50 @@ const idleMs = (events) => {
   const last = Math.max(Date.parse(events.at(-1)?.at) || 0, fs.existsSync(hb) ? fs.statSync(hb).mtimeMs : 0);
   return Date.now() - last;
 };
-const takeOverStale = () => {
+// A stale run of the same PR at the same head is resumed rather than thrown
+// away: everything up to the phase it died in is kept, and the new
+// orchestrator carries on from there (SKILL.md, Resume). It is abandoned
+// instead when the head moved, the worktree is gone, the mode differs, the
+// caller passed --fresh, or the current head cannot be read.
+// Returns the plan when it resumed, else null.
+const takeOverStale = ({ repo, pr, mode, fresh }) => {
   const events = readEvents();
-  if (events.length === 0) return;
+  if (events.length === 0) return null;
   const s = fold(events);
-  if (s.ended != null) return;
+  if (s.ended != null) return null;
   const idle = idleMs(events);
-  if (idle < STALE_MS) return;
-  const reason = `stale: no activity for ${Math.round(idle / 60_000)}m`;
+  if (idle < STALE_MS) return null;
+  const idle_m = Math.round(idle / 60_000);
+  const plan = resumePlan(s, (rel) => fs.existsSync(path.join(run, rel)));
+  const wtFile = path.join(run, 'evidence', 'git', 'worktree-path');
+  const why = fresh ? '--fresh'
+    : !plan.resumable ? plan.reason
+    : s.repo !== repo || s.pr !== pr ? `it reviews ${s.repo}#${s.pr}`
+    : s.mode !== mode ? `it ran in mode ${s.mode}`
+    : fs.existsSync(wtFile) && !fs.existsSync(fs.readFileSync(wtFile, 'utf8').trim()) ? 'its worktree is gone'
+    : (() => { const h = ghHead(repo, pr); return h === null ? 'the current head could not be read' : h !== s.head ? `the head moved from ${s.head.slice(0, 8)} to ${h.slice(0, 8)}` : null; })();
+  if (why === null) {
+    for (const p of plan.backfill) {
+      const [rel, count] = PHASE_OUTPUT[p];
+      append('output', { phase: p, file: rel, rows: count(fs.readFileSync(path.join(run, rel), 'utf8')) });
+    }
+    const o = owner();
+    append('resume', { phase: s.phase, idle_m, ...(o ? { owner: o } : {}) });
+    return { ...plan, idle_m };
+  }
+  const reason = `stale: no activity for ${idle_m}m`;
   transition(s, 'abandoned');
   append('abandon', { reason });
   removeRunWorktree(run);
-  console.error(`state.mjs init: ${run} held a run open at ${s.phase}; ${reason}, so it is abandoned and this run takes over`);
+  console.error(`state.mjs init: ${run} held a run open at ${s.phase}; ${reason}, and it cannot be resumed (${why}), so it is abandoned and this run takes over`);
+  return null;
 };
+// The PR's head now; null when gh is absent or the call fails.
+function ghHead(repo, pr) {
+  const r = spawnSync('gh', ['pr', 'view', String(pr), '-R', repo, '--json', 'headRefOid', '--jq', '.headRefOid'], { encoding: 'utf8' });
+  const h = (r.stdout ?? '').trim();
+  return r.status === 0 && /^[0-9a-f]{40}$/.test(h) ? h : null;
+}
 const priorEnded = () => { const es = readEvents(); return es.length > 0 && fold(es).ended != null; };
 
 // A row of a markdown table body: a `|` line that is neither the header (the
@@ -241,6 +276,16 @@ const PHASE_OUTPUT = {
   teach: ['work/summary.md', (t) => (t.trim() ? 1 : 0)],
 };
 
+// The resume plan, on stdout, for the orchestrator that took the run over.
+const printResume = (p) => {
+  console.log(`RESUME phase=${p.phase} step=${p.step} idle=${p.idle_m}m`);
+  if (p.backfill.length) console.log(`backfilled output: ${p.backfill.join(' ')}`);
+  const file = PHASE_FILES[p.phase];
+  console.log(p.step === 'start' ? 'next: evidence is recorded; start phase 2'
+    : p.step === 'closing' ? `next: ${file} exists; run ${p.phase}'s steps that follow its wait, then the next phase`
+    : `next: ${file} is missing; dispatch ${p.phase}'s sub-agent again`);
+};
+
 const ops = {
   init() {
     if (rest[0] === '--pending') {
@@ -249,13 +294,16 @@ const ops = {
       // one. The arguments alone cannot tell the two apart once a run has
       // ended, and replay must stay a no-op, so the new review says so.
       const fresh = rest[0] === '--new' ? (rest.shift(), true) : false;
+      // --fresh: abandon a stale run even where it could be resumed.
+      const noResume = rest[0] === '--fresh' ? (rest.shift(), true) : false;
       const { pr: ref, mode = 'default' } = kv(['pr', 'mode']);
       const m = String(ref ?? '').match(/^([^/#\s]+\/[^#\s]+)#(\d+)$/);
       if (!m) { console.error('state.mjs init --pending: need pr=<owner/repo#N>'); process.exit(2); }
       fs.mkdirSync(run, { recursive: true });
       const o = owner();
       const data = { repo: m[1], pr: Number(m[2]), mode, ...(o ? { owner: o } : {}) };
-      takeOverStale();
+      const resumed = takeOverStale({ repo: m[1], pr: Number(m[2]), mode, fresh: noResume });
+      if (resumed) { printResume(resumed); return; }
       if (!(fresh && priorEnded()) && replayed('init-pending', data)) return;
       startOver({ dirs: true });
       append('init-pending', data);
