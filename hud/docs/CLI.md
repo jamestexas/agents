@@ -443,3 +443,43 @@ Two refusals:
 - **An object name that would land outside the cache, or bytes that do not
   match the listed md5, fail the pull.** The last good copy stays.
 
+## Mail between hosts
+
+When two machines sync through a remote, an agent on one can leave a note for
+the other: a handoff that can wait until the other side next starts a session.
+
+```
+echo "Fold the two CES boards; details below." | hud mail send laptop "Board cleanup"
+hud mail                 # what is waiting here, what this host sent, and its state
+hud mail show <id>
+hud mail done <id> "Folded; see projects/ces/boards/ces-in-depth."
+```
+
+A message is `mail/to-<host>/<id>.md` in the sender's tree. The receiver reads it
+from the sender's pulled copy, so the receiver needs a `[read.<name>] remote =
+"<sender>"` store, and the message arrives once the sender pushes and the
+receiver pulls (`hud remote run` does both every minute). `done` writes
+`mail/done/<sender>/<id>.md` in the receiver's own tree, with the reply if one
+was given. Each side writes only its own tree.
+
+Bare `hud mail` also tidies: a sent message the receiver has marked done moves
+to `mail/archive/to-<host>/`, and a done marker whose message the sender has
+archived is removed. A marker is kept while the sender's copy has not been
+pulled, so a stale cache cannot bring a handled message back.
+
+Nothing polls. To see mail without asking for it, run the hook at the start of
+each Claude Code session. In `~/.claude/settings.json`:
+
+```json
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [{ "type": "command", "command": "HUD_ROOT=$HOME/hud $HOME/agents/hud/hud mail --hook 2>/dev/null || true" }] }
+    ]
+  }
+}
+```
+
+`--hook` prints one line per waiting message and nothing at all when there is
+none, so most sessions see no difference. With no `[remote] host` it is silent
+too.
