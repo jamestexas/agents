@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 export const BOARD_SCHEMA = "hud.board/1";
 export const EDGE_KINDS = Object.freeze(["dep", "inferred"]);
 
-const TOP_KEYS = new Set(["schema", "title", "generated", "sources", "columns", "rows", "edges", "notes", "tags", "layout", "group_by"]);
+const TOP_KEYS = new Set(["schema", "title", "generated", "sources", "columns", "rows", "edges", "notes", "tags", "layout", "group_by", "parent"]);
 // Graph directions mermaid accepts for a flowchart. LR suits a short chain; a
 // graph with many parallel branches reads better top-down.
 export const LAYOUTS = Object.freeze(["LR", "TD"]);
@@ -43,6 +43,7 @@ const CELL_KEYS = new Set(["value", "chip", "source", "url"]);
 const EDGE_KEYS = new Set(["from", "to", "kind", "why"]);
 const NOTE_KEYS = new Set(["title", "items"]);
 const SOURCE_KEYS = new Set(["kind", "ref", "at"]);
+const PARENT_KEYS = new Set(["board", "row"]);
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,59}$/;
 
@@ -93,6 +94,19 @@ export function validateBoard(doc) {
   // changes between consecutive rows, so the producer decides the order.
   if (doc.group_by !== undefined && !(isNonEmptyString(doc.group_by) && colIds.has(doc.group_by))) {
     err(`group_by must name a declared column, got ${JSON.stringify(doc.group_by)}`);
+  }
+
+  // parent names the row on another board of the same project that this
+  // board zooms into. Whether that board and row exist is a project-level
+  // question, answered by checkProject.
+  if (doc.parent !== undefined) {
+    const pa = doc.parent;
+    if (!pa || typeof pa !== "object" || Array.isArray(pa)) err("parent must be an object with board and row");
+    else {
+      unknownKeys(pa, PARENT_KEYS, "parent.", err);
+      if (typeof pa.board !== "string" || !NAME_RE.test(pa.board)) err(`parent.board must match ${NAME_RE}`);
+      if (typeof pa.row !== "string" || !ID_RE.test(pa.row)) err(`parent.row must match ${ID_RE}`);
+    }
   }
 
   const rows = doc.rows;
@@ -156,6 +170,111 @@ function isHttpUrl(v) {
   } catch {
     return false;
   }
+}
+
+// ----------------------------------------------------------------- project
+
+/**
+ * The checks that need every board of a project at once: each row id is
+ * owned (not `external`) by one board at most, and each `parent` names
+ * another board of the project, a row it owns, and no cycle. A board that
+ * does not validate is reported by name and left out of the rest.
+ * @param {{name: string, doc: object}[]} boards one project's boards
+ * @returns {string[]} problems, empty when clean
+ */
+export function checkProject(boards) {
+  const errors = [];
+  const valid = [];
+  for (const b of boards) {
+    const { ok, errors: errs } = validateBoard(b.doc);
+    if (ok) valid.push(b);
+    else errors.push(`${b.name}: not valid hud.board/1 (${errs.length} problem${errs.length === 1 ? "" : "s"}; run hud board validate)`);
+  }
+  const byName = new Map(valid.map((b) => [b.name, b.doc]));
+
+  const owners = new Map();
+  for (const b of valid) {
+    for (const r of b.doc.rows) if (!r.external) owners.set(r.id, [...(owners.get(r.id) ?? []), b.name]);
+  }
+  for (const [id, names] of owners) {
+    if (names.length > 1) errors.push(`row "${id}" is owned by more than one board (${names.sort().join(", ")}); keep it on one and mark the others "external": true`);
+  }
+
+  for (const b of valid) {
+    const pa = b.doc.parent;
+    if (!pa) continue;
+    if (pa.board === b.name) { errors.push(`${b.name}: parent is the board itself`); continue; }
+    const parent = byName.get(pa.board);
+    if (!parent) { errors.push(`${b.name}: parent board "${pa.board}" is not in this project`); continue; }
+    const row = parent.rows.find((r) => r.id === pa.row);
+    if (!row) errors.push(`${b.name}: parent row "${pa.row}" is not on board "${pa.board}"`);
+    else if (row.external) errors.push(`${b.name}: parent row "${pa.row}" is external on "${pa.board}"; point at the board that owns it`);
+  }
+
+  // Each cycle is reported once, from its alphabetically first board.
+  for (const start of [...byName.keys()].sort()) {
+    const seen = [start];
+    let cur = byName.get(start).parent?.board;
+    while (cur && cur !== start && byName.has(cur) && !seen.includes(cur)) {
+      seen.push(cur);
+      cur = byName.get(cur).parent?.board;
+    }
+    if (cur === start && seen.length > 1 && seen.every((n) => n >= start)) errors.push(`parent cycle: ${[...seen, start].join(" → ")}`);
+  }
+  return errors;
+}
+
+/** Every board JSON in one project's boards folder, parsed; unreadable ones carry null. */
+export function readProjectBoards(dir) {
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+  } catch {
+    return [];
+  }
+  return files.map((f) => {
+    let doc = null;
+    try {
+      doc = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+    } catch {
+      // reported by checkProject as not valid
+    }
+    return { name: f.replace(/\.json$/, ""), doc };
+  });
+}
+
+const boardUrl = (project, name) => `/n/projects/${project}/boards/${name}`;
+
+/**
+ * What a board's page needs from its siblings: the parent it zooms out to,
+ * the boards that zoom into each of its rows, and the owner of each row it
+ * only references. Invalid siblings are ignored.
+ * @param {string} project
+ * @param {string} name this board's name
+ * @param {{name: string, doc: object}[]} boards the project's boards, this one included
+ */
+export function boardContext(project, name, boards) {
+  const valid = boards.filter((b) => b.doc && validateBoard(b.doc).ok);
+  const self = valid.find((b) => b.name === name)?.doc;
+  const ctx = { project, parent: null, children: new Map(), owners: new Map() };
+  const pa = self?.parent;
+  if (pa && pa.board !== name) {
+    const p = valid.find((b) => b.name === pa.board);
+    const row = p?.doc.rows.find((r) => r.id === pa.row);
+    if (p && row) ctx.parent = { url: boardUrl(project, p.name), title: p.doc.title, row: { id: row.id, label: row.label } };
+  }
+  for (const b of valid) {
+    if (b.name === name) continue;
+    if (b.doc.parent?.board === name) {
+      const list = ctx.children.get(b.doc.parent.row) ?? [];
+      list.push({ url: boardUrl(project, b.name), title: b.doc.title });
+      ctx.children.set(b.doc.parent.row, list);
+    }
+    for (const r of b.doc.rows) {
+      if (!r.external && !ctx.owners.has(r.id)) ctx.owners.set(r.id, { url: boardUrl(project, b.name), title: b.doc.title, row: r });
+    }
+  }
+  return ctx;
 }
 
 // ------------------------------------------------------------------ render
@@ -260,7 +379,13 @@ function tableLines(doc, rows, out) {
   out.push(`| --- | ${columns.map(() => "---").join(" | ")} |`);
   for (const r of rows) {
     const label = `**${tableText(r.label)}**`;
-    const head = `${r.url ? `[${label}](${r.url})` : label}${r.sub ? `<br><small>${tableText(r.sub)}</small>` : ""}${r.status ? `<br>\`${tableText(r.status)}\`` : ""}`;
+    const ctx = doc.__ctx;
+    const owner = r.external ? ctx?.owners.get(r.id) : undefined;
+    const links = [
+      ...(owner ? [`<small>owned by [${tableText(owner.title)}](${owner.url})</small>`] : []),
+      ...(ctx?.children.get(r.id) ?? []).map((c) => `<small>↳ [${tableText(c.title)}](${c.url})</small>`),
+    ];
+    const head = `${r.url ? `[${label}](${r.url})` : label}${r.sub ? `<br><small>${tableText(r.sub)}</small>` : ""}${r.status ? `<br>\`${tableText(r.status)}\`` : ""}${links.map((l) => `<br>${l}`).join("")}`;
     const cells = columns.map((c) => {
       const cell = (r.cells ?? {})[c.id];
       if (!cell) return "";
@@ -419,7 +544,8 @@ function escapeHtml(s) {
  * opening the JSON.
  * @param {object} doc a board that passed validateBoard
  */
-export function renderBoardMarkdown(doc) {
+export function renderBoardMarkdown(doc, ctx) {
+  if (ctx) doc = withContext(doc, ctx);
   const day = doc.generated.slice(0, 10);
   // type: board already says what this page is; tags are topics only.
   const tags = doc.tags ?? [];
@@ -441,6 +567,10 @@ export function renderBoardMarkdown(doc) {
     out.push("| Source | Ref | As of |", "| --- | --- | --- |");
     for (const s of sources) out.push(`| ${tableText(s.kind)} | ${tableText(s.ref)} | ${s.at ? stamp(s.at) : ""} |`);
     out.push("");
+  }
+  if (ctx?.parent) {
+    const pa = ctx.parent;
+    out.push(`Part of [${tableText(pa.title)}](${pa.url}) › **${tableText(pa.row.label)}** (\`${pa.row.id}\`)`, "");
   }
   out.push(`<small>Rendered from \`boards/${slugOf(doc)}.json\`; edit the producer, not the page.</small>`, "");
 
@@ -477,6 +607,24 @@ export function renderBoardMarkdown(doc) {
   return out.join("\n");
 }
 
+/**
+ * The board as its page shows it among its siblings: a reference to a row
+ * another board owns takes that row's status and url, so the two pages can
+ * never disagree about it, and the table gets the context for its links.
+ */
+function withContext(doc, ctx) {
+  const rows = doc.rows.map((r) => {
+    const owner = r.external ? ctx.owners.get(r.id) : undefined;
+    if (!owner) return r;
+    const { status, url } = owner.row;
+    const next = { ...r, status, url: url ?? r.url };
+    if (status === undefined) delete next.status;
+    if (next.url === undefined) delete next.url;
+    return next;
+  });
+  return { ...doc, rows, __ctx: ctx };
+}
+
 function yamlString(s) {
   return JSON.stringify(String(s));
 }
@@ -510,7 +658,8 @@ export function writeBoard(root, project, name, doc) {
   const jsonPath = path.join(dir, `${name}.json`);
   const mdPath = path.join(dir, `${name}.md`);
   fs.writeFileSync(jsonPath, json);
-  fs.writeFileSync(mdPath, renderBoardMarkdown({ ...doc, __name: name }));
+  const siblings = readProjectBoards(dir).filter((b) => b.name !== name);
+  fs.writeFileSync(mdPath, renderBoardMarkdown({ ...doc, __name: name }, boardContext(project, name, [...siblings, { name, doc }])));
   const stamp = doc.generated.replace(/[-:]/g, "").replace(/\.\d+/, "").replace("T", "-").replace(/Z$|[+]0000$/, "Z");
   const histPath = path.join(histDir, `${stamp}.json`);
   const latest = fs.readdirSync(histDir).filter((f) => f.endsWith(".json")).sort().pop();
@@ -564,6 +713,30 @@ export function listBoards(root) {
   return out.sort((a, b) => `${a.project}/${a.name}`.localeCompare(`${b.project}/${b.name}`));
 }
 
+/**
+ * checkProject over every project with a boards folder, keeping only the
+ * projects with problems.
+ * @returns {{projects: number, boards: number, problems: {project: string, errors: string[]}[]}}
+ */
+export function checkBoards(root) {
+  const out = { projects: 0, boards: 0, problems: [] };
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(path.join(root, "projects"), { withFileTypes: true }).filter((d) => d.isDirectory()).map((d) => d.name).sort();
+  } catch {
+    return out;
+  }
+  for (const project of dirs) {
+    const boards = readProjectBoards(path.join(root, "projects", project, "boards"));
+    if (!boards.length) continue;
+    out.projects++;
+    out.boards += boards.length;
+    const errors = checkProject(boards);
+    if (errors.length) out.problems.push({ project, errors });
+  }
+  return out;
+}
+
 // --------------------------------------------------------------------- cli
 
 function usage(code) {
@@ -571,9 +744,12 @@ function usage(code) {
   hud board validate <file.json>
   hud board render <project>/<name> [--from <file.json>] [--root <HUD_ROOT>]
   hud board list [--root <HUD_ROOT>]
+  hud board check [--root <HUD_ROOT>]
 
 A board is a hud.board/1 JSON document (see docs/BOARDS.md). render writes
-projects/<project>/boards/<name>.json, .md and a .history snapshot.
+projects/<project>/boards/<name>.json, .md and a .history snapshot. check
+reports, per project, rows owned by more than one board and parents that do
+not resolve; it exits 1 when there are any.
 `;
   (code ? process.stderr : process.stdout).write(text);
   process.exit(code);
@@ -611,6 +787,15 @@ function main(argv) {
     const doc = JSON.parse(fs.readFileSync(src, "utf8"));
     const out = writeBoard(root, project, name, doc);
     process.stdout.write(`wrote ${path.relative(root, out.md)} and ${path.relative(root, out.json)}${out.history ? ` (+ ${path.relative(root, out.history)})` : " (unchanged, no new snapshot)"}\n`);
+    return;
+  }
+  if (verb === "check") {
+    const r = checkBoards(root);
+    if (r.problems.length) {
+      for (const p of r.problems) for (const e of p.errors) process.stderr.write(`${p.project}: ${e}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`ok: ${r.boards} board${r.boards === 1 ? "" : "s"} in ${r.projects} project${r.projects === 1 ? "" : "s"}\n`);
     return;
   }
   if (verb === "list") {

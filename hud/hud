@@ -107,7 +107,7 @@
 #                $XDG_BIN_HOME (else ~/.local/bin). Installs no service.
 #   unlink       remove that COMMAND symlink, if it points at this checkout
 #
-#   board <verb> validate, render or list hud.board/1 status documents —
+#   board <verb> validate, render, list or check hud.board/1 status documents —
 #                a JSON board under projects/<p>/boards/ rendered to the page
 #                beside it plus a history snapshot (boards.mjs, docs/BOARDS.md)
 #   index        rebuild the mache index (hud-index.mjs)
