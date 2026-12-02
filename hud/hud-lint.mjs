@@ -15,6 +15,7 @@
 //             a ticket named by several notes in one project is the next.
 import path from "node:path";
 import { buildTree, defaultRoot } from "./server.mjs";
+import { checkBoards } from "./boards.mjs";
 
 const TICKET = /^[a-z]+-\d+$/i;
 // Words that say what an entry is or where it is in its life. Each has a home
@@ -102,7 +103,7 @@ export function lintClusters(list) {
 
 export function lint(root) {
   const list = entries(root);
-  return { root, entries: list.length, tags: lintTags(list), clusters: lintClusters(list) };
+  return { root, entries: list.length, tags: lintTags(list), clusters: lintClusters(list), boards: checkBoards(root).problems };
 }
 
 function markdown(r) {
@@ -121,6 +122,12 @@ function markdown(r) {
   for (const c of r.clusters.tickets) {
     out.push(`- **${c.ticket}** in ${c.project} (${c.paths.length} notes)`);
     for (const p of c.paths) out.push(`  - \`${p}\``);
+  }
+  out.push("", `## Boards (${r.boards.length} project${r.boards.length === 1 ? "" : "s"} with problems)`, "");
+  if (!r.boards.length) out.push("Every row has one owning board, and every parent resolves.");
+  for (const b of r.boards) {
+    out.push(`- **${b.project}**`);
+    for (const e of b.errors) out.push(`  - ${e}`);
   }
   return out.join("\n") + "\n";
 }

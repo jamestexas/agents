@@ -57,6 +57,7 @@ writer, a ticket, a bead, a service, a person's queue; the shape is the same.
 | `layout` | no | `LR` (default) or `TD`: the direction of the rendered graph. Use `TD` when the graph fans out into many parallel branches. |
 | `group_by` | no | A declared column id. Rows are grouped by runs of equal values in that column, in row order (sort the rows to group them; a row with no value groups under `(none)`). The graph becomes an overview, one node per group with its size and status mix, edges between groups folded into one per pair and labelled with their count. Below it, each group is a collapsible section with its own graph and its rows of the table; an edge leaving the group ends at a dashed stub naming the other row. Clicking a group in the overview, or a stub, opens that section. The first section starts open, and a section's graph is drawn when it first opens. |
 | `sources` | no | Where the producer looked: `kind` (git, gh, linear, beads, tf, …), `ref`, optional `at`. Listed as a table under the title. |
+| `parent` | no | `{"board": "<name>", "row": "<id>"}`: the row on another board of the same project that this board zooms into. See [A project's boards as a tree](#a-projects-boards-as-a-tree). |
 | `columns` | no | The table's columns, in order: `id` (used by cells) and `label`. No columns, no table. |
 | `rows` | yes | The things. `id` is unique and is what edges name; `label`, optional `sub`, free-text `status`, `external` (outside this board, drawn dashed), `url`, and `cells` keyed by column id. |
 | `rows[].shape` | no | The node's shape in the graph: `group` (stadium, e.g. an initiative), `box` (rectangle, e.g. a project), `item` (rounded, e.g. an issue) or `gap` (hexagon, known work with no ticket). Anything else is refused; no shape draws the plain rectangle. When a board uses a shape or more than one status class, a legend sampling exactly those is drawn above the graph, in its own block. |
@@ -86,6 +87,27 @@ problem, not the first.
 - **Frontmatter.** `type: board`, `date` from `generated`, `tags` with `board`
   first. The tree reader treats the file as a note under the project.
 
+## A project's boards as a tree
+
+Boards in one project often overlap: a broad board lists an item, and a second
+board breaks that item into its steps. Two rules keep them from drifting apart.
+
+- **A row has one owner.** A row id is owned by the one board where it is not
+  `external`. Any other board that shows it lists it with `"external": true`.
+  On that board's page, the row's status and url come from the owning board,
+  whatever the reference says, and the row links to the owner ("owned by …").
+  Two boards that both own a row would show two statuses for one thing, so
+  `hud board check` and `hud lint` report it.
+- **A drill-down names its parent.** A board that zooms into one row sets
+  `"parent": {"board": "<name>", "row": "<id>"}`. Its page opens with
+  "Part of <parent> › <row>", and the parent's table shows "↳ <drill-down>"
+  under that row. The parent must be another board in the same project and the
+  row must be one it owns. Parents may chain (project → board → drill-down →
+  …) but not loop.
+
+Links between boards are read from the boards in the same folder, so a board
+and the boards it names should be written on the same host.
+
 ## History
 
 The page needs no `render`, but the history does: `render` writes `projects/<project>/boards/.history/<name>/<generated>.json` (a dot-directory, so the tree reader lists the board once rather than once per snapshot).
@@ -100,7 +122,13 @@ of what the board said on each day it changed.
 hud board validate <file.json>
 hud board render <project>/<name> [--from <file.json>] [--root <HUD_ROOT>]
 hud board list [--root <HUD_ROOT>]
+hud board check [--root <HUD_ROOT>]
 ```
+
+`check` reads every project's boards together. It reports a board that does not
+validate, a row owned by more than one board, and a `parent` that names a
+missing board, a missing or external row, the board itself, or a loop. It
+exits 1 when it finds any. `hud lint` includes the same report.
 
 `render` reads `projects/<project>/boards/<name>.json` unless `--from` names
 another file, in which case that file is copied into place first. It refuses

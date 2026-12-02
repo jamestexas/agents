@@ -70,7 +70,7 @@ import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.m
 
 // Re-exported for the `hud` script's config probe, which imports only this module.
 export { remoteConfig, remoteStoreRows };
-import { renderBoardMarkdown, validateBoard } from "./boards.mjs";
+import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
 
 export { tokenizeCommand };
 
@@ -558,7 +558,13 @@ export function boardPage(jsonAbs) {
     return `# ${name}\n\nThis board's JSON (\`${name}.json\`) could not be read: ${errText(err)}\n`;
   }
   const { ok, errors } = validateBoard(doc);
-  if (ok) return renderBoardMarkdown({ ...doc, __name: name });
+  if (ok) {
+    // Siblings are read from the same folder, so a board and the boards it
+    // links to come from one store.
+    const dir = path.dirname(jsonAbs);
+    const project = path.basename(path.dirname(dir));
+    return renderBoardMarkdown({ ...doc, __name: name }, boardContext(project, name, readProjectBoards(dir)));
+  }
   const title = typeof doc?.title === "string" && doc.title.trim() ? doc.title : name;
   return [
     `# ${title}`,
