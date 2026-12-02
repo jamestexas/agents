@@ -121,9 +121,15 @@ of what the board said on each day it changed.
 ```
 hud board validate <file.json>
 hud board render <project>/<name> [--from <file.json>] [--root <HUD_ROOT>]
+hud board build <project>/<name> [--dry-run] [--root <HUD_ROOT>]
 hud board list [--root <HUD_ROOT>]
 hud board check [--root <HUD_ROOT>]
 ```
+
+`build` makes the board from its spec (below) and then writes it as `render`
+does. `--dry-run` prints the board and writes nothing. An edge whose end no
+block produced is dropped with a warning on stderr rather than failing the
+build.
 
 `check` reads every project's boards together. It reports a board that does not
 validate, a row owned by more than one board, and a `parent` that names a
@@ -136,9 +142,49 @@ an invalid document before writing anything, then writes the history snapshot
 and a `<name>.md` copy of the page for readers outside the HUD (the HUD itself
 ignores that copy while the JSON is there and renders from the JSON).
 
+## Building a board from a spec
+
+Most boards need no script of their own. A spec at
+`projects/<project>/specs/<name>.json` names the board's shape and an ordered
+list of blocks, and `hud board build <project>/<name>` turns it into
+`boards/<name>.json`. Specs sit outside `boards/` because every JSON file there
+is a board.
+
+```json
+{
+  "schema": "hud.board-spec/1",
+  "title": "Rollout in detail",
+  "parent": { "board": "overview", "row": "T-1" },
+  "columns": [{ "id": "lane", "label": "Lane" }],
+  "group_by": "lane",
+  "blocks": [
+    { "kind": "rows", "rows": [
+      { "id": "A", "label": "Ship the flag", "status": "Done", "cells": { "lane": { "value": "build" } } },
+      { "id": "B", "label": "Turn it on", "status": "Todo", "cells": { "lane": { "value": "rollout" } } }
+    ] },
+    { "kind": "edges", "edges": [{ "from": "A", "to": "B" }] }
+  ]
+}
+```
+
+The top-level keys other than `schema` and `blocks` are copied onto the board:
+`title`, `columns`, `layout`, `group_by`, `parent`, `tags`, `notes`. Each block
+contributes rows, edges and the sources it read:
+
+| Block | Gives |
+|---|---|
+| `rows` | rows typed into the spec, with any shape, `external`, `url` and cells |
+| `edges` | edges between rows; one with a `why` is `inferred`, one without is `dep` |
+
+A later block that names a row an earlier block produced adds to that row
+instead of repeating it. That lets a block that only works out a status sit on
+top of rows another block listed. A cell with no `source` of its own is
+labelled `hand-kept in projects/<project>/specs/<name>.json`, and the board's
+`sources` says so, so a typed value never passes for a measured one.
+
 ## Writing a producer
 
-A producer is whatever gathers the facts: a script in the project directory
+A board that a spec can't describe still has a producer: whatever gathers the facts: a script in the project directory
 that reads Terraform, asks `gh`, lists beads, pulls a tracker. It writes the
 JSON, which is enough for the HUD, and calls `hud board render` when it wants
 a history snapshot. Three rules keep boards honest:
