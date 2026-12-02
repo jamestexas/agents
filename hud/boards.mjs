@@ -743,11 +743,14 @@ function usage(code) {
   const text = `usage:
   hud board validate <file.json>
   hud board render <project>/<name> [--from <file.json>] [--root <HUD_ROOT>]
+  hud board build <project>/<name> [--dry-run] [--root <HUD_ROOT>]
   hud board list [--root <HUD_ROOT>]
   hud board check [--root <HUD_ROOT>]
 
 A board is a hud.board/1 JSON document (see docs/BOARDS.md). render writes
-projects/<project>/boards/<name>.json, .md and a .history snapshot. check
+projects/<project>/boards/<name>.json, .md and a .history snapshot. build
+makes the board from its spec, projects/<project>/specs/<name>.json, then
+writes it as render does; --dry-run prints the board instead. check
 reports, per project, rows owned by more than one board and parents that do
 not resolve; it exits 1 when there are any.
 `;
@@ -789,6 +792,7 @@ function main(argv) {
     process.stdout.write(`wrote ${path.relative(root, out.md)} and ${path.relative(root, out.json)}${out.history ? ` (+ ${path.relative(root, out.history)})` : " (unchanged, no new snapshot)"}\n`);
     return;
   }
+  if (verb === "build") return build(root, args);
   if (verb === "check") {
     const r = checkBoards(root);
     if (r.problems.length) {
@@ -805,11 +809,31 @@ function main(argv) {
   usage(1);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main(process.argv.slice(2));
-  } catch (err) {
-    process.stderr.write(`hud board: ${err.message}\n`);
-    process.exit(1);
+// The builder imports this file, so it is loaded only when asked for.
+async function build(root, args) {
+  const dryRun = args.includes("--dry-run");
+  const target = args.find((a) => !a.startsWith("--")) || usage(1);
+  const m = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9][a-z0-9-]*)$/.exec(target);
+  if (!m) usage(1);
+  const [, project, name] = m;
+  const { buildBoard, specPath } = await import("./boards-build.mjs");
+  const file = specPath(root, project, name);
+  const spec = JSON.parse(fs.readFileSync(file, "utf8"));
+  const { doc, warnings } = await buildBoard(spec, { specRef: path.relative(root, file) });
+  for (const w of warnings) process.stderr.write(`hud board build: ${w}\n`);
+  if (dryRun) {
+    process.stdout.write(JSON.stringify(doc, null, 1) + "\n");
+    return;
   }
+  const out = writeBoard(root, project, name, doc);
+  process.stdout.write(`wrote ${path.relative(root, out.md)} and ${path.relative(root, out.json)}${out.history ? ` (+ ${path.relative(root, out.history)})` : " (unchanged, no new snapshot)"}\n`);
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  Promise.resolve()
+    .then(() => main(process.argv.slice(2)))
+    .catch((err) => {
+      process.stderr.write(`hud board: ${err.message}\n`);
+      process.exit(1);
+    });
 }
