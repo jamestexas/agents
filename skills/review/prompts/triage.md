@@ -31,7 +31,19 @@ The `#` cell is a bare integer: the candidate's position in the list above
 rows by that cell. A candidate's ledger row goes in the Evidence / reason
 cell.
 Then write `{{WORK}}/findings.json`: the confirmed set in blast-radius order,
-`[{"tag":"Blocking|Non-blocking|Question|Observation","title":"","file_line":"","blast":"","rows":[..],"claims":[..]}]`
+`[{"tag":"Blocking|Non-blocking|Question|Observation","title":"","file_line":"","blast":"","rows":[..],"claims":[..]}]`,
+plus two optional keys:
+- `"audience":"reviewer"` on a finding about sequencing with a sibling PR:
+  the merge order two PRs need, or the same lines edited two ways. That is
+  for the operator to know, not for the author to be told: authors handle
+  their own merge order. Such a finding is never `Blocking`.
+- `"raised_in":"<thread or comment url>"` when an existing review thread or
+  comment in `pr/context.json` already raises the same point, even on other
+  lines or in other words. A thread on the same path whose line falls inside
+  the finding's `file_line` range is matched by script anyway; use this key
+  for the matches only a reader can see.
+Keep both kinds in the confirmed set; `postable.mjs` holds them back from
+the post and from the verdict.
 where `claims` are ids from `{{WORK}}/claims.jsonl` (readers' ids and
 refute's `refute-<n>` ids, which carry what refute ran). `claims` ids must exist
 in `work/claims.jsonl`; the gate rejects a Blocking finding that cites an id

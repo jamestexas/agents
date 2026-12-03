@@ -7,6 +7,7 @@
 // a crash. Without --out the artifact lands in <run>/work/artifact.md.
 import fs from 'node:fs';
 import path from 'node:path';
+import { classify } from './postable.mjs';
 
 const args = process.argv.slice(2);
 const run = args[0];
@@ -42,8 +43,27 @@ const findingLine = (f) => {
   const blast = String(f.blast ?? '').trim();
   return `- [${f.tag}] ${f.title} — \`${f.file_line ?? '?'}\`. Blast: ${blast}${blast.endsWith('.') ? '' : '.'}${rowNote}${assumed}`;
 };
+// Only findings that may reach the PR stay in "Confirmed findings"; the ones
+// held back (postable.mjs) get their own open sections, so the operator sees
+// them without mistaking them for the post.
+const ctxText = e('pr/context.json');
+const sorted = Array.isArray(findings) ? classify(findings, ctxText ? tryJSON(ctxText) : undefined) : [];
+const of = (d) => sorted.filter((f) => f.disposition === d);
 const findingsMd = !Array.isArray(findings) ? '_findings.json not parseable_'
-  : findings.length ? findings.map(findingLine).join('\n') : '_none confirmed_';
+  : of('post').length ? of('post').map(findingLine).join('\n') : '_none confirmed_';
+const reviewerMd = of('reviewer').length
+  ? ['## For you only (not posted)', '', 'Sequencing with other PRs is the authors\' to handle; this is for your own planning.', '',
+     ...of('reviewer').map(findingLine), '']
+  : [];
+const raisedLine = (f) => {
+  const r = f.raised ?? {};
+  const where = r.url ? `[${r.where ?? 'thread'}](${r.url})` : `\`${r.where ?? '?'}\``;
+  return `${findingLine(f)} Raised in ${where}${r.answer ? `; answered: ${r.answer}` : '; no answer from the author yet'}.`;
+};
+const raisedMd = of('already-raised').length
+  ? ['## Already raised in the PR', '', 'Add to the existing thread instead of repeating these.', '',
+     ...of('already-raised').map(raisedLine), '']
+  : [];
 
 // The early signal is open only while there is one: a candidate that rested
 // on hard evidence at phase 3 and that nothing since has refuted. Each line
@@ -87,6 +107,8 @@ const md = [
   `# ${title}`, '',
   noH1(w('summary.md')), '',
   '## Confirmed findings', '', findingsMd, '',
+  ...reviewerMd,
+  ...raisedMd,
   ...earlyMd,
   '## Job-level impact', '', noH1(w('impact.md')) || '_no impact section produced_', '',
   ...historyMd,

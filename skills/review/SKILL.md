@@ -523,7 +523,16 @@ Skip under `--light` and `--fast` (the orchestrator writes the pass-through
 `prompts/triage.md` with `{{CANDIDATES}}` = `work/candidates.md` (the same
 list refute received). It invokes
 `finding-triage`. Wait with `await.mjs <run> work/triage.md
-work/findings.json --budget 1800`. Then `state.mjs <run> output triage`.
+work/findings.json --budget 1800`. Then `state.mjs <run> output triage`,
+then `node $SKILL/scripts/postable.mjs <run>`. It writes `work/postable.json`:
+the findings that may reach the PR (`post`), the ones held back for the
+operator (`reviewer`: sibling-PR merge order and conflicting edits, which the
+authors sequence themselves), and the ones an existing review thread already
+raises (`already_raised`, with the thread link and the author's answer). A
+thread matches when it is on the same path and its line falls inside the
+finding's `file_line` range; triage marks the rest with `raised_in`. Held-back
+findings never decide the verdict, and check.mjs's `audience` gate fails a
+verdict line that turns on one.
 
 ## Phase 6 — Teach and render (one sub-agent, then scripts)
 
@@ -588,7 +597,11 @@ append one line to `$HUD_ROOT/log.md`. Stop here unless `--post`.
 **The hand-over** is your final message, and the only part of the run the
 operator sees, so it stands alone. In this order: the verdict and the ledger
 row it turned on; focus.md's "Look here first"; the findings, most severe
-first (tag, title, `file:line`, one line of why); when `operator.md` holds
+first (tag, title, `file:line`, one line of why), then the held-back ones
+from `postable.json`: **For you only** (reviewer-only) and **Already
+raised** (with the thread link, and the author's answer if there is one, so
+the operator can reply there); the checks still running, listed without
+capping anything; when `operator.md` holds
 input, an **Operator questions** section with one line per `(operator)` row:
 the question, the row number, and its decision, `Unresolved` said plainly;
 a "Since the last review"
@@ -702,19 +715,22 @@ writes `work/freshness.json`:
   the artifact. A merged PR keeps its head and its green checks, so no
   other axis would notice.
 - **head**: the head moved, so it exits 1. Refuse to post; re-review.
-- **checks**: a check is failing or pending, or the checks probe is
-  UNAVAILABLE, so the verdict is capped at COMMENT. Post COMMENT instead of
-  APPROVE, and name the checks in the body. Before calling a failure caused
-  by the change, read its failure output if a site probe or tool can fetch
-  it. When it can't, say the cause is unknown instead of guessing in a
-  posted body.
+- **checks**: a check that failed caps the verdict at COMMENT. Post COMMENT
+  instead of APPROVE, and name the check in the body. Before calling a
+  failure caused by the change, read its failure output if a site probe or
+  tool can fetch it. When it can't, say the cause is unknown instead of
+  guessing in a posted body. Checks still running, or a checks probe that
+  was UNAVAILABLE, are listed and do not cap: GitHub's required checks gate
+  the merge, so the approval presumes they pass.
 - **activity**: reviews or comments posted since the snapshot. Read each
   one. For each finding, if a new item already raises it, reference that
   item or reply in its thread instead of repeating the finding. Never post
   a finding as new that someone else raised after the snapshot.
 
 Then refuse if `check.mjs` fails; stage the review body from `summary.md` +
-`findings.json` to `<run>/work/post.md`, apply the freshness caps and every
+the `post` findings in `work/postable.json` (re-run
+`postable.mjs <run>` first; never the reviewer-only or already-raised ones) to
+`<run>/work/post.md`, apply the freshness caps and every
 rule in the policy file (prefixes, per-author discuss-only,
 comment-not-approve cases), print it, and post with `gh pr review`. For the
 operator's own PRs, stop after staging. Append the review URL to the

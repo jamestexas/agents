@@ -9,15 +9,16 @@
 //             checks, so the other axes cannot catch it. Exit 1; do not post.
 //   head      the PR head sha moved: the review is of a commit that is no
 //             longer the PR. Exit 1; re-review, do not post.
-//   checks    a check is failing or still pending in the recheck snapshot (or
-//             the checks probe was UNAVAILABLE): the verdict is capped at
-//             COMMENT. An approval on a red or unfinished PR asserts something
-//             the review did not see. Unknown states count as pending. A check
-//             that waits on a review (a codeowners or approval gate) is listed
-//             apart and never caps: it is pending *because* the approval has
-//             not been posted, so capping on it would block the very approval
-//             it waits for. FRESHNESS_REVIEW_GATED (a regex) overrides which
-//             check names count as such.
+//   checks    a check that failed in the recheck snapshot caps the verdict
+//             at COMMENT: an approval on a red PR asserts something the review
+//             did not see. A check still running (or in an unknown state), or
+//             a checks probe that was UNAVAILABLE, is listed and does not cap:
+//             GitHub's required checks already gate the merge, so the reviewer
+//             approves "presuming checks pass". A check that waits on a review
+//             (a codeowners or approval gate) is listed apart, failing or not:
+//             it waits *because* the approval has not been posted.
+//             FRESHNESS_REVIEW_GATED (a regex) overrides which check names
+//             count as such.
 //   activity  reviews, PR comments, or thread comments posted since the
 //             original snapshot by anyone but the viewer: each must be read
 //             before posting, and a finding it already raises is referenced,
@@ -70,7 +71,7 @@ export function assess({ origTarget, origContext, recheckTarget, recheckContext,
   }
   activity.sort((a, b) => String(a.at).localeCompare(String(b.at)));
 
-  const capped = checksOut.status !== 'RAN' || failing.length > 0 || pending.length > 0;
+  const capped = failing.length > 0;
   return { since, state, head, checks: checksOut, activity, verdict_cap: capped ? 'COMMENT' : null, postable: state.open && !head.moved };
 }
 
@@ -102,10 +103,12 @@ function main() {
   if (state.value === null) console.log('state: not checked (no pr-shas in the recheck)');
   else console.log(state.open ? 'state: OPEN — ok' : `state: ${state.value} — nothing to post`);
   console.log(head.moved ? `head: moved ${head.then} → ${head.now} — re-review, do not post` : `head: unchanged ${head.now} — ok`);
-  if (checks.status !== 'RAN') console.log(`checks: ${checks.status} — verdict capped at COMMENT`);
-  else if (checks.failing.length || checks.pending.length) {
-    console.log(`checks: ${checks.failing.length} failing${checks.failing.length ? ` (${checks.failing.join(', ')})` : ''}, ${checks.pending.length} pending${checks.pending.length ? ` (${checks.pending.join(', ')})` : ''} — verdict capped at COMMENT`);
-  } else console.log('checks: all passing — ok');
+  if (checks.status !== 'RAN') console.log(`checks: ${checks.status} — not seen; not capped, required checks gate the merge`);
+  else {
+    if (checks.failing.length) console.log(`checks: ${checks.failing.length} failing (${checks.failing.join(', ')}) — verdict capped at COMMENT`);
+    if (checks.pending.length) console.log(`checks: ${checks.pending.length} still running (${checks.pending.join(', ')}) — not capped; required checks gate the merge`);
+    if (!checks.failing.length && !checks.pending.length) console.log('checks: all passing — ok');
+  }
   if (checks.awaiting_review?.length) console.log(`checks: ${checks.awaiting_review.length} waiting on a review (${checks.awaiting_review.join(', ')}) — not capped; the approval is what they wait for`);
   console.log(`activity: ${activity.length} new item(s) since ${result.since ?? 'the snapshot'}${activity.length ? ' — read each before posting' : ' — ok'}`);
   for (const a of activity) console.log(`  - ${a.at} ${a.kind} ${a.author}${a.where ? ` ${a.where}` : ''}: ${a.text}`);

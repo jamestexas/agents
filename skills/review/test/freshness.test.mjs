@@ -41,10 +41,19 @@ test('a check that turned red after the snapshot caps the verdict at COMMENT', (
   assert.equal(r.verdict_cap, 'COMMENT');
 });
 
-test('a pending check, an unknown state, or an unavailable checks probe all cap the verdict', () => {
-  assert.equal(assess(base({ checks: [{ name: 'x', state: 'IN_PROGRESS' }] })).verdict_cap, 'COMMENT');
+test('a pending check, an unknown state, or an unavailable checks probe is listed but does not cap the verdict', () => {
+  // GitHub's required checks gate the merge; an approval "presuming checks
+  // pass" is what the reviewer means, so only a red check caps.
+  const pending = assess(base({ checks: [{ name: 'x', state: 'IN_PROGRESS' }] }));
+  assert.deepEqual(pending.checks.pending, ['x']);
+  assert.equal(pending.verdict_cap, null);
   assert.deepEqual(assess(base({ checks: [{ name: 'x', state: 'SOMETHING_NEW' }] })).checks.pending, ['x']);
-  assert.equal(assess(base({ checksStatus: 'UNAVAILABLE', checks: undefined })).verdict_cap, 'COMMENT');
+  assert.equal(assess(base({ checks: [{ name: 'x', state: 'SOMETHING_NEW' }] })).verdict_cap, null);
+  const unseen = assess(base({ checksStatus: 'UNAVAILABLE', checks: undefined }));
+  assert.equal(unseen.checks.status, 'UNAVAILABLE');
+  assert.equal(unseen.verdict_cap, null);
+  // a red check beside a pending one still caps
+  assert.equal(assess(base({ checks: [{ name: 'x', state: 'IN_PROGRESS' }, { name: 'y', state: 'FAILURE' }] })).verdict_cap, 'COMMENT');
 });
 
 test('a check that waits on a review is listed apart and does not cap the verdict', () => {
@@ -57,8 +66,10 @@ test('a check that waits on a review is listed apart and does not cap the verdic
   assert.deepEqual(r.checks.pending, []);
   assert.deepEqual(r.checks.failing, []);
   assert.equal(r.verdict_cap, null);
-  // an ordinary pending check beside it still caps
-  assert.equal(assess(base({ checks: [{ name: 'codeowners-gate', state: 'PENDING' }, { name: 'build', state: 'IN_PROGRESS' }] })).verdict_cap, 'COMMENT');
+  // an ordinary pending check beside it is listed and does not cap either
+  const both = assess(base({ checks: [{ name: 'codeowners-gate', state: 'PENDING' }, { name: 'build', state: 'IN_PROGRESS' }] }));
+  assert.deepEqual(both.checks.pending, ['build']);
+  assert.equal(both.verdict_cap, null);
   // the pattern is overridable
   assert.deepEqual(assess(base({ reviewGated: /^sign-off$/, checks: [{ name: 'codeowners-gate', state: 'PENDING' }] })).checks.pending, ['codeowners-gate']);
 });
@@ -109,7 +120,15 @@ test('the CLI exits 1 when the head moved, and writes freshness.json either way'
   mk(recheck, 'aaa', [{ name: 'unit', state: 'FAILURE' }]);
   const red = spawnSync('node', [script, run, recheck], { encoding: 'utf8' });
   assert.equal(red.status, 0, red.stdout + red.stderr);
-  assert.match(red.stdout, /checks: 1 failing \(unit\), 0 pending — verdict capped at COMMENT/);
+  assert.match(red.stdout, /checks: 1 failing \(unit\) — verdict capped at COMMENT/);
+
+  mk(recheck, 'aaa', [{ name: 'unit', state: 'IN_PROGRESS' }]);
+  const running = spawnSync('node', [script, run, recheck], { encoding: 'utf8' });
+  assert.equal(running.status, 0, running.stdout + running.stderr);
+  assert.match(running.stdout, /checks: 1 still running \(unit\) — not capped; required checks gate the merge/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run, 'work', 'freshness.json'), 'utf8')).verdict_cap, null);
+  mk(recheck, 'aaa', [{ name: 'unit', state: 'FAILURE' }]);
+  spawnSync('node', [script, run, recheck], { encoding: 'utf8' });
   assert.equal(JSON.parse(fs.readFileSync(path.join(run, 'work', 'freshness.json'), 'utf8')).verdict_cap, 'COMMENT');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
