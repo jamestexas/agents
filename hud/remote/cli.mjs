@@ -5,10 +5,19 @@
 //   run [--once] [--interval <seconds>]
 //                          push then pull, repeatedly (default every 60s); the
 //                          loop a service runs so nothing has to be typed
+//   archive [--dry-run]    put today's git bundle of the tree on the remote
+//                          (archive/<host>/<day>.bundle), keeping archive_days
+//   archive --list         this machine's archives on the remote
+//   archive --get [<day>] --to <file>
+//                          download one (the newest without <day>); then
+//                          `git clone <file> <dir>` rebuilds the history
 //   status [--json]        the last result of each, from any of the above
 //   restore <host> [--to <dir>] [--force]
 //                          bring <host>'s pushed tree back into HUD_ROOT (or
 //                          --to): the first-boot step on a new home disk
+//
+// `run` also archives, at most once a day: the day of the last archive is in
+// status.json, so the loop asks the remote only when the day has changed.
 //
 // Every push and pull, whichever verb ran it, records its outcome in
 // <cache>/status.json, so `status` answers "is this machine syncing?" without
@@ -19,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { configWarnLine, defaultRoot, loadConfigDetail } from "../server.mjs";
+import { archive, archiveDay, fetchArchive, listArchives } from "./archive.mjs";
 import { openBackend } from "./backend.mjs";
 import { remoteCacheBase, remoteCacheDir, remoteConfig } from "./config.mjs";
 import { pull, push, restore } from "./sync.mjs";
@@ -88,6 +98,52 @@ async function doPush({ root, rc }, dryRun) {
   }
 }
 
+async function doArchive({ root, rc }, dryRun, { daily = false } = {}) {
+  if (!rc.host || rc.archiveDays === 0) return true;
+  const last = readStatus().archive;
+  if (daily && last?.ok && last.day === archiveDay()) return true;
+  const at = new Date().toISOString();
+  try {
+    const r = await archive({ root, backend: openBackend(rc.url, { auth: rc.auth }), host: rc.host, keep: rc.archiveDays, dryRun });
+    const pruned = r.pruned.length ? `, ${r.pruned.length} pruned` : "";
+    const verb = dryRun ? "would archive" : "archived";
+    if (r.skipped) process.stdout.write(`archive ${rc.host}: skipped, ${root} is ${r.skipped}\n`);
+    else process.stdout.write(r.made ? `${verb} ${rc.host}: ${r.name}${r.size === null ? "" : ` (${r.size} bytes)`}${pruned}\n` : `archive ${rc.host}: ${r.name} already there${pruned}\n`);
+    if (!dryRun) record((st) => {
+      st.archive = { ok: true, at, host: rc.host, day: r.day, name: r.name, made: r.made, pruned: r.pruned.length, ...(r.skipped ? { skipped: r.skipped } : {}) };
+    });
+    return true;
+  } catch (err) {
+    process.stdout.write(`failed archive ${rc.host}: ${err.message}\n`);
+    if (!dryRun) record((st) => {
+      const prev = st.archive || {};
+      st.archive = { ok: false, at, host: rc.host, error: err.message, last_ok: prev.ok ? prev.day : prev.last_ok ?? null };
+    });
+    return false;
+  }
+}
+
+async function doArchiveRead({ rc }, rest) {
+  const backend = openBackend(rc.url, { auth: rc.auth });
+  if (rest.includes("--list")) {
+    const all = await listArchives({ backend, host: rc.host });
+    if (!all.length) process.stdout.write(`no archives for ${rc.host}\n`);
+    for (const a of all) process.stdout.write(`${a.day}  ${a.size} bytes  ${a.name}\n`);
+    return 0;
+  }
+  const i = rest.indexOf("--to");
+  const file = i >= 0 ? rest[i + 1] : null;
+  if (!file) {
+    process.stderr.write("hud remote archive --get [<day>] --to <file>\n");
+    return 2;
+  }
+  const g = rest.indexOf("--get");
+  const day = rest[g + 1] && !rest[g + 1].startsWith("-") ? rest[g + 1] : undefined;
+  const r = await fetchArchive({ backend, host: rc.host, day, file: path.resolve(file) });
+  process.stdout.write(`fetched ${r.name} (${r.size} bytes) to ${r.file}\n\n    git clone ${r.file} <dir>\n`);
+  return 0;
+}
+
 async function doPull({ rc }, dryRun) {
   let ok = true;
   const backend = rc.stores.length ? openBackend(rc.url, { auth: rc.auth }) : null;
@@ -129,11 +185,14 @@ function printStatus(json) {
   process.stdout.write(`remote status (${statusPath()})\n`);
   process.stdout.write(row("push", st.push));
   for (const [name, r] of Object.entries(st.pull || {})) process.stdout.write(row(`pull ${name}`, r));
+  const a = st.archive;
+  process.stdout.write(row("archive", a).replace(/\n$/, a?.ok ? `  ${a.name}\n` : "\n"));
 }
 
 const USAGE =
   "usage: hud remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]\n" +
-  "       hud remote restore <host> [--to <dir>] [--force]\n";
+  "       hud remote restore <host> [--to <dir>] [--force]\n" +
+  "       hud remote archive [--dry-run] | --list | --get [<day>] --to <file>\n";
 
 async function doRestore({ root, rc }, rest) {
   const host = rest[0];
@@ -147,7 +206,8 @@ async function doRestore({ root, rc }, rest) {
     process.stdout.write(
       `\n${dest} is not a git repository, and 'hud sync' commits into one. Either\n` +
         `    git -C ${dest} init\n` +
-        "or clone your tree's git remote first and restore into it with --force.\n",
+        "or rebuild its history from the newest daily archive first and restore into it with --force:\n" +
+        `    hud remote archive --get --to /tmp/hud.bundle && git clone /tmp/hud.bundle ${dest}\n`,
     );
   }
   return 0;
@@ -163,7 +223,7 @@ async function main(argv) {
   const env = setup();
 
   if (verb === "status") return printStatus(flag("--json")), 0;
-  if (!["push", "pull", "run", "restore"].includes(verb)) {
+  if (!["push", "pull", "run", "restore", "archive"].includes(verb)) {
     process.stderr.write(USAGE);
     return 2;
   }
@@ -182,6 +242,17 @@ async function main(argv) {
     }
   }
   const dryRun = flag("--dry-run") || flag("-n");
+  if (verb === "archive") {
+    if (flag("--list") || flag("--get")) {
+      try {
+        return await doArchiveRead(env, rest);
+      } catch (err) {
+        process.stdout.write(`failed archive ${env.rc.host}: ${err.message}\n`);
+        return 1;
+      }
+    }
+    return (await doArchive(env, dryRun)) ? 0 : 1;
+  }
   if (verb === "push") return (await doPush(env, dryRun)) ? 0 : 1;
   if (verb === "pull") return (await doPull(env, dryRun)) ? 0 : 1;
 
@@ -197,7 +268,8 @@ async function main(argv) {
     const cycle = setup();
     const okPush = await doPush(cycle, false);
     const okPull = await doPull(cycle, false);
-    if (flag("--once")) return okPush && okPull ? 0 : 1;
+    const okArchive = await doArchive(cycle, false, { daily: true });
+    if (flag("--once")) return okPush && okPull && okArchive ? 0 : 1;
     await new Promise((r) => setTimeout(r, interval * 1000));
   }
 }
