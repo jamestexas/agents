@@ -9,21 +9,24 @@
 // no verdict — that judgment stays with the reviewer and the skill (see
 // skills/pr-review/SKILL.md and the dimension sidecar skills/pr-review/DIMENSIONS.md).
 //
-// READ-ONLY BY CONSTRUCTION. Every call is a GET through `gh`, with one apparent
+// READ-ONLY BY CONSTRUCTION. Every REST call is a GET, with one apparent
 // exception that is not one in substance: GitHub's GraphQL endpoint is POST-only
 // even for reads, and the review-thread query is the only source of
-// resolved/unresolved state. That document is a `query`; gql() refuses to send
-// anything containing the word `mutation`, so "we POST" can never quietly become
-// "we write". There is no flag, branch, or env var that makes this mutate
+// resolved/unresolved state. Every document sent is a `query`; gql() refuses to
+// send anything containing the word `mutation`, so "we POST" can never quietly
+// become "we write". There is no flag, branch, or env var that makes this mutate
 // anything.
 //
-// `gh` is only the authenticated transport: it is spawned with an argument
-// array, request bodies go to it on stdin, and only its stdout is parsed. All
-// JSON shaping happens here. The shell version passed whole sections to jq as
-// argv strings, and Linux refuses any single one over 128 KiB, so a PR with a
-// few hundred review comments failed with "Argument list too long".
+// It talks to api.github.com directly with node's fetch. The token comes from
+// GH_TOKEN, then GITHUB_TOKEN, then one `gh auth token` at startup; it is sent
+// only in the Authorization header and never printed. Every list is paged to the
+// end (review threads, each thread's comments, the PR's files, reviews and
+// comments), up to a cap per list (--max-pages, default 50); a list cut short by
+// the cap says so in its section's `reason`. The shell version this replaced
+// passed whole sections to jq as argv strings, which Linux refuses over 128 KiB,
+// and capped threads at 100 and comments at 50 per thread.
 //
-// Ticket fetching is deliberately gh-only. GitHub issues are fetched in full;
+// Ticket fetching is deliberately GitHub-only. GitHub issues are fetched in full;
 // Linear-style KEY-N refs are reported as detected-but-not-fetched rather than
 // bolting a second credential and a second audit surface onto a read-only tool.
 //
@@ -41,7 +44,7 @@
 //
 // Usage:
 //   scripts/pr-context.sh --pr <owner/repo#N|N> [--repo owner/repo]
-//       [--similar N] [--help]
+//       [--similar N] [--max-pages N] [--help]
 //
 //   # Full context for a PR, saved for the review pass:
 //   scripts/pr-context.sh --pr owner/repo#123 > /tmp/ctx.json
@@ -50,8 +53,10 @@
 //   scripts/pr-context.sh --pr 123 --repo owner/repo --similar 0
 //
 //   --pr          PR as `owner/repo#N`, or bare `N` with --repo / the cwd repo
-//   --repo        owner/repo, when --pr is a bare number
+//   --repo        owner/repo, when --pr is a bare number (default: the
+//                 `upstream` remote, else `origin`)
 //   --similar     how many similar PRs to return (default 5; 0 skips the section)
+//   --max-pages   most pages of 100 to read from any one list (default 50)
 //   --help
 
 import { spawnSync } from "node:child_process";
@@ -62,37 +67,114 @@ class Fatal extends Error {}
 const die = (msg) => {
   throw new Fatal(msg);
 };
-const note = (msg) => process.stderr.write(`pr-context: ${msg}\n`);
 
 // First line of a message, clipped — enough to say why a section is unavailable
 // without pasting an API's whole tantrum into the JSON.
 const brief = (s) => String(s ?? "").split("\n")[0].slice(0, 200);
 
 // ---------------------------------------------------------------------------
-// Transport.
+// Transport: api.github.com through an injected fetch.
 // ---------------------------------------------------------------------------
 
-/**
- * Run gh. Its stderr is kept apart from stdout: gh >= 2.105 prints advisory
- * "hint: ..." lines there, which must never reach a JSON parser.
- * @returns {{ok: boolean, stdout: string, why: string}}
- */
-function gh(args, input) {
-  const r = spawnSync("gh", args, { input, encoding: "utf8", maxBuffer: 1 << 30 });
-  if (r.error) return { ok: false, stdout: "", why: r.error.message };
-  if (r.status !== 0) return { ok: false, stdout: r.stdout, why: r.stderr.trim() || r.stdout.trim() || `gh exited ${r.status}` };
-  return { ok: true, stdout: r.stdout, why: "" };
+const API = "https://api.github.com";
+const API_VERSION = "2022-11-28";
+const PAGE = 100; // GitHub's largest page for every list read here
+
+/** `gh auth token`'s output, or "" when gh is missing or logged out. */
+function ghAuthToken() {
+  const r = spawnSync("gh", ["auth", "token"], { encoding: "utf8" });
+  return r.status === 0 ? r.stdout : "";
 }
 
-/** gh's stdout as JSON; a failed call or unparseable output is {ok: false}. */
-function ghJson(args, input) {
-  const r = gh(args, input);
-  if (!r.ok) return { ok: false, why: r.why };
+/**
+ * The GitHub token: GH_TOKEN, then GITHUB_TOKEN, then `tokenSource()` (one
+ * `gh auth token`), which runs only when neither variable is set.
+ */
+export function resolveToken(env, tokenSource = ghAuthToken) {
+  const t = String(env.GH_TOKEN || env.GITHUB_TOKEN || tokenSource() || "").trim();
+  if (!t) die("no GitHub token: set GH_TOKEN or GITHUB_TOKEN, or log in with `gh auth login`");
+  return t;
+}
+
+/**
+ * One request; the body parsed as JSON. A non-2xx status, a network error or a
+ * non-JSON body is {ok: false, why}. `why` never carries the token: it is built
+ * from the status and GitHub's own `message`.
+ */
+async function request(c, url, init = {}) {
+  let res;
   try {
-    return { ok: true, value: JSON.parse(r.stdout) };
-  } catch {
-    return { ok: false, why: `gh returned something other than JSON: ${brief(r.stdout)}` };
+    res = await c.fetch(url, {
+      ...init,
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: `Bearer ${c.token}`,
+        "x-github-api-version": API_VERSION,
+        "user-agent": "agents-pr-context",
+        ...(init.body ? { "content-type": "application/json" } : {}),
+      },
+    });
+  } catch (e) {
+    return { ok: false, why: `request to ${new URL(url).pathname} failed: ${brief(e?.message)}` };
   }
+  const text = await res.text();
+  let body;
+  try {
+    body = text ? JSON.parse(text) : null;
+  } catch {
+    body = undefined;
+  }
+  if (!res.ok) {
+    const msg = body?.message ?? res.statusText ?? "";
+    return { ok: false, why: `HTTP ${res.status}${msg ? `: ${brief(msg)}` : ""}` };
+  }
+  if (body === undefined) return { ok: false, why: `GitHub returned something other than JSON: ${brief(text)}` };
+  return { ok: true, value: body };
+}
+
+/** A REST read. */
+const rest = (c, path) => request(c, `${API}/${path}`, { method: "GET" });
+
+/**
+ * Send a GraphQL READ. The endpoint is POST-only even for queries, so this
+ * guard is what keeps the POST honest: a document mentioning `mutation` is a bug
+ * here and is refused rather than sent. GraphQL reports errors with a 200, so
+ * any `errors` entry fails the call.
+ */
+async function gql(c, doc, variables) {
+  if (doc.includes("mutation")) die("internal: refusing to send a GraphQL mutation — this tool is read-only");
+  const r = await request(c, `${API}/graphql`, { method: "POST", body: JSON.stringify({ query: doc, variables }) });
+  if (!r.ok) return r;
+  const errs = r.value?.errors ?? [];
+  if (errs.length) return { ok: false, why: `GraphQL: ${errs.map((e) => e?.message ?? "error").join("; ")}` };
+  return r;
+}
+
+/**
+ * Every node of a GraphQL connection: `first` is its first page, `next(after)`
+ * fetches the page after a cursor and resolves to {ok, conn, why}. Stops after
+ * `c.maxPages` pages, or at a page that fails, keeping what it has.
+ * @returns {Promise<{nodes: any[], truncated: boolean, why: string}>}
+ */
+async function allPages(c, first, next) {
+  const nodes = [...(first?.nodes ?? [])];
+  let info = first?.pageInfo;
+  let pages = 1;
+  while (info?.hasNextPage) {
+    if (pages >= c.maxPages) return { nodes, truncated: true, why: "" };
+    const r = await next(info.endCursor);
+    pages++;
+    if (!r.ok) return { nodes, truncated: true, why: r.why };
+    nodes.push(...(r.conn?.nodes ?? []));
+    info = r.conn?.pageInfo;
+  }
+  return { nodes, truncated: false, why: "" };
+}
+
+/** Why a paged list is short, for a section's `reason`; "" when it is whole. */
+function shortBy(c, list, what) {
+  if (!list.truncated) return "";
+  return list.why ? `incomplete: a later page of ${what} failed: ${brief(list.why)}` : `stopped after ${c.maxPages} pages; more ${what} exist`;
 }
 
 // ---------------------------------------------------------------------------
@@ -266,9 +348,9 @@ function issueRefs(meta, clean, repo) {
   });
 }
 
-function githubTicket({ repo, num, sources }) {
+async function githubTicket(c, { repo, num, sources }) {
   const key = `${repo}#${num}`;
-  const r = ghJson(["api", `repos/${repo}/issues/${num}`]);
+  const r = await rest(c, `repos/${repo}/issues/${num}`);
   if (!r.ok) {
     return {
       kind: "github-issue", key, repo, ref: num, sources,
@@ -355,11 +437,21 @@ function probeResult(cands, err, extra, emptyWhy = "") {
 const FILE_Q =
   "query($owner:String!,$name:String!,$p0:String!,$p1:String!,$p2:String!){repository(owner:$owner,name:$name){defaultBranchRef{target{... on Commit{f0:history(first:3,path:$p0){nodes{associatedPullRequests(first:2){nodes{number title url state}}}} f1:history(first:3,path:$p1){nodes{associatedPullRequests(first:2){nodes{number title url state}}}} f2:history(first:3,path:$p2){nodes{associatedPullRequests(first:2){nodes{number title url state}}}}}}}}}";
 
-function similarPrs(ctx, meta, limit) {
+const SEARCH_Q =
+  "query($q:String!,$first:Int!){search(query:$q,type:ISSUE,first:$first){nodes{... on PullRequest{number title url state}}}}";
+
+/** PRs matching a search, as {number, title, url, state}; at most 100. */
+async function searchPrs(ctx, q, first) {
+  const r = await gql(ctx, SEARCH_Q, { q, first: Math.min(first, PAGE) });
+  if (!r.ok) return r;
+  return { ok: true, value: (r.value?.data?.search?.nodes ?? []).filter((n) => n && n.number) };
+}
+
+async function similarPrs(ctx, meta, limit) {
   if (limit === 0) {
     return { status: "skipped", reason: "similar-PR discovery disabled (--similar 0)", count: 0, probes: {}, items: [] };
   }
-  note("probing for similar PRs (author / files / title keywords)");
+  ctx.note("probing for similar PRs (author / files / title keywords)");
   const probes = {};
   const pool = [];
 
@@ -370,9 +462,9 @@ function similarPrs(ctx, meta, limit) {
   if (!author) {
     err = "PR author could not be resolved";
   } else {
-    const r = ghJson(["pr", "list", "--repo", ctx.repo, "--author", author, "--state", "all", "--limit", String(limit * 3), "--json", "number,title,url,state"]);
-    if (!r.ok) err = `gh pr list failed: ${brief(r.why)}`;
-    else cands = (Array.isArray(r.value) ? r.value : []).map((p) => candidate(p, "same_author", `same author (${author})`));
+    const r = await searchPrs(ctx, `repo:${ctx.repo} is:pr sort:created-desc author:${author}`, limit * 3);
+    if (!r.ok) err = `same-author search failed: ${brief(r.why)}`;
+    else cands = r.value.map((p) => candidate(p, "same_author", `same author (${author})`));
   }
   probes.same_author = probeResult(cands, err, {});
   pool.push(...cands);
@@ -395,7 +487,7 @@ function similarPrs(ctx, meta, limit) {
   } else {
     // The query declares three path slots; with fewer paths the spares repeat
     // the first, and their duplicate candidates collapse below.
-    const r = gql(ctx, FILE_Q, { p0: paths[0], p1: paths[1] ?? paths[0], p2: paths[2] ?? paths[0] });
+    const r = await gql(ctx, FILE_Q, { owner: ctx.owner, name: ctx.name, p0: paths[0], p1: paths[1] ?? paths[0], p2: paths[2] ?? paths[0] });
     if (!r.ok) {
       err = `commit-history query failed: ${brief(r.why)}`;
     } else {
@@ -424,12 +516,12 @@ function similarPrs(ctx, meta, limit) {
   cands = [];
   err = "";
   for (const kw of kws) {
-    const r = ghJson(["search", "prs", "--repo", ctx.repo, "--match", "title", kw, "--limit", String(limit * 2), "--json", "number,title,url,state"]);
+    const r = await searchPrs(ctx, `repo:${ctx.repo} is:pr in:title ${kw}`, limit * 2);
     if (!r.ok) {
-      err = `gh search prs failed: ${brief(r.why)}`;
+      err = `title search failed: ${brief(r.why)}`;
       continue;
     }
-    cands.push(...(Array.isArray(r.value) ? r.value : []).map((p) => candidate(p, "title_keywords", `title keyword "${kw}"`)));
+    cands.push(...r.value.map((p) => candidate(p, "title_keywords", `title keyword "${kw}"`)));
   }
   probes.title_keywords = probeResult(cands, err, { keywords: kws }, kws.length ? "" : "title yielded no distinctive keywords");
   pool.push(...cands);
@@ -461,38 +553,105 @@ function similarPrs(ctx, meta, limit) {
 }
 
 // ---------------------------------------------------------------------------
-// GraphQL reads.
+// GraphQL reads: the PR and its review threads, each list paged to the end.
 // ---------------------------------------------------------------------------
 
+const PAGE_INFO = "pageInfo{hasNextPage endCursor}";
+
+// The PR's lists, each read a page at a time. The fields match what the old
+// `gh pr view --json` produced, so the document is built the same way.
+const PR_LISTS = {
+  files: "nodes{path additions deletions changeType}",
+  labels: "nodes{name}",
+  closingIssuesReferences: "nodes{number repository{name owner{login}}}",
+  reviews: "nodes{author{login} state submittedAt url body}",
+  comments: "nodes{author{login} createdAt url body}",
+};
+
+const PR_VARS = "$owner:String!,$name:String!,$number:Int!";
+
+const PR_Q = `query(${PR_VARS}){repository(owner:$owner,name:$name){pullRequest(number:$number){number title state isDraft baseRefName headRefName createdAt updatedAt url additions deletions changedFiles body author{login} ${Object.entries(
+  PR_LISTS,
+)
+  .map(([k, sel]) => `${k}(first:${PAGE}){${PAGE_INFO} ${sel}}`)
+  .join(" ")}}}}`;
+
+/** The query for one more page of one of the PR's lists. */
+const prListQ = (k) =>
+  `query(${PR_VARS},$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){${k}(first:${PAGE},after:$after){${PAGE_INFO} ${PR_LISTS[k]}}}}}`;
+
+const COMMENT_SEL = `${PAGE_INFO} nodes{author{login __typename} body createdAt url}`;
+
+const THREAD_Q = `query(${PR_VARS},$after:String){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:${PAGE},after:$after){${PAGE_INFO} nodes{id isResolved isOutdated path line originalLine comments(first:${PAGE}){${COMMENT_SEL}}}}}}}`;
+
+const THREAD_COMMENTS_Q = `query($id:ID!,$after:String){node(id:$id){... on PullRequestReviewThread{comments(first:${PAGE},after:$after){${COMMENT_SEL}}}}}`;
+
+const prVars = (ctx) => ({ owner: ctx.owner, name: ctx.name, number: ctx.number });
+
 /**
- * Send a GraphQL READ; $owner, $name and $number are always bound. The endpoint
- * is POST-only even for queries, so this guard is what keeps the POST honest: a
- * document mentioning `mutation` is a bug here and is refused rather than sent.
+ * The PR's metadata, with every list paged to the end and flattened to an
+ * array. `short` maps a list's name to why it is incomplete, when it is.
  */
-function gql(ctx, doc, extra = {}) {
-  if (doc.includes("mutation")) die("internal: refusing to send a GraphQL mutation — this tool is read-only");
-  const body = JSON.stringify({ query: doc, variables: { owner: ctx.owner, name: ctx.name, number: ctx.number, ...extra } });
-  return ghJson(["api", "graphql", "--input", "-"], body);
+async function readPr(ctx) {
+  const r = await gql(ctx, PR_Q, prVars(ctx));
+  if (!r.ok) return r;
+  const pr = r.value?.data?.repository?.pullRequest;
+  if (!pr) return { ok: false, why: "GraphQL: no pull request in the response" };
+  const meta = { ...pr };
+  const short = {};
+  for (const k of Object.keys(PR_LISTS)) {
+    const list = await allPages(ctx, pr[k], async (after) => {
+      const p = await gql(ctx, prListQ(k), { ...prVars(ctx), after });
+      return p.ok ? { ok: true, conn: p.value?.data?.repository?.pullRequest?.[k] } : p;
+    });
+    meta[k] = list.nodes;
+    const why = shortBy(ctx, list, `PR ${k}`);
+    if (why) {
+      short[k] = why;
+      ctx.note(why);
+    }
+  }
+  return { ok: true, value: meta, short };
 }
 
-const THREAD_Q =
-  "query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name){pullRequest(number:$number){reviewThreads(first:100){nodes{id isResolved isOutdated path line originalLine comments(first:50){nodes{author{login __typename} body createdAt url}}}}}}}";
+/** Every review thread, each with every comment. */
+async function readThreads(ctx) {
+  const threadPage = async (after) => {
+    const p = await gql(ctx, THREAD_Q, { ...prVars(ctx), after });
+    return p.ok ? { ok: true, conn: p.value?.data?.repository?.pullRequest?.reviewThreads } : p;
+  };
+  const first = await threadPage(null);
+  if (!first.ok) return first;
+  const list = await allPages(ctx, first.conn, threadPage);
+  const reasons = [shortBy(ctx, list, "review threads")];
+  let commentsShort = "";
+  for (const t of list.nodes) {
+    const cs = await allPages(ctx, t.comments, async (after) => {
+      const p = await gql(ctx, THREAD_COMMENTS_Q, { id: t.id, after });
+      return p.ok ? { ok: true, conn: p.value?.data?.node?.comments } : p;
+    });
+    t.comments = { nodes: cs.nodes };
+    commentsShort ||= shortBy(ctx, cs, "comments in some threads");
+  }
+  reasons.push(commentsShort);
+  return { ok: true, value: list.nodes, reason: reasons.filter(Boolean).join("; ") };
+}
 
 // ---------------------------------------------------------------------------
 // The document.
 // ---------------------------------------------------------------------------
 
-const PR_FIELDS =
-  "number,title,author,state,isDraft,baseRefName,headRefName,createdAt,updatedAt,url,additions,deletions,changedFiles,files,labels,body,closingIssuesReferences,reviews,comments";
-
-export function prContext({ repo, number, similar }) {
+/**
+ * The context document for one PR. `client` is {fetch, token, maxPages, note}.
+ */
+export async function prContext({ repo, number, similar }, client) {
   const [owner, name] = repo.split("/");
-  const ctx = { repo, owner, name, number };
+  const ctx = { repo, owner, name, number, maxPages: 50, note: () => {}, ...client };
 
   // 1. PR metadata. Fatal if unreadable: every other section hangs off it, so
   //    there is no partial context worth emitting.
-  note(`reading ${repo}#${number}`);
-  const m = ghJson(["pr", "view", String(number), "--repo", repo, "--json", PR_FIELDS]);
+  ctx.note(`reading ${repo}#${number}`);
+  const m = await readPr(ctx);
   if (!m.ok) die(`cannot read ${repo}#${number}: ${brief(m.why)}`);
   const meta = m.value;
   const body = meta.body ?? "";
@@ -544,19 +703,22 @@ export function prContext({ repo, number, similar }) {
     ],
     (x) => x.at ?? "",
   );
-  const reviews = found(reviewItems, "no reviews or comments have been posted on this PR");
+  const reviewsShort = [m.short.reviews, m.short.comments].filter(Boolean).join("; ");
+  const reviews = reviewsShort && reviewItems.length
+    ? section("ok", reviewsShort, reviewItems)
+    : found(reviewItems, "no reviews or comments have been posted on this PR");
 
   // 4. Inline review threads, with resolved/unresolved state. GraphQL is the
   //    only place that state exists — REST review comments do not carry it.
   let threadItems = [];
   let threads;
-  const t = gql(ctx, THREAD_Q);
+  const t = await readThreads(ctx);
   if (!t.ok) {
     threads = section("unavailable", `review-thread query failed: ${brief(t.why)}`, []);
-    note(`review threads unavailable: ${brief(t.why)}`);
+    ctx.note(`review threads unavailable: ${brief(t.why)}`);
   } else {
     const isBot = (c) => c?.author?.__typename === "Bot" || BOT_RE.test(login(c));
-    threadItems = (t.value?.data?.repository?.pullRequest?.reviewThreads?.nodes ?? []).map((n) => {
+    threadItems = t.value.map((n) => {
       const cs = n.comments?.nodes ?? [];
       return {
         id: n.id,
@@ -570,7 +732,7 @@ export function prContext({ repo, number, similar }) {
         comments: cs.map((c) => ({ author: login(c), is_bot: isBot(c), at: c.createdAt ?? null, url: c.url ?? null, body: c.body ?? "" })),
       };
     });
-    threads = found(threadItems, "no inline review threads on this PR");
+    threads = t.reason && threadItems.length ? section("ok", t.reason, threadItems) : found(threadItems, "no inline review threads on this PR");
   }
 
   // 5. Bot findings — a derived projection over sections 3 and 4, not a
@@ -591,13 +753,13 @@ export function prContext({ repo, number, similar }) {
 
   // 6. Linked tickets.
   const tickets = sortBy(
-    [...issueRefs(meta, clean, repo).map(githubTicket), ...linearTickets(clean, meta.title ?? "", meta.headRefName ?? "")],
+    [...(await Promise.all(issueRefs(meta, clean, repo).map((ref) => githubTicket(ctx, ref)))), ...linearTickets(clean, meta.title ?? "", meta.headRefName ?? "")],
     (x) => [x.kind, x.key ?? ""],
   );
   const linkedTickets = found(tickets, "no closing references, GitHub issue mentions, or Linear-style KEY-N refs in the title, description, or branch name");
 
   // 7. Similar PRs.
-  const similarPrsSection = similarPrs(ctx, meta, similar);
+  const similarPrsSection = await similarPrs(ctx, meta, similar);
 
   return {
     schema: "pr-context/v1",
@@ -628,50 +790,82 @@ function usage() {
 }
 
 function parseArgs(argv) {
-  const o = { pr: "", repo: "", similar: "5" };
+  const o = { pr: "", repo: "", similar: "5", "max-pages": "50" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--help" || a === "-h") return { help: true };
-    if (a === "--pr" || a === "--repo" || a === "--similar") {
+    if (a === "--pr" || a === "--repo" || a === "--similar" || a === "--max-pages") {
       o[a.slice(2)] = argv[++i] ?? "";
       continue;
     }
-    process.stderr.write(`unknown arg: ${a}\n${usage()}`);
-    process.exit(1);
+    die(`unknown arg: ${a}\n${usage()}`);
   }
   return o;
 }
 
-function main(argv) {
-  const o = parseArgs(argv);
-  if (o.help) {
-    process.stdout.write(usage());
-    return;
+/** owner/repo from a github.com remote URL (https or ssh), else null. */
+export function repoFromRemote(url) {
+  const m = /github\.com[:/]([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(String(url ?? "").trim());
+  return m ? `${m[1]}/${m[2]}` : null;
+}
+
+/** The repo the cwd checkout points at: its `upstream` remote, else `origin`. */
+function repoFromCwd() {
+  for (const remote of ["upstream", "origin"]) {
+    const r = spawnSync("git", ["remote", "get-url", remote], { encoding: "utf8" });
+    const repo = r.status === 0 ? repoFromRemote(r.stdout) : null;
+    if (repo) return repo;
   }
-  if (!o.pr) die("--pr is required");
-  if (!/^\d+$/.test(o.similar)) die(`--similar must be a number, got '${o.similar}'`);
-  let repo = o.repo;
-  let n = o.pr;
-  if (o.pr.includes("#")) [repo, n] = [o.pr.slice(0, o.pr.indexOf("#")), o.pr.slice(o.pr.lastIndexOf("#") + 1)];
-  if (!/^\d+$/.test(n)) die(`could not parse PR number from --pr '${o.pr}'`);
-  if (!repo) {
-    const r = gh(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"]);
-    if (!r.ok) die("cannot resolve repo; pass --repo or owner/repo#N");
-    repo = r.stdout.trim();
+  return null;
+}
+
+/**
+ * The CLI. Every outside effect comes in through `deps`, so a test can run it
+ * against a fake GitHub: {fetch, env, tokenSource, stdout, stderr, maxPages}.
+ * @returns {Promise<number>} the exit code
+ */
+export async function main(argv, deps = {}) {
+  const d = {
+    fetch: globalThis.fetch,
+    env: process.env,
+    tokenSource: ghAuthToken,
+    stdout: (s) => process.stdout.write(s),
+    stderr: (s) => process.stderr.write(s),
+    ...deps,
+  };
+  const note = (msg) => d.stderr(`pr-context: ${msg}\n`);
+  try {
+    const o = parseArgs(argv);
+    if (o.help) {
+      d.stdout(usage());
+      return 0;
+    }
+    if (!o.pr) die("--pr is required");
+    if (!/^\d+$/.test(o.similar)) die(`--similar must be a number, got '${o.similar}'`);
+    if (!/^[1-9]\d*$/.test(o["max-pages"])) die(`--max-pages must be a positive number, got '${o["max-pages"]}'`);
+    let repo = o.repo;
+    let n = o.pr;
+    if (o.pr.includes("#")) [repo, n] = [o.pr.slice(0, o.pr.indexOf("#")), o.pr.slice(o.pr.lastIndexOf("#") + 1)];
+    if (!/^\d+$/.test(n)) die(`could not parse PR number from --pr '${o.pr}'`);
+    if (!repo) repo = repoFromCwd() ?? die("cannot resolve repo; pass --repo or owner/repo#N");
+    if (!/^[^/]+\/[^/]+$/.test(repo)) die(`--repo must be owner/repo, got '${repo}'`);
+    const token = resolveToken(d.env, d.tokenSource);
+    const doc = await prContext(
+      { repo, number: Number(n), similar: Number(o.similar) },
+      { fetch: d.fetch, token, maxPages: d.maxPages ?? Number(o["max-pages"]), note },
+    );
+    // A field GitHub left out is written as null, as jq did; JSON.stringify
+    // would drop the key.
+    d.stdout(`${JSON.stringify(doc, (_, v) => (v === undefined ? null : v), 2)}\n`);
+    note(`done: ${repo}#${n}`);
+    return 0;
+  } catch (e) {
+    if (!(e instanceof Fatal)) throw e;
+    d.stderr(`pr-context: ${e.message}\n`);
+    return 1;
   }
-  if (!/^[^/]+\/[^/]+$/.test(repo)) die(`--repo must be owner/repo, got '${repo}'`);
-  const doc = prContext({ repo, number: Number(n), similar: Number(o.similar) });
-  // jq writes null for a field gh left out; JSON.stringify would drop the key.
-  process.stdout.write(`${JSON.stringify(doc, (_, v) => (v === undefined ? null : v), 2)}\n`);
-  note(`done: ${repo}#${n}`);
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  try {
-    main(process.argv.slice(2));
-  } catch (e) {
-    if (!(e instanceof Fatal)) throw e;
-    process.stderr.write(`pr-context: ${e.message}\n`);
-    process.exitCode = 1;
-  }
+  process.exitCode = await main(process.argv.slice(2));
 }

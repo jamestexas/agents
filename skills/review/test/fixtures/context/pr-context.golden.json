@@ -307,7 +307,7 @@
         "state": null,
         "fetch": {
           "status": "unavailable",
-          "reason": "gh: Not Found (HTTP 404)"
+          "reason": "HTTP 404: Not Found"
         },
         "acceptance_criteria": {
           "status": "unavailable",

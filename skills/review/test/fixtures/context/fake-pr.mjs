@@ -1,4 +1,4 @@
-// Canned `gh` answers for pr-context tests (served by fixtures/fake-gh/gh).
+// Canned GitHub data for pr-context tests (served by fake-github.mjs).
 // Synthetic content throughout; no real PR text.
 
 const BODY = [
@@ -152,7 +152,7 @@ export function typicalPr() {
  * A PR whose review threads alone are several MiB of JSON, the shape that
  * broke the shell version: Linux refuses any single argv string over 128 KiB
  * (MAX_ARG_STRLEN), and the old script passed every section to jq as one.
- * 100 threads of 50 comments is the most the thread query returns.
+ * 100 threads of 50 comments was the most its thread query returned.
  */
 export function largePr() {
   const pr = typicalPr();
