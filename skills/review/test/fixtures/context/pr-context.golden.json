@@ -1,0 +1,451 @@
+{
+  "schema": "pr-context/v1",
+  "pr": {
+    "repo": "acme/repo",
+    "number": 100,
+    "title": "feat(registry): blob token signing for egress REP-931",
+    "url": "https://github.com/acme/repo/pull/100",
+    "state": "OPEN",
+    "draft": false,
+    "author": "dev-one",
+    "base": "main",
+    "head": "dev-one/cus-2152-blob-token",
+    "created_at": "2026-11-01T10:00:00Z",
+    "updated_at": "2026-11-02T10:00:00Z",
+    "additions": 120,
+    "deletions": 8,
+    "changed_files": 4,
+    "labels": [
+      "registry",
+      "egress"
+    ],
+    "files": [
+      {
+        "path": "registry/blob.go",
+        "additions": 60,
+        "deletions": 2,
+        "change": "MODIFIED"
+      },
+      {
+        "path": "registry/blob_test.go",
+        "additions": 40,
+        "deletions": 0,
+        "change": "ADDED"
+      },
+      {
+        "path": "docs/blob.md",
+        "additions": 15,
+        "deletions": 6,
+        "change": "MODIFIED"
+      },
+      {
+        "path": "go.mod",
+        "additions": 5,
+        "deletions": 0,
+        "change": "MODIFIED"
+      }
+    ],
+    "body": "## Why\n\nThe blob host needs signed tokens before egress can be metered on delivered bytes.\nFixes #42, follows #41 and other/repo#7, tracked in https://linear.app/acme/issue/CUS-2066/blob-gate.\n\n- [x] tokens expire after one hour\n- [ ] rotation\n\n```go\n// this code line has more than four words in it\n```\n<!-- a reviewer note that spans\ntwo lines and is not a claim -->\nUTF-8 names and SHA-256 digests are not tickets, but CUS-2152 is one.\n| col | col |\n---\nShort line.\n"
+  },
+  "claims": {
+    "status": "ok",
+    "reason": null,
+    "count": 5,
+    "items": [
+      {
+        "line": 3,
+        "text": "The blob host needs signed tokens before egress can be metered on delivered bytes."
+      },
+      {
+        "line": 4,
+        "text": "Fixes #42, follows #41 and other/repo#7, tracked in https://linear.app/acme/issue/CUS-2066/blob-gate."
+      },
+      {
+        "line": 6,
+        "text": "- [x] tokens expire after one hour"
+      },
+      {
+        "line": 7,
+        "text": "- [ ] rotation"
+      },
+      {
+        "line": 14,
+        "text": "UTF-8 names and SHA-256 digests are not tickets, but CUS-2152 is one."
+      }
+    ]
+  },
+  "reviews": {
+    "status": "ok",
+    "reason": null,
+    "count": 4,
+    "items": [
+      {
+        "kind": "comment",
+        "author": "github-actions",
+        "is_bot": true,
+        "state": null,
+        "at": "2026-11-01T10:05:00Z",
+        "url": "https://github.com/acme/repo/pull/100#issuecomment-1",
+        "body": "plan: 1 to add"
+      },
+      {
+        "kind": "review",
+        "author": "coderabbitai",
+        "is_bot": true,
+        "state": "COMMENTED",
+        "at": "2026-11-01T11:00:00Z",
+        "url": null,
+        "body": "Walkthrough: two files"
+      },
+      {
+        "kind": "comment",
+        "author": "ghost",
+        "is_bot": false,
+        "state": null,
+        "at": "2026-11-01T12:00:00Z",
+        "url": null,
+        "body": "from a deleted account"
+      },
+      {
+        "kind": "review",
+        "author": "reviewer-two",
+        "is_bot": false,
+        "state": "APPROVED",
+        "at": "2026-11-02T09:00:00Z",
+        "url": null,
+        "body": "lgtm"
+      }
+    ]
+  },
+  "threads": {
+    "status": "ok",
+    "reason": null,
+    "count": 3,
+    "items": [
+      {
+        "id": "T1",
+        "path": "registry/blob.go",
+        "line": 10,
+        "state": "unresolved",
+        "resolved": false,
+        "outdated": false,
+        "participants": [
+          "dev-one",
+          "reviewer-two"
+        ],
+        "is_bot": false,
+        "comments": [
+          {
+            "author": "reviewer-two",
+            "is_bot": false,
+            "at": "2026-11-01T13:00:00Z",
+            "url": "https://github.com/acme/repo/pull/100#discussion_20261101130000",
+            "body": "does this expire?"
+          },
+          {
+            "author": "dev-one",
+            "is_bot": false,
+            "at": "2026-11-01T14:00:00Z",
+            "url": "https://github.com/acme/repo/pull/100#discussion_20261101140000",
+            "body": "yes, one hour"
+          }
+        ]
+      },
+      {
+        "id": "T2",
+        "path": "docs/blob.md",
+        "line": 33,
+        "state": "resolved",
+        "resolved": true,
+        "outdated": true,
+        "participants": [
+          "review-bot"
+        ],
+        "is_bot": true,
+        "comments": [
+          {
+            "author": "review-bot",
+            "is_bot": true,
+            "at": "2026-11-01T11:30:00Z",
+            "url": "https://github.com/acme/repo/pull/100#discussion_20261101113000",
+            "body": "**low** typo"
+          }
+        ]
+      },
+      {
+        "id": "T3",
+        "path": "go.mod",
+        "line": 10,
+        "state": "unresolved",
+        "resolved": false,
+        "outdated": false,
+        "participants": [
+          "copilot-pull-request-reviewer"
+        ],
+        "is_bot": true,
+        "comments": [
+          {
+            "author": "copilot-pull-request-reviewer",
+            "is_bot": true,
+            "at": "2026-11-01T11:45:00Z",
+            "url": "https://github.com/acme/repo/pull/100#discussion_20261101114500",
+            "body": "pin this"
+          }
+        ]
+      }
+    ]
+  },
+  "bot_findings": {
+    "status": "ok",
+    "reason": null,
+    "count": 4,
+    "items": [
+      {
+        "source": "review",
+        "author": "github-actions",
+        "kind": "comment",
+        "at": "2026-11-01T10:05:00Z",
+        "url": "https://github.com/acme/repo/pull/100#issuecomment-1",
+        "state": null,
+        "body": "plan: 1 to add"
+      },
+      {
+        "source": "review",
+        "author": "coderabbitai",
+        "kind": "review",
+        "at": "2026-11-01T11:00:00Z",
+        "url": null,
+        "state": "COMMENTED",
+        "body": "Walkthrough: two files"
+      },
+      {
+        "source": "thread",
+        "author": "review-bot",
+        "kind": "inline",
+        "at": "2026-11-01T11:30:00Z",
+        "url": "https://github.com/acme/repo/pull/100#discussion_20261101113000",
+        "state": "resolved",
+        "path": "docs/blob.md",
+        "line": 33,
+        "body": "**low** typo"
+      },
+      {
+        "source": "thread",
+        "author": "copilot-pull-request-reviewer",
+        "kind": "inline",
+        "at": "2026-11-01T11:45:00Z",
+        "url": "https://github.com/acme/repo/pull/100#discussion_20261101114500",
+        "state": "unresolved",
+        "path": "go.mod",
+        "line": 10,
+        "body": "pin this"
+      }
+    ]
+  },
+  "linked_tickets": {
+    "status": "ok",
+    "reason": null,
+    "count": 6,
+    "items": [
+      {
+        "kind": "github-issue",
+        "key": "acme/repo#41",
+        "repo": "acme/repo",
+        "ref": 41,
+        "sources": [
+          "body-mention"
+        ],
+        "url": "https://github.com/acme/repo/issues/41",
+        "title": "Blob host",
+        "state": "closed",
+        "labels": [],
+        "fetch": {
+          "status": "ok",
+          "reason": null
+        },
+        "acceptance_criteria": {
+          "status": "ok",
+          "source": "checklist",
+          "text": "- [x] host\n- [ ] gate"
+        }
+      },
+      {
+        "kind": "github-issue",
+        "key": "acme/repo#42",
+        "repo": "acme/repo",
+        "ref": 42,
+        "sources": [
+          "body-mention",
+          "closing-reference"
+        ],
+        "url": "https://github.com/acme/repo/issues/42",
+        "title": "Sign blob tokens",
+        "state": "open",
+        "labels": [
+          "egress"
+        ],
+        "fetch": {
+          "status": "ok",
+          "reason": null
+        },
+        "acceptance_criteria": {
+          "status": "ok",
+          "source": "heading",
+          "text": "- tokens are signed\n- tokens expire"
+        }
+      },
+      {
+        "kind": "github-issue",
+        "key": "other/repo#7",
+        "repo": "other/repo",
+        "ref": 7,
+        "sources": [
+          "body-mention"
+        ],
+        "url": null,
+        "title": null,
+        "state": null,
+        "fetch": {
+          "status": "unavailable",
+          "reason": "HTTP 404: Not Found"
+        },
+        "acceptance_criteria": {
+          "status": "unavailable",
+          "source": null,
+          "text": null
+        }
+      },
+      {
+        "kind": "linear",
+        "key": "CUS-2066",
+        "repo": null,
+        "ref": null,
+        "sources": [
+          "body",
+          "url"
+        ],
+        "url": null,
+        "title": null,
+        "state": null,
+        "fetch": {
+          "status": "unavailable",
+          "reason": "detected but not fetched: pr-context.sh is gh-only by design, so it holds no Linear credential"
+        },
+        "acceptance_criteria": {
+          "status": "unavailable",
+          "source": null,
+          "text": null
+        }
+      },
+      {
+        "kind": "linear",
+        "key": "CUS-2152",
+        "repo": null,
+        "ref": null,
+        "sources": [
+          "body",
+          "branch"
+        ],
+        "url": null,
+        "title": null,
+        "state": null,
+        "fetch": {
+          "status": "unavailable",
+          "reason": "detected but not fetched: pr-context.sh is gh-only by design, so it holds no Linear credential"
+        },
+        "acceptance_criteria": {
+          "status": "unavailable",
+          "source": null,
+          "text": null
+        }
+      },
+      {
+        "kind": "linear",
+        "key": "REP-931",
+        "repo": null,
+        "ref": null,
+        "sources": [
+          "title"
+        ],
+        "url": null,
+        "title": null,
+        "state": null,
+        "fetch": {
+          "status": "unavailable",
+          "reason": "detected but not fetched: pr-context.sh is gh-only by design, so it holds no Linear credential"
+        },
+        "acceptance_criteria": {
+          "status": "unavailable",
+          "source": null,
+          "text": null
+        }
+      }
+    ]
+  },
+  "similar_prs": {
+    "status": "ok",
+    "reason": null,
+    "count": 3,
+    "probes": {
+      "same_author": {
+        "status": "ok",
+        "reason": null,
+        "candidates": 3
+      },
+      "same_files": {
+        "status": "ok",
+        "reason": null,
+        "candidates": 4,
+        "paths": [
+          "registry/blob.go",
+          "registry/blob_test.go",
+          "docs/blob.md"
+        ]
+      },
+      "title_keywords": {
+        "status": "ok",
+        "reason": null,
+        "candidates": 1,
+        "keywords": [
+          "blob",
+          "token",
+          "signing"
+        ]
+      }
+    },
+    "items": [
+      {
+        "number": 90,
+        "title": "blob host",
+        "url": "https://github.com/acme/repo/pull/90",
+        "state": "merged",
+        "probes": [
+          "same_author",
+          "same_files",
+          "title_keywords"
+        ],
+        "relevance": "same author (dev-one); title keyword \"blob\"; touches registry/blob.go; touches registry/blob_test.go"
+      },
+      {
+        "number": 80,
+        "title": "docs pass",
+        "url": "https://github.com/acme/repo/pull/80",
+        "state": "closed",
+        "probes": [
+          "same_files"
+        ],
+        "relevance": "touches docs/blob.md"
+      },
+      {
+        "number": 70,
+        "title": "older",
+        "url": "https://github.com/acme/repo/pull/70",
+        "state": "merged",
+        "probes": [
+          "same_author"
+        ],
+        "relevance": "same author (dev-one)"
+      }
+    ]
+  }
+}
