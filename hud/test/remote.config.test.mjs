@@ -40,6 +40,7 @@ test("remoteConfig reads url and host, defaulting host to this machine's name", 
     url: "gs://b/hud",
     host: "laptop",
     auth: "auto",
+    archiveDays: 14,
     stores: [{ name: "ws", host: "workspace" }],
     warns: [],
   });

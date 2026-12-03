@@ -386,6 +386,9 @@ hud remote pull [--dry-run]       # every [read.<name>] remote store -> its cach
 hud remote run [--once] [--interval <s>]   # push then pull, every 60s by default
 hud remote status [--json]        # the last push and each store's last pull
 hud remote restore <host> [--to <dir>] [--force]   # a host's tree back into HUD_ROOT
+hud remote archive [--dry-run]    # today's git bundle -> <url>/archive/<host>/<day>.bundle
+hud remote archive --list         # this host's archives
+hud remote archive --get [<day>] --to <file>   # one archive (the newest without <day>)
 ```
 
 `restore` is the first-boot step on a machine whose home disk is new: write
@@ -402,7 +405,8 @@ so:
   restore leaves the tree as it was, and the rerun reuses what the staging copy
   already holds.
 - **It restores files, not history.** `.git` is never pushed, so the restored
-  tree is not a repository; restore says so, and how to fix it. Empty
+  tree is not a repository; restore says so, and how to rebuild the history
+  from an archive (below). Empty
   directories are not pushed either, so a section with nothing in it comes back
   when something is written there.
 
@@ -415,6 +419,23 @@ The existing verbs call these, so nothing new has to be typed:
   `pulled` or `failed` row each. A failure exits 1.
 - **`hud status`** lists each remote store as `remote`, with its host and the
   time and result of its last pull.
+
+**Daily archives keep the history.** The push mirrors the working tree,
+deletions included, and skips dot-prefixed paths, so neither `.git` nor
+`boards/.history` reaches the remote through it. Once a day `run` also puts a
+`git bundle --all` of the tree at `archive/<host>/<YYYY-MM-DD>.bundle`, after
+checking that git reads the bundle back. A bundle is the whole repository in
+one file: `git clone <file> <dir>` rebuilds every commit and branch. Archives
+sit outside `hosts/`, the only prefix a push deletes in, so a push never
+removes one; the newest `archive_days` days are kept (default 14, `0` turns
+archiving off), and a tree that is not a git repository is skipped. To rebuild
+a machine:
+
+```sh
+hud remote archive --get --to /tmp/hud.bundle
+git clone /tmp/hud.bundle ~/hud
+hud remote restore <this host> --force    # anything newer than the archive
+```
 
 `run` is the loop a service runs so a machine stays current with nothing
 typed. It re-reads the config every cycle, records every result for

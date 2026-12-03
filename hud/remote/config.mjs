@@ -4,6 +4,7 @@
 //   url  = "gs://<bucket>/<path>"
 //   host = "<name>"     # optional; this machine's prefix, default its hostname
 //   auth = "metadata"   # optional; auto | adc | metadata | gcloud (auth.mjs)
+//   archive_days = 14   # optional; daily git bundles kept (archive.mjs); 0 turns them off
 //
 //   [read.<name>]
 //   remote = "<host>"   # read another machine's prefix instead of a `path`
@@ -16,6 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { DEFAULT_KEEP_DAYS } from "./archive.mjs";
 import { AUTH_MODES } from "./auth.mjs";
 import { hostPrefix } from "./sync.mjs";
 
@@ -54,6 +56,12 @@ export function remoteConfig(cfg, { hostname = os.hostname } = {}) {
     else warns.push(`[remote] auth must be one of ${AUTH_MODES.join(", ")}; using auto`);
   }
 
+  let archiveDays = DEFAULT_KEEP_DAYS;
+  if (r.archive_days !== undefined) {
+    if (Number.isInteger(r.archive_days) && r.archive_days >= 0) archiveDays = r.archive_days;
+    else warns.push(`[remote] archive_days must be a whole number of days (0 turns archives off); using ${DEFAULT_KEEP_DAYS}`);
+  }
+
   const stores = [];
   const read = isTable(cfg?.read) ? cfg.read : {};
   for (const [name, entry] of Object.entries(read)) {
@@ -64,7 +72,7 @@ export function remoteConfig(cfg, { hostname = os.hostname } = {}) {
     }
     stores.push({ name, host: entry.remote });
   }
-  return { url, host, auth, stores, warns };
+  return { url, host, auth, archiveDays, stores, warns };
 }
 
 /**

@@ -457,6 +457,11 @@ the same object, so there is nothing to merge. What a push sends is the tree
 walk's own view (dotfiles, `.git`, `.generated` and `_hud` are skipped, and so
 are symlinks and `hud.local.toml`).
 
+`archive_days` (optional, default 14) is how many daily git bundles of the
+tree `hud remote run` keeps under `<url>/archive/<host>/`; `0` turns them off.
+They carry the history the push leaves out; see
+[CLI.md](CLI.md#syncing-through-a-remote).
+
 A pull builds a complete copy beside the current one and swaps a `current`
 symlink onto it, so the HUD serves the old tree or the new one and never a
 mix. A pull that fails keeps the last good copy, and `hud status` marks the
