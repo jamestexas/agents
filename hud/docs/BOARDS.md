@@ -175,6 +175,27 @@ contributes rows, edges and the sources it read:
 |---|---|
 | `rows` | rows typed into the spec, with any shape, `external`, `url` and cells |
 | `edges` | edges between rows; one with a `why` is `inferred`, one without is `dep` |
+| `beads` | the beads named in `ids`, read from the rsry store of `checkout`, as rows, with the dependencies between them as edges |
+
+A `beads` block reads `rsry bead export --jsonl --status all` in `checkout`
+(`~` is expanded), which is the listing that carries each bead's
+dependencies. Rows keep the order of `ids`; a row's label is the bead's
+title and its status is the bead's status in words (`in_progress` →
+`In Progress`, `done` and `closed` → `Done`). `epic` names one of the ids:
+that row's `sub` is `epic` and the others' is `part of <epic>`. `cells` maps
+a column id to a bead field (`status`, `issue_type`, `priority`, `owner`, …);
+a `status` cell carries the raw status as its chip. A dependency on a bead
+the block does not list is left off. When rsry cannot run, or an id is not
+in the store, the row's status says `Unknown: …` and the build warns rather
+than fails, so a board with a broken source is visibly broken.
+
+```json
+{ "kind": "beads", "checkout": "~/src/project", "epic": "proj-a1", "ids": ["proj-a1", "proj-b2", "proj-c3"],
+  "cells": { "status": "status", "type": "issue_type" } }
+```
+
+Cells a bead does not carry (an estimate, a linked ticket) go in a `rows`
+block after it, naming the same ids.
 
 A later block that names a row an earlier block produced adds to that row
 instead of repeating it. That lets a block that only works out a status sit on
