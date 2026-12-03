@@ -16,6 +16,9 @@
 //                A Blocking finding also may not rest on a `kind: behavior`
 //                claim that was read rather than run, unless the claim says
 //                why it is `unobservable` here
+//   3b. audience: from postable.mjs — no Blocking finding is reviewer-only,
+//                and the verdict line does not turn on a ledger row that only
+//                reviewer-only or already-raised findings rest on
 //   4. outputs:  only for a run with events.jsonl — every phase the run
 //                entered recorded an output (state.mjs output) or was skipped
 //   5. observe:  only for a run whose claims use observations — every RAN
@@ -31,6 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { splitCells } from './cells.mjs';
 import { fold } from './runstate.mjs';
+import { classifyRun, counts } from './postable.mjs';
 
 const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
@@ -169,6 +173,30 @@ gate('blocking', (fail, pass) => {
   }
   if (!bad) pass(`${blocking.length} finding(s), evidence-backed`);
 });
+
+// 3b. audience: findings held back from the post (reviewer-only, or already
+// raised in an existing thread; postable.mjs decides which) never decide the
+// verdict. A Blocking finding is never reviewer-only, and the verdict line may
+// not turn on a ledger row that only held-back findings rest on.
+// Silent when nothing is held back, so a run without such findings reads as
+// it always did.
+const classified = classifyRun(run);
+if (classified?.some((f) => f.disposition !== 'post')) {
+  gate('audience', (fail, pass) => {
+    let bad = false;
+    for (const f of classified) {
+      if (f.tag === 'Blocking' && f.disposition === 'reviewer') { bad = true; fail(`"${f.title}" is Blocking but reviewer-only; a finding that blocks is the author's to hear`); }
+    }
+    const verdictLine = (read('summary.md') ?? '').split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const afterRow = verdictLine.match(/\brows?\b(.*)$/i)?.[1] ?? '';
+    const named = [...afterRow.matchAll(/\d+/g)].map((m) => Number(m[0]));
+    for (const n of named) {
+      const resting = classified.filter((f) => (f.rows || []).map(Number).includes(n));
+      if (resting.length && resting.every((f) => f.disposition !== 'post')) { bad = true; fail(`the verdict turns on ledger row ${n}, which only reviewer-only or already-raised findings rest on`); }
+    }
+    if (!bad) pass(counts(classified));
+  });
+}
 
 // 4. outputs: every phase the run entered left its output, or was recorded
 // as skipped. Only for a run with events.jsonl; an older run has no record

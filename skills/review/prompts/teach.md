@@ -11,19 +11,28 @@ Write three files:
   (APPROVE | REQUEST_CHANGES | COMMENT, and the ledger row it turned on),
   `**What to do next**` (imperative steps). Name the PR and any ticket id;
   never a bead id or a commit sha here.
-  The verdict rule: REQUEST_CHANGES if any confirmed finding is Blocking.
-  COMMENT if there is no Blocking but at least one Question whose answer
-  could become Blocking for THIS PR (say which row). Otherwise APPROVE, with
-  the Non-blocking items and Questions posted as comments. Name the ledger
-  row the verdict turned on either way. One cap applies after the rule:
-  if `probes/core/pr-checks.out` shows any check failing or still pending,
-  or that probe is UNAVAILABLE, an APPROVE becomes COMMENT, and the verdict
-  line names the checks. The code may be fine, but an approval on an
-  unfinished or red PR claims something nobody saw. A check that waits on a
-  review (a codeowners or approval gate) doesn't count. It is pending because
-  the approval hasn't been posted yet, so capping on it would block the very
-  approval it waits for. Name it in the verdict line instead. Phase 7
-  re-checks this against the live PR before posting.
+  The verdict rule works on the findings `{{WORK}}/postable.json` lists under
+  `post`. A finding under `reviewer` (`audience: "reviewer"`: sibling-PR
+  merge order or conflicting edits, which the authors sequence themselves)
+  or under `already_raised` (an existing thread raises it) never decides the
+  verdict, and the verdict line never names its row. REQUEST_CHANGES if any
+  posted finding is Blocking. COMMENT if there is no Blocking but at least one
+  posted Question whose answer could become Blocking for THIS PR (say which
+  row). Otherwise APPROVE, with the posted Non-blocking items and Questions as
+  comments. Name the ledger row the verdict turned on either way.
+  One cap applies after the rule, and only a check that failed triggers it:
+  if `probes/core/pr-checks.out` shows a check that failed, an APPROVE
+  becomes COMMENT and the verdict line names the check. Checks still running,
+  a check in an unknown state, or an UNAVAILABLE checks probe do not cap:
+  GitHub's required checks gate the merge, so the approval presumes they
+  pass. List them in the verdict line instead. A check that waits on a review
+  (a codeowners or approval gate) doesn't count either way: it waits for the
+  approval itself. Phase 7 re-checks this against the live PR before posting.
+  `**What to do next**` covers only the posted findings. After it, when
+  `postable.json` holds any, add `**For you only**` (the reviewer-only
+  findings, as an FYI for the operator's planning) and `**Already raised**`
+  (each held-back finding with its thread link and the author's answer, if
+  any, suggesting a reply on that thread instead of a new comment).
   When the ledger has `prior finding` rows (a re-review), `summary.md`
   carries a `**Since the last review**` table right after the verdict line
   (the verdict stays first; the table comes before everything else), one
