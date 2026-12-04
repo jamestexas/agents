@@ -101,6 +101,28 @@ shell, not the note: that is not a missing route.
 what you need when you are reading an existing entry, editing one in place, or
 writing into a tree whose `HUD.md` (§1) overrides something here.
 
+## 2b. Look at the project before adding to it
+
+Before you write anything into `projects/<project>/`, run:
+
+```bash
+hud project <project>          # or --json
+```
+
+It lists what the project already holds (its brief, boards, pages, specs,
+notes, PR folders) and its **loose ends**: a merged PR's folder, a board not
+regenerated in a month, a generated page beside the boards that may have
+replaced it, a brief far behind the notes. Use it to:
+
+- **Update before you add.** A board, page or note that already covers the
+  subject is edited in place; a second one is how a project accumulates cruft.
+- **Report loose ends; don't act on them.** Tell the user which ones you saw.
+  Moving finished work is `hud tidy --apply`'s job and the user's call, and
+  deleting a page or board is never yours.
+
+The same view is the page at `/p/<project>`; give the user that link when the
+answer is "here is everything in this project".
+
 ## 3. The frontmatter contract
 
 Every field is optional; a bare markdown file is a valid entry. These tables
