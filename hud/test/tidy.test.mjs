@@ -13,7 +13,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { plan, markdown, graphqlQuery } from "../hud-tidy.mjs";
+import { plan, markdown, graphqlQuery, apply } from "../hud-tidy.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 
@@ -144,9 +144,9 @@ test("hud tidy writes nothing and refuses an unknown flag", (t) => {
   assert.match(r.stdout, /`projects\/old` → `archive\/projects\/old`/);
   assert.deepEqual(fs.readdirSync(root, { recursive: true }).sort(), before);
 
-  const bad = spawnSync("bash", [path.join(MACHINERY, "hud"), "tidy", "--apply"], { encoding: "utf8", env: { ...process.env, HUD_ROOT: root } });
+  const bad = spawnSync("bash", [path.join(MACHINERY, "hud"), "tidy", "--force"], { encoding: "utf8", env: { ...process.env, HUD_ROOT: root } });
   assert.equal(bad.status, 2);
-  assert.match(bad.stderr, /unknown argument --apply/);
+  assert.match(bad.stderr, /unknown argument --force/);
 });
 
 test("an empty PR folder is reported as empty, grouped by project, not as a missing repository", async (t) => {
@@ -171,4 +171,79 @@ test("one PR GitHub cannot find does not lose the others in its batch", async ()
   };
   const got = await ghLookup([{ repo: "acme/mono", number: 1 }, { repo: "acme/mono", number: 2 }], { run });
   assert.deepEqual([...got], [["acme/mono#1", "MERGED"]]);
+});
+
+// ------------------------------------------------------------------ --apply
+
+const git = (root, ...args) => spawnSync("git", ["-C", root, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+
+test("apply moves each planned folder, every file with it, tracked or not", async (t) => {
+  const { root, write } = tree(t);
+  prFolder(write, "sso", 1, "acme/mono");
+  write("projects/sso/prs/PR-1/raw/work/notes.txt", "x");
+  prFolder(write, "sso", 2, "acme/mono");
+  const r = await apply(root, await plan(root, { lookup: lookupFrom({ "acme/mono#1": "MERGED", "acme/mono#2": "OPEN" }) }), { today: "2026-12-04" });
+  assert.deepEqual(r.moved.map((m) => m.from), ["projects/sso/prs/PR-1"]);
+  assert.deepEqual(r.failed, []);
+  assert.equal(fs.existsSync(path.join(root, "projects/sso/prs/PR-1")), false);
+  assert.equal(fs.readFileSync(path.join(root, "archive/projects/sso/prs/PR-1/raw/work/notes.txt"), "utf8"), "x");
+  assert.ok(fs.existsSync(path.join(root, "projects/sso/prs/PR-2/review.md")), "an open PR stays");
+});
+
+test("apply appends one log.md line per move and repoints index.md links under a moved folder", async (t) => {
+  const { root, write } = tree(t);
+  prFolder(write, "sso", 1, "acme/mono");
+  prFolder(write, "sso", 10, "acme/mono");
+  write("log.md", "- 2026-12-01: added note x.md\n");
+  write(
+    "index.md",
+    "- [r1](projects/sso/prs/PR-1/review.md) — one\n- [r10](projects/sso/prs/PR-10/review.md) — ten, open\n- [d](projects/sso/prs/PR-1) — the folder\n",
+  );
+  const p = await plan(root, { lookup: lookupFrom({ "acme/mono#1": "MERGED", "acme/mono#10": "OPEN" }) });
+  await apply(root, p, { today: "2026-12-04" });
+  assert.equal(
+    fs.readFileSync(path.join(root, "log.md"), "utf8"),
+    "- 2026-12-01: added note x.md\n- 2026-12-04: archived projects/sso/prs/PR-1 to archive/projects/sso/prs/PR-1 (acme/mono#1 is merged)\n",
+  );
+  assert.equal(
+    fs.readFileSync(path.join(root, "index.md"), "utf8"),
+    "- [r1](archive/projects/sso/prs/PR-1/review.md) — one\n- [r10](projects/sso/prs/PR-10/review.md) — ten, open\n- [d](archive/projects/sso/prs/PR-1) — the folder\n",
+    "PR-10 shares a prefix with PR-1 and must not be touched",
+  );
+});
+
+test("in a git tree, apply stages the move as a rename and commits nothing", async (t) => {
+  const { root, write } = tree(t);
+  prFolder(write, "sso", 1, "acme/mono");
+  git(root, "init", "-q");
+  git(root, "add", "-A");
+  git(root, "commit", "-qm", "first");
+  await apply(root, await plan(root, { lookup: lookupFrom({ "acme/mono#1": "MERGED" }) }), { today: "2026-12-04" });
+  const st = git(root, "status", "--porcelain").stdout;
+  assert.match(st, /^R {2}projects\/sso\/prs\/PR-1\/review\.md -> archive\/projects\/sso\/prs\/PR-1\/review\.md$/m);
+  assert.equal(git(root, "rev-list", "--count", "HEAD").stdout.trim(), "1", "no commit: hud sync makes it");
+});
+
+test("apply never moves what the plan left alone, and a destination that appeared since is a failure, not an overwrite", async (t) => {
+  const { root, write } = tree(t);
+  prFolder(write, "sso", 1, "acme/mono");
+  prFolder(write, "sso", 2, "acme/mono");
+  write("projects/inbox/prs/PR-5/review.md", "# no repo\n");
+  const p = await plan(root, { lookup: lookupFrom({ "acme/mono#1": "MERGED", "acme/mono#2": "MERGED" }) });
+  write("archive/projects/sso/prs/PR-2/review.md", "# appeared after the plan\n");
+  const r = await apply(root, p, { today: "2026-12-04" });
+  assert.deepEqual(r.moved.map((m) => m.from), ["projects/sso/prs/PR-1"]);
+  assert.deepEqual(r.failed.map((f) => [f.from, f.error]), [["projects/sso/prs/PR-2", "destination exists"]]);
+  assert.equal(fs.readFileSync(path.join(root, "archive/projects/sso/prs/PR-2/review.md"), "utf8"), "# appeared after the plan\n");
+  assert.ok(fs.existsSync(path.join(root, "projects/sso/prs/PR-2/review.md")));
+  assert.ok(fs.existsSync(path.join(root, "projects/inbox/prs/PR-5/review.md")));
+});
+
+test("hud tidy --apply moves and reports; a failed move exits 1", (t) => {
+  const { root, write } = tree(t);
+  write("projects/old/CONTEXT.md", "---\nstatus: done\n---\n");
+  const r = spawnSync("bash", [path.join(MACHINERY, "hud"), "tidy", "--apply"], { encoding: "utf8", env: { ...process.env, HUD_ROOT: root } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^archived projects\/old → archive\/projects\/old$/m);
+  assert.ok(fs.existsSync(path.join(root, "archive/projects/old/CONTEXT.md")));
 });

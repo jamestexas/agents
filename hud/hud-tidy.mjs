@@ -1,6 +1,7 @@
 #!/usr/bin/env node
-// hud tidy [--json] — what would leave the live tree for archive/. It moves
-// nothing: every line is a proposal, the same posture as `hud lint`.
+// hud tidy [--json] [--apply] — what would leave the live tree for archive/.
+// Bare, it moves nothing: every line is a proposal, the same posture as
+// `hud lint`. --apply makes exactly the moves that report lists.
 //
 // The tree only grows unless finished work leaves it, and nothing moved it
 // before: archive/ existed but was filled by hand. Two rules, both decided by
@@ -17,7 +18,7 @@
 // The archive mirrors the live tree's paths, so a move never invents a level.
 // A folder whose repository cannot be told, or whose state did not come
 // back, is reported as unknown and left where it is: unknown is not finished.
-import { execFile } from "node:child_process";
+import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { defaultRoot, parseFrontmatter } from "./server.mjs";
@@ -181,6 +182,65 @@ export function markdown(r) {
   return out.join("\n") + "\n";
 }
 
+const today = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+};
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/**
+ * Make the plan's moves, and only those. Each folder is renamed whole, so a
+ * review run's untracked raw/ goes with it. A destination that appeared
+ * since the plan fails that move rather than overwriting anything. Then the
+ * bookkeeping every write owes: one log.md line per move, and index.md links
+ * under a moved folder repointed. In a git tree the move is staged so git
+ * records a rename; nothing is committed — `hud sync` does that.
+ *
+ * @returns {{moved: object[], failed: {from, to, error}[]}}
+ */
+export async function apply(root, planned, { today: day = today() } = {}) {
+  const moved = [];
+  const failed = [];
+  for (const m of planned.moves) {
+    const from = path.join(root, m.from);
+    const to = path.join(root, m.to);
+    if (exists(to)) {
+      failed.push({ from: m.from, to: m.to, error: "destination exists" });
+      continue;
+    }
+    try {
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      fs.renameSync(from, to);
+      moved.push(m);
+    } catch (err) {
+      failed.push({ from: m.from, to: m.to, error: err.message });
+    }
+  }
+  if (!moved.length) return { moved, failed };
+
+  const logPath = path.join(root, "log.md");
+  const lines = moved.map((m) => `- ${day}: archived ${m.from} to ${m.to} (${m.why})\n`).join("");
+  const log = exists(logPath) ? fs.readFileSync(logPath, "utf8") : "";
+  fs.writeFileSync(logPath, log + (log && !log.endsWith("\n") ? "\n" : "") + lines);
+
+  const indexPath = path.join(root, "index.md");
+  if (exists(indexPath)) {
+    let index = fs.readFileSync(indexPath, "utf8");
+    // A link to the folder itself, or to anything under it; PR-1 must not
+    // catch PR-10, so the path ends at `/` or the closing paren.
+    for (const m of moved) index = index.replace(new RegExp(`\\]\\(${escapeRe(m.from)}(?=[/)])`, "g"), `](${m.to}`);
+    fs.writeFileSync(indexPath, index);
+  }
+
+  const inGit = spawnSync("git", ["-C", root, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8" }).stdout.trim() === "true";
+  if (inGit) {
+    const paths = moved.flatMap((m) => [m.from, m.to]).concat(["log.md", "index.md"].filter((f) => exists(path.join(root, f))));
+    spawnSync("git", ["-C", root, "add", "-A", "--", ...paths], { encoding: "utf8" });
+  }
+  return { moved, failed };
+}
+
 const real = (p) => {
   try {
     return fs.realpathSync(p);
@@ -190,11 +250,24 @@ const real = (p) => {
 };
 if (process.argv[1] && real(process.argv[1]) === real(new URL(import.meta.url).pathname)) {
   const args = process.argv.slice(2);
-  const bad = args.find((a) => a !== "--json");
+  const bad = args.find((a) => a !== "--json" && a !== "--apply");
   if (bad) {
-    console.error(`hud tidy: unknown argument ${bad} — use --json or nothing`);
+    console.error(`hud tidy: unknown argument ${bad} — use --json, --apply, or nothing`);
     process.exit(2);
   }
-  const report = await plan(process.env.HUD_ROOT || defaultRoot());
-  process.stdout.write(args.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : markdown(report));
+  const root = process.env.HUD_ROOT || defaultRoot();
+  const report = await plan(root);
+  if (!args.includes("--apply")) {
+    process.stdout.write(args.includes("--json") ? `${JSON.stringify(report, null, 2)}\n` : markdown(report));
+  } else {
+    const r = await apply(root, report);
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify(r, null, 2)}\n`);
+    else {
+      for (const m of r.moved) process.stdout.write(`archived ${m.from} → ${m.to}\n`);
+      for (const f of r.failed) process.stdout.write(`failed ${f.from} → ${f.to}: ${f.error}\n`);
+      const left = report.unknown.length + report.conflicts.length;
+      process.stdout.write(`${r.moved.length} moved, ${r.failed.length} failed${left ? `, ${left} left alone (run hud tidy to see why)` : ""}\n`);
+    }
+    process.exitCode = r.failed.length ? 1 : 0;
+  }
 }
