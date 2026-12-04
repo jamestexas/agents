@@ -57,9 +57,11 @@ test("the shell keeps its two card panels, reviews first, each with a title the 
 
 test("one renderer: renderCard is defined once and is the only thing that draws a card", () => {
   assert.equal((html.match(/function renderCard\(/g) || []).length, 1);
-  // Defined, called for a vanished card, called for a loaded card. Fewer
+  // Defined, called for a vanished card, called for a loaded card, and called
+  // again on the last response when a reader changes a card's order. Fewer
   // means a path that never renders.
-  assert.equal((html.match(/renderCard\(/g) || []).length, 3);
+  assert.equal((html.match(/renderCard\(/g) || []).length, 4);
+  assert.match(html, /renderCard\(mount\.lastResp, mount\)/, "a re-sort redraws through it");
   assert.match(LOADERS, /renderCard\(resp, wrap\)/, "loadCard renders through it");
   assert.match(LOADERS, /renderCard\(null, wrap\)/, "a card whose stanza is gone is hidden through it");
   for (const gone of ["loadBoard", "loadReviews", "buildBoard", "buildReviews", "BOARD_COLUMNS", "REVIEW_COLUMNS", "boardItems", "reviewRow(", "reviewStateCells"]) {
