@@ -508,8 +508,9 @@ renamed whole, so a review run's untracked `raw/` goes with it. A destination
 that appeared since the plan fails that move instead of overwriting it, and
 any failure exits 1. Empty PR folders are removed, each re-checked first so
 a review that started writing into one keeps it, along with a `prs/` they
-leave empty (never the project folder). Then the bookkeeping: one `log.md` line per move or removal, and
-every `index.md` link to or under a moved folder repointed. In a git tree the
+leave empty (never the project folder). Then the bookkeeping: one `log.md`
+line per move or removal, and every `index.md` link to or under a moved
+folder repointed. In a git tree the
 moves are staged, so git records renames; nothing is committed, which is
 `hud sync`'s job.
 
