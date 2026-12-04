@@ -101,7 +101,9 @@ async function doPush({ root, rc }, dryRun) {
 async function doArchive({ root, rc }, dryRun, { daily = false } = {}) {
   if (!rc.host || rc.archiveDays === 0) return true;
   const last = readStatus().archive;
-  if (daily && last?.ok && last.day === archiveDay()) return true;
+  // A skip is not the day's archive: a tree that gets its first commit later
+  // today is archived on the next cycle, not tomorrow's.
+  if (daily && last?.ok && !last.skipped && last.day === archiveDay()) return true;
   const at = new Date().toISOString();
   try {
     const r = await archive({ root, backend: openBackend(rc.url, { auth: rc.auth }), host: rc.host, keep: rc.archiveDays, dryRun });
@@ -110,7 +112,9 @@ async function doArchive({ root, rc }, dryRun, { daily = false } = {}) {
     if (r.skipped) process.stdout.write(`archive ${rc.host}: skipped, ${root} is ${r.skipped}\n`);
     else process.stdout.write(r.made ? `${verb} ${rc.host}: ${r.name}${r.size === null ? "" : ` (${r.size} bytes)`}${pruned}\n` : `archive ${rc.host}: ${r.name} already there${pruned}\n`);
     if (!dryRun) record((st) => {
-      st.archive = { ok: true, at, host: rc.host, day: r.day, name: r.name, made: r.made, pruned: r.pruned.length, ...(r.skipped ? { skipped: r.skipped } : {}) };
+      st.archive = r.skipped
+        ? { ok: true, at, host: rc.host, day: r.day, skipped: r.skipped }
+        : { ok: true, at, host: rc.host, day: r.day, name: r.name, made: r.made, pruned: r.pruned.length };
     });
     return true;
   } catch (err) {
@@ -180,13 +184,15 @@ function printStatus(json) {
     process.stdout.write(`${JSON.stringify(st, null, 2)}\n`);
     return;
   }
+  const state = (r) => (!r.ok ? "FAILED " : r.skipped ? "skipped" : "ok     ");
+  const why = (r) => (!r.ok ? `  ${r.error}` : r.skipped ? `  ${r.skipped}` : "");
   const row = (label, r) =>
-    r ? `  ${label.padEnd(12)} ${r.ok ? "ok    " : "FAILED"} ${r.at}${r.ok ? "" : `  ${r.error}`}\n` : `  ${label.padEnd(12)} never\n`;
+    r ? `  ${label.padEnd(12)} ${state(r)} ${r.at}${why(r)}\n` : `  ${label.padEnd(12)} never\n`;
   process.stdout.write(`remote status (${statusPath()})\n`);
   process.stdout.write(row("push", st.push));
   for (const [name, r] of Object.entries(st.pull || {})) process.stdout.write(row(`pull ${name}`, r));
   const a = st.archive;
-  process.stdout.write(row("archive", a).replace(/\n$/, a?.ok ? `  ${a.name}\n` : "\n"));
+  process.stdout.write(row("archive", a).replace(/\n$/, a?.ok && a.name ? `  ${a.name}\n` : "\n"));
 }
 
 const USAGE =
