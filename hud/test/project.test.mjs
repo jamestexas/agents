@@ -168,6 +168,32 @@ test("/api/project serves the same document, 404s a non-project, and writes noth
   assert.deepEqual(census(root), before, "reading a project changed nothing on disk");
 });
 
+test("every note is listed, not just the newest few", (t) => {
+  const extra = {};
+  for (let d = 1; d <= 12; d++) extra[`projects/beta/notes/2026-04-${String(d).padStart(2, "0")}-n.md`] = `# Note ${d}\n`;
+  const inv = projectInventory(tree(t, extra), "beta", { now: NOW });
+  assert.equal(inv.notes.length, 13);
+  assert.equal(inv.notes_total, 13);
+});
+
+test("a summary carries what the home table and the nav show", (t) => {
+  const [alpha] = projectSummaries(tree(t), { now: NOW });
+  assert.deepEqual(Object.keys(alpha).sort(), ["loose_ends", "newest", "notes", "project", "status", "title"]);
+  assert.equal(alpha.notes, 2);
+  assert.equal(alpha.newest, "2026-06-20");
+});
+
+test("/api/projects serves the summaries and writes nothing", async (t) => {
+  const root = tree(t);
+  const before = census(root);
+  const { get, verb } = await serve(t, root);
+  const res = await get("/api/projects");
+  assert.equal(res.status, 200);
+  assert.deepEqual((await res.json()).projects.map((p) => p.project), ["alpha", "beta"]);
+  assert.equal((await verb("POST", "/api/projects")).status, 405);
+  assert.deepEqual(census(root), before);
+});
+
 test("/p/<project> is a deep link to the app shell; anything deeper is refused", async (t) => {
   assert.deepEqual(resolveRoute("/p/alpha"), { kind: "project", project: "alpha" });
   assert.equal(resolveRoute("/p/alpha/notes").kind, "invalid");

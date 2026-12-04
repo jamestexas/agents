@@ -121,3 +121,20 @@ test("the project page reads /api/project, says when there is no such project, a
   }
   assert.ok(!/method:\s*"(POST|PUT|DELETE)"/.test(view), "no verb but GET");
 });
+
+test("three columns: a nav of projects and sections, the content, the live column", () => {
+  assert.match(html, /<main>\s*(<!--[\s\S]*?-->\s*)?<nav id="nav"/, "the nav is the first column");
+  assert.match(html, /grid-template-columns: 220px minmax\(0, 1fr\) 340px/);
+  assert.match(fn("loadProjects"), /fetch\("\/api\/projects"/);
+  const nav = fn("renderNav");
+  assert.match(nav, /projectUrl\(g\.name\)/, "a project links to its page");
+  assert.match(nav, /!byName\.has\(g\.name\)\) continue/, "a mounted group with no project folder is left out");
+  assert.match(nav, /section\.entries\.length > NAV_LIST_MAX/, "a long section is a link, not a list");
+  assert.match(fn("markNav"), /aria-current/);
+  assert.match(fn("markNav"), /\/\^\\\/n\\\/projects\\\//, "a note in a project marks the project");
+  assert.match(fn("applyLocation"), /markNav\(\)/);
+  const home = fn("renderHome");
+  assert.match(home, /projectLink\(p\.project\)/);
+  assert.match(home, /listView\.prepend\(box\)/, "the table sits above the tree");
+  assert.ok(!/method:\s*"(POST|PUT|DELETE)"/.test(nav + home), "no verb but GET");
+});

@@ -71,7 +71,7 @@ import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.m
 // Re-exported for the `hud` script's config probe, which imports only this module.
 export { remoteConfig, remoteStoreRows };
 import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
-import { projectInventory } from "./project.mjs";
+import { projectInventory, projectSummaries } from "./project.mjs";
 
 export { tokenizeCommand };
 
@@ -2303,6 +2303,7 @@ function handle(req, res, root, uiDir, dyn, refresh) {
   if (pathname === "/api/cards") return serveCardsList(res, root);
   if (pathname === "/api/page") return servePage(res, root, url.searchParams.get("path"));
   if (pathname === "/api/project") return serveProject(res, root, url.searchParams.get("name"));
+  if (pathname === "/api/projects") return sendJson(res, 200, { projects: projectSummaries(root) });
   const cardName = cardNameOf(pathname);
   if (cardName !== null) return serveCardRoute(req, res, root, url, dyn, cardName);
   if (pathname === "/api/reviews") return serveLegacy(res, root, url, dyn, "reviews");
