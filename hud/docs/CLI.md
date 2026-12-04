@@ -478,6 +478,30 @@ Two refusals:
 - **An object name that would land outside the cache, or bytes that do not
   match the listed md5, fail the pull.** The last good copy stays.
 
+## Tidying finished work into the archive
+
+```sh
+hud tidy          # what would move to archive/, and why
+hud tidy --json
+```
+
+The tree only grows unless finished work leaves it. `tidy` reports what would
+move, decided by a fact rather than by age, and moves nothing:
+
+- **A PR folder whose pull request is merged or closed**:
+  `projects/<p>/prs/PR-N` → `archive/projects/<p>/prs/PR-N`. The repository
+  comes from the review run's `raw/state.json`, else from the first
+  `owner/repo#N` in the folder's markdown; the state from one GitHub GraphQL
+  query per repository, through `gh`.
+- **A project whose `CONTEXT.md` says `status: done`**: `projects/<p>` →
+  `archive/projects/<p>`, its PR folders with it.
+
+The archive mirrors the live paths, so a move never adds a level. A folder
+whose repository or state is unknown is listed and left alone; unknown is not
+finished. A destination that already exists is a conflict, not a move. Empty
+PR folders (a skeleton with no files) are counted per project: there is
+nothing in them to archive.
+
 ## Mail between hosts
 
 When two machines sync through a remote, an agent on one can leave a note for

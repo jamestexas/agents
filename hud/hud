@@ -118,6 +118,9 @@
 #   lint         report tags that restate a path, status or ticket, and notes
 #                that belong in one PR folder or one note (hud-lint.mjs);
 #                writes nothing. --json for the machine form
+#   tidy         report what would move to archive/: PR folders whose pull
+#                request is merged or closed, projects whose CONTEXT.md says
+#                done (hud-tidy.mjs); moves nothing. --json for the machine form
 #   smoke        integration gate against the real tree (smoke.sh)
 #   test         hermetic unit suite (node --test 'test/*.test.mjs')
 #
@@ -2396,6 +2399,7 @@ case "$command" in
     mail) exec node "$MACHINERY_DIR/mail.mjs" "$@" ;;
     index) exec node "$MACHINERY_DIR/hud-index.mjs" "$@" ;;
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
+    tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;
     test) exec node --test "$MACHINERY_DIR/test/*.test.mjs" "$@" ;;
     help | --help | -h) usage 0 ;;
