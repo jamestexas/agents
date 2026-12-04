@@ -89,4 +89,7 @@ function main() {
   console.log(counts(rs));
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();
+// Real paths on both sides: node resolves import.meta.url, but the skill
+// is normally reached through a symlink.
+const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) main();
