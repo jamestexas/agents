@@ -483,6 +483,7 @@ Two refusals:
 ```sh
 hud tidy          # what would move to archive/, and why
 hud tidy --json
+hud tidy --apply  # make exactly those moves
 ```
 
 The tree only grows unless finished work leaves it. `tidy` reports what would
@@ -501,6 +502,14 @@ whose repository or state is unknown is listed and left alone; unknown is not
 finished. A destination that already exists is a conflict, not a move. Empty
 PR folders (a skeleton with no files) are counted per project: there is
 nothing in them to archive.
+
+`--apply` re-plans and makes only the moves the report lists. Each folder is
+renamed whole, so a review run's untracked `raw/` goes with it. A destination
+that appeared since the plan fails that move instead of overwriting it, and
+any failure exits 1. Then the bookkeeping: one `log.md` line per move, and
+every `index.md` link to or under a moved folder repointed. In a git tree the
+moves are staged, so git records renames; nothing is committed, which is
+`hud sync`'s job.
 
 ## Mail between hosts
 

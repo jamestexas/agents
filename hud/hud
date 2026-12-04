@@ -120,7 +120,8 @@
 #                writes nothing. --json for the machine form
 #   tidy         report what would move to archive/: PR folders whose pull
 #                request is merged or closed, projects whose CONTEXT.md says
-#                done (hud-tidy.mjs); moves nothing. --json for the machine form
+#                done (hud-tidy.mjs); moves nothing unless --apply, which
+#                makes those moves, logs them and repoints index.md. --json
 #   smoke        integration gate against the real tree (smoke.sh)
 #   test         hermetic unit suite (node --test 'test/*.test.mjs')
 #
