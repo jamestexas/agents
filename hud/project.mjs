@@ -36,7 +36,7 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 export const STALE_DAYS = 30;
 /** How far CONTEXT.md may lag the newest note before it reads as out of date. */
 export const CONTEXT_LAG_DAYS = 30;
-/** How many notes the inventory lists, newest first; the rest are counted. */
+/** How many notes the text report and the page show before folding the rest. */
 export const RECENT_NOTES = 8;
 
 const isFile = (p) => {
@@ -136,22 +136,29 @@ function filesUnder(root, rel) {
   return out.sort();
 }
 
-/** The project's rows from every `fs` card, each card's rows as the card itself would list them. */
-function cardRows(root, project, now) {
+/**
+ * Every `fs` card's rows, each card's as the card itself would list them. Read
+ * once and filtered per project, so listing every project costs one read.
+ */
+export function allCardRows(root, now = Date.now()) {
   const { cards } = loadCards(loadConfig(root), { hudRoot: root, configFile: CONFIG_TOML });
   const out = [];
   for (const [name, card] of cards) {
     if (!card || card.error || card.kind !== "fs") continue;
-    let items;
     try {
-      items = collectRows(card, { hudRoot: root, configFile: CONFIG_TOML, now }, { scope: card.scope }).items;
+      const items = collectRows(card, { hudRoot: root, configFile: CONFIG_TOML, now }, { scope: card.scope }).items;
+      out.push({ card: name, shape: card.shape, title: card.title ?? name, items });
     } catch {
-      continue;
+      /* a card that cannot be read here is the card's own panel's to report */
     }
-    const mine = items.filter((i) => i && !i.unreadable && i.project === project);
-    if (mine.length) out.push({ card: name, shape: card.shape, title: card.title ?? name, items: mine });
   }
   return out;
+}
+
+function cardRows(all, project) {
+  return all
+    .map((c) => ({ ...c, items: c.items.filter((i) => i && !i.unreadable && i.project === project) }))
+    .filter((c) => c.items.length);
 }
 
 function prDirs(root, project) {
@@ -209,7 +216,7 @@ export async function checkPrs(root, project, { lookup = ghLookup, now = Date.no
  *
  * @param {string} root HUD_ROOT
  * @param {string} project a directory under projects/
- * @param {{now?: number}} [opts]
+ * @param {{now?: number, cards?: object[]}} [opts] `cards` is allCardRows', when already read
  */
 export function projectInventory(root, project, opts = {}) {
   const now = opts.now ?? Date.now();
@@ -243,7 +250,7 @@ export function projectInventory(root, project, opts = {}) {
     }
     return { path: rel, title: mdTitle(text, rel), updated: mtimeOf(path.join(root, rel)) };
   });
-  const cards = cardRows(root, project, now);
+  const cards = cardRows(opts.cards ?? allCardRows(root, now), project);
   const snap = readSnapshot(root, "pr-state");
   const prs = prFolders(root, project, snap?.data?.states ?? {});
   const checkedAt = snap?.data?.checked?.[project] ?? null;
@@ -283,7 +290,7 @@ export function projectInventory(root, project, opts = {}) {
     status,
     context,
     cards,
-    notes: notes.slice(0, RECENT_NOTES),
+    notes,
     notes_total: notes.length,
     specs,
     prs,
@@ -294,9 +301,12 @@ export function projectInventory(root, project, opts = {}) {
 
 /** Every project with its status and how many loose ends it has; the bare command's list. */
 export function projectSummaries(root, opts = {}) {
+  const now = opts.now ?? Date.now();
+  const cards = allCardRows(root, now);
   return listProjects(root).map((p) => {
-    const inv = projectInventory(root, p, opts);
-    return { project: p, status: inv.status, notes: inv.notes_total, loose_ends: inv.loose_ends.length };
+    const inv = projectInventory(root, p, { now, cards });
+    const newest = inv.notes[0]?.date ?? null;
+    return { project: p, status: inv.status, title: inv.context?.title ?? null, notes: inv.notes_total, newest, loose_ends: inv.loose_ends.length };
   });
 }
 
@@ -311,8 +321,9 @@ function textReport(inv) {
     out.push("", `## Specs (${inv.specs.length})`, "");
     for (const s of inv.specs) out.push(`- ${s.title}  ${s.path}`);
   }
-  out.push("", `## Notes (${inv.notes_total}, newest ${inv.notes.length})`, "");
-  for (const n of inv.notes) out.push(`- ${n.title}  ${n.path}`);
+  const recent = inv.notes.slice(0, RECENT_NOTES);
+  out.push("", `## Notes (${inv.notes_total}${inv.notes_total > recent.length ? `, newest ${recent.length}` : ""})`, "");
+  for (const n of recent) out.push(`- ${n.title}  ${n.path}`);
   if (inv.prs.length) {
     const as = inv.pr_state_as_of ? `state as of the --check at ${inv.pr_state_as_of}` : `state unchecked: hud project ${inv.project} --check`;
     out.push("", `## PR folders (${inv.prs.length}; ${as})`, "");
