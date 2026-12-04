@@ -1,0 +1,15 @@
+# Keeps `hud remote run` going: push this tree, pull other hosts', and archive
+# once a day. Machine-specific values (the bucket) stay in
+# $HUD_ROOT/hud.local.toml, never in this file.
+[Unit]
+Description=Sync ~/hud through the [remote] bucket
+
+[Service]
+Environment=HUD_ROOT=%h/hud
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/hud remote run
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target

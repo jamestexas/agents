@@ -442,6 +442,20 @@ typed. It re-reads the config every cycle, records every result for
 `status`, and keeps going after a failure. `--once` runs one cycle and exits
 1 if any part failed.
 
+`run` never commits, and the archive bundles commits only, so a host where
+nobody types `hud sync` archives the same history every day. On Linux,
+`service/systemd/` holds user units for both halves: `hud-remote.service`
+keeps `run` going, and `hud-sync.timer` runs `hud sync` hourly. They run the
+`hud` that `hud link` puts in `~/.local/bin`:
+
+```sh
+hud link
+cp service/systemd/hud-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hud-remote.service hud-sync.timer
+git -C ~/hud config commit.gpgsign false   # a browser signer can't run in a unit
+```
+
 A sync is thousands of requests, so it is built to survive one failing:
 
 - **Each request is retried** on a network error, 408, 429 or 5xx: up to 5

@@ -1,0 +1,12 @@
+# Runs hud-sync.service hourly. Persistent catches up a run missed while the
+# host was stopped.
+[Unit]
+Description=Commit ~/hud hourly
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+Unit=hud-sync.service
+
+[Install]
+WantedBy=timers.target
