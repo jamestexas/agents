@@ -14,6 +14,8 @@
 //               GitHub GraphQL query per repository, through `gh`.
 //   projects    projects/<p> whose CONTEXT.md says `status: done` moves whole
 //               to archive/projects/<p>, its PR folders with it.
+//   empty       projects/<p>/prs/PR-N with no files in it at all is removed;
+//               there is nothing to archive and nothing to lose.
 //
 // The archive mirrors the live tree's paths, so a move never invents a level.
 // A folder whose repository cannot be told, or whose state did not come
@@ -173,7 +175,7 @@ export function markdown(r) {
     for (const u of r.unknown) out.push(`- \`${u.path}\` — ${u.reason}`);
   }
   if (r.empty.length) {
-    out.push("", `## Empty PR folders (${r.empty.length}): no files, nothing to archive`, "");
+    out.push("", `## Empty PR folders to remove (${r.empty.length}): no files in them`, "");
     const per = new Map();
     for (const e of r.empty) per.set(e.split("/")[1], (per.get(e.split("/")[1]) || 0) + 1);
     for (const [p, n] of [...per].sort()) out.push(`- ${p}: ${n}`);
@@ -217,10 +219,25 @@ export async function apply(root, planned, { today: day = today() } = {}) {
       failed.push({ from: m.from, to: m.to, error: err.message });
     }
   }
-  if (!moved.length) return { moved, failed };
+  // Empty PR folders: re-checked here, so a review that started writing
+  // into one since the plan keeps it. rmSync only ever meets directories,
+  // because a folder with any file in it is skipped. A prs/ the removals
+  // leave empty goes too; the project folder never does.
+  const removed = [];
+  for (const rel of planned.empty || []) {
+    const dir = path.join(root, rel);
+    if (!exists(dir) || hasFiles(dir)) continue;
+    fs.rmSync(dir, { recursive: true });
+    removed.push(rel);
+    const prs = path.dirname(dir);
+    if (exists(prs) && !fs.readdirSync(prs).length) fs.rmdirSync(prs);
+  }
+  if (!moved.length && !removed.length) return { moved, failed, removed };
 
   const logPath = path.join(root, "log.md");
-  const lines = moved.map((m) => `- ${day}: archived ${m.from} to ${m.to} (${m.why})\n`).join("");
+  const lines =
+    moved.map((m) => `- ${day}: archived ${m.from} to ${m.to} (${m.why})\n`).join("") +
+    removed.map((rel) => `- ${day}: removed empty ${rel}\n`).join("");
   const log = exists(logPath) ? fs.readFileSync(logPath, "utf8") : "";
   fs.writeFileSync(logPath, log + (log && !log.endsWith("\n") ? "\n" : "") + lines);
 
@@ -238,7 +255,7 @@ export async function apply(root, planned, { today: day = today() } = {}) {
     const paths = moved.flatMap((m) => [m.from, m.to]).concat(["log.md", "index.md"].filter((f) => exists(path.join(root, f))));
     spawnSync("git", ["-C", root, "add", "-A", "--", ...paths], { encoding: "utf8" });
   }
-  return { moved, failed };
+  return { moved, failed, removed };
 }
 
 const real = (p) => {
@@ -265,6 +282,7 @@ if (process.argv[1] && real(process.argv[1]) === real(new URL(import.meta.url).p
     else {
       for (const m of r.moved) process.stdout.write(`archived ${m.from} → ${m.to}\n`);
       for (const f of r.failed) process.stdout.write(`failed ${f.from} → ${f.to}: ${f.error}\n`);
+      if (r.removed.length) process.stdout.write(`removed ${r.removed.length} empty PR folder(s)\n`);
       const left = report.unknown.length + report.conflicts.length;
       process.stdout.write(`${r.moved.length} moved, ${r.failed.length} failed${left ? `, ${left} left alone (run hud tidy to see why)` : ""}\n`);
     }

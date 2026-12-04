@@ -158,7 +158,7 @@ test("an empty PR folder is reported as empty, grouped by project, not as a miss
   const r = await plan(root, { lookup: lookupFrom({ "acme/mono#10": "OPEN" }) });
   assert.deepEqual(r.unknown, []);
   assert.deepEqual(r.empty, ["projects/api/prs/PR-9", "projects/ces/prs/PR-7", "projects/ces/prs/PR-8"]);
-  assert.match(markdown(r), /## Empty PR folders \(3\): no files, nothing to archive\n\n- api: 1\n- ces: 2/);
+  assert.match(markdown(r), /## Empty PR folders to remove \(3\): no files in them\n\n- api: 1\n- ces: 2/);
 });
 
 test("one PR GitHub cannot find does not lose the others in its batch", async () => {
@@ -246,4 +246,32 @@ test("hud tidy --apply moves and reports; a failed move exits 1", (t) => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^archived projects\/old → archive\/projects\/old$/m);
   assert.ok(fs.existsSync(path.join(root, "archive/projects/old/CONTEXT.md")));
+});
+
+test("apply removes empty PR folders, and a prs/ folder they leave empty, and logs each", async (t) => {
+  const { root, write } = tree(t);
+  fs.mkdirSync(path.join(root, "projects/ces/prs/PR-7/raw/work"), { recursive: true });
+  fs.mkdirSync(path.join(root, "projects/api/prs/PR-9"), { recursive: true });
+  prFolder(write, "ces", 10, "acme/mono");
+  write("log.md", "");
+  const r = await apply(root, await plan(root, { lookup: lookupFrom({ "acme/mono#10": "OPEN" }) }), { today: "2026-12-04" });
+  assert.deepEqual(r.removed, ["projects/api/prs/PR-9", "projects/ces/prs/PR-7"]);
+  assert.equal(fs.existsSync(path.join(root, "projects/ces/prs/PR-7")), false);
+  assert.equal(fs.existsSync(path.join(root, "projects/api/prs")), false, "a prs/ left empty goes too");
+  assert.ok(fs.existsSync(path.join(root, "projects/api")), "the project itself stays");
+  assert.ok(fs.existsSync(path.join(root, "projects/ces/prs/PR-10/review.md")), "a prs/ with another folder stays");
+  assert.equal(
+    fs.readFileSync(path.join(root, "log.md"), "utf8"),
+    "- 2026-12-04: removed empty projects/api/prs/PR-9\n- 2026-12-04: removed empty projects/ces/prs/PR-7\n",
+  );
+});
+
+test("apply re-checks: a folder that got a file since the plan is not removed", async (t) => {
+  const { root, write } = tree(t);
+  fs.mkdirSync(path.join(root, "projects/ces/prs/PR-7"), { recursive: true });
+  const p = await plan(root, { lookup: lookupFrom({}) });
+  write("projects/ces/prs/PR-7/raw/heartbeat", "a review started here");
+  const r = await apply(root, p, { today: "2026-12-04" });
+  assert.deepEqual(r.removed, []);
+  assert.equal(fs.readFileSync(path.join(root, "projects/ces/prs/PR-7/raw/heartbeat"), "utf8"), "a review started here");
 });
