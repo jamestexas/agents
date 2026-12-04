@@ -169,3 +169,37 @@ test("hud status shows a remote store that has never been pulled as not pulled",
   assert.equal(st.status, "not pulled");
   assert.equal(j.stores.filter((s) => s.status === "ignored").length, 0);
 });
+
+// A tree that is not a git repository is skipped, not archived. status said
+// "ok" and named a bundle that was never made, and the loop treated the skip
+// as the day's archive, so a tree made a repository that day waited for the
+// next one.
+test("a skipped archive reads as skipped in status, with no bundle named", (t) => {
+  const m = machines(t);
+  const r = hud(m.a, ["remote", "run", "--once"], m.env);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+
+  const s = hud(m.a, ["remote", "status"], m.env);
+  assert.match(s.stdout, /archive\s+skipped\s.*not a git repository/);
+  assert.doesNotMatch(s.stdout, /\.bundle/);
+  const j = JSON.parse(hud(m.a, ["remote", "status", "--json"], m.env).stdout);
+  assert.match(j.archive.skipped, /not a git repository/);
+  assert.equal(j.archive.name, undefined);
+});
+
+test("a skip is not the day's archive: the next cycle archives once the tree has a commit", (t) => {
+  const m = machines(t);
+  assert.equal(hud(m.a, ["remote", "run", "--once"], m.env).status, 0);
+  assert.equal(fs.existsSync(path.join(m.bucket, "archive")), false);
+
+  const git = (...args) => spawnSync("git", ["-C", m.a, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8" });
+  git("init", "-q");
+  git("add", "-A");
+  assert.equal(git("commit", "-qm", "first").status, 0);
+
+  const r = hud(m.a, ["remote", "run", "--once"], m.env);
+  assert.equal(r.status, 0, r.stderr + r.stdout);
+  assert.equal(fs.readdirSync(path.join(m.bucket, "archive", "a")).filter((f) => f.endsWith(".bundle")).length, 1);
+  const s = hud(m.a, ["remote", "status"], m.env);
+  assert.match(s.stdout, /archive\s+ok\s.*archive\/a\/\d{4}-\d{2}-\d{2}\.bundle/);
+});
