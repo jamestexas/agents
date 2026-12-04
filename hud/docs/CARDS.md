@@ -60,7 +60,7 @@ booleans — which is what `columns` and `order` need and all they need.
 | `cmd` | string, or list of strings | `cmd` only, yes | The command whose stdout is the rows, run with no shell from the tree's root. A string is split the way `[sources.digest] cmd` is (quotes group); a list is the argv as written, the form for an argument that is awkward to quote. |
 | `[cards.A.join.B]` | table | no | Attach B's row with the same key to each row of A, under the field `B`. `latest` names the field that picks between several B rows (newest wins); `columns` lists the column ids the joined row contributes. B must be a declared card other than A, and both must declare the same `key`. |
 | `[layout] order` | list of strings | no | Panel order, top to bottom. Defaults to today's aside: `reviews, board, digest, sessions, loadout, peers`. A card that is a tab may be named for its whole group, as may the group itself. |
-| `[layout.tabs]` | table of `group = ["card", ...]` | no | Cards that share one panel, one tab each; the first is the default tab. Each card keeps its own poll, refresh and scope, and its tab shows its row count, marked when a row needs you or a run is in flight. The page remembers the last tab per group. A group needs at least two declared cards, none named twice or in another group; a group that breaks a rule is reported under `errors`, shown as a misconfigured panel with the reason, and its cards stay separate panels. |
+| `[layout.tabs]` | table of `group = ["card", ...]` | no | Cards that share one panel, one tab each; the first is the default tab. Each card keeps its own poll, refresh and scope, and its tab shows its row count, marked when a row needs you or a run is in flight. The page remembers the last tab per group. The group folds as one, from the caret at the head of its tab strip or a click on the strip's empty space, and its cards do not fold separately; a folded group keeps its strip, so the counts still show, and choosing a tab opens it. A group needs at least two declared cards, none named twice or in another group; a group that breaks a rule is reported under `errors`, shown as a misconfigured panel with the reason, and its cards stay separate panels. |
 
 A card's name is its route segment: letters, digits, `_` and `-`.
 
@@ -109,6 +109,11 @@ dropped and counted in the response's `rejected`.
 | `gh-reviews` | a PR the operator reviewed, with their latest review on it, as the command below prints it | `pr_url`; `posted` and `review_state.mine` (`head_matches` from the review's commit against the head) in a run's field names; `state` + `reason`: `needs_you` when the head moved past the review, `waiting` when a comment or change request stands at the head, `done` when approved at the head, merged or closed | `open` (the PR is open), `all` | `pr`, `title`, `why`, `mine`, `posted`, `verdict`, `note` |
 | `pages` | a generated HTML page under the tree, read by an `fs` card with `format = "text"` | `title` from the page's `<title>` (the file name when it has none), `updated` from the file's mtime, `url` to `/api/page`, which serves only what a pages card's glob names | — | `project`, `page`, `updated` |
 | `boards` | a `hud.board/1` JSON under `projects/*/boards/`, read by an `fs` card | `title` (the file name when it has none), `updated` from the board's `generated`, `rows` (count), `invalid` and `errors` from `validateBoard`, `url` to the board's own page (`/n/projects/<p>/boards/<name>`) | — | `project`, `board`, `updated` |
+
+The `boards` card's heading carries a `date · name` switch. `date` is the
+server's order, most recently generated first; `name` sorts by project, then
+title, ignoring case. The choice is the reader's, kept in the browser per card
+like a fold, and it reorders only what the page shows.
 
 The field-by-field contract of `review-state` — what each key means, what is
 nulled, what is dropped — is written up under *reviews* in

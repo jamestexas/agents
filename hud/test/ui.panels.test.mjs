@@ -48,3 +48,55 @@ test("loadout is a settings view off the header, not a panel in the column", () 
   assert.match(paint, /drift/, "the button says when there is drift");
   assert.match(html, /el\("open-settings"\)\.addEventListener\("click", \(\) => el\("settings"\)\.showModal\(\)\)/);
 });
+
+test("a tab group folds as one, from a caret or the strip's empty space, remembered per group", () => {
+  const body = fn("makeGroupCollapsible");
+  assert.match(body, /const key = "hud\.group\." \+ group/, "one key per group");
+  assert.match(body, /foldState\(key\)/);
+  assert.match(body, /setFoldState\(key,/);
+  assert.match(body, /aria-expanded/);
+  assert.match(body, /e\.target === strip/, "only the strip's own space, not a tab, folds it");
+  assert.match(fn("applyTabs"), /makeGroupCollapsible\(box, group\)/);
+
+  // A folded group hides its cards and keeps the strip, so counts still show.
+  assert.match(html, /\.tabs-group\.collapsed > \.panel \{\s*display: none;/);
+  assert.ok(!/\.tabs-group\.collapsed > \.tabstrip \{[^}]*display: none/.test(html), "the strip stays");
+
+  // Choosing a tab opens a folded group.
+  assert.match(fn("applyTabs"), /if \(box\.classList\.contains\("collapsed"\)\) box\.querySelector\("\.group-fold"\)\.click\(\)/);
+});
+
+test("a card inside a group does not fold by itself, and loses a fold saved before it joined", () => {
+  assert.match(fn("makeCollapsible"), /parentElement\.classList\.contains\("tabs-group"\)\) return;/);
+  const unfold = fn("unfoldPanel");
+  assert.match(unfold, /classList\.remove\("collapsed"\)/);
+  assert.match(unfold, /"role", "tabindex", "aria-expanded"/);
+  assert.match(fn("applyTabs"), /box\.appendChild\(wrap\);\s*unfoldPanel\(wrap\);/);
+  assert.match(html, /aside \.tabs-group > \.panel > h2::before \{\s*content: none;/, "no caret on a tab's own heading");
+});
+
+test("trackers sort by date (the server's order) or by name, a reader's choice kept per card", () => {
+  const table = html.slice(html.indexOf("const SORTS = {"), html.indexOf("function readSort("));
+  assert.match(table, /boards: \[\s*\["date", null\],\s*\["name", /, "date first, and it is the server's order");
+  const byText = new Function(`${html.match(/const byText = .*;/)[0]} return byText;`)();
+  const byName = new Function("byText", `return ${table.match(/\["name", (\(a, b\) => [^\]]+)\]/)[1]};`)(byText);
+  const items = [
+    { project: "plg-egress", title: "b" },
+    { project: "ces", title: "Monday" },
+    { project: "Auth0", title: "z" },
+    { project: "ces", title: "CES in depth" },
+    { title: "no project" },
+  ];
+  assert.deepEqual(
+    [...items].sort(byName).map((i) => `${i.project ?? ""}/${i.title}`),
+    ["/no project", "Auth0/z", "ces/CES in depth", "ces/Monday", "plg-egress/b"],
+    "project, then title, ignoring case",
+  );
+
+  assert.match(fn("readSort"), /"hud\.sort\." \+ card/);
+  assert.match(fn("readSort"), /return modes\[0\]/, "an unknown saved value falls back to the server's order");
+  const render = fn("renderCard");
+  assert.match(render, /mount\.lastResp = resp/, "a switch click can redraw without a fetch");
+  assert.match(render, /items = \[\.\.\.items\]\.sort\(by\)/, "the response's own array is not reordered in place");
+  assert.match(fn("paintSort"), /renderCard\(mount\.lastResp, mount\)/);
+});

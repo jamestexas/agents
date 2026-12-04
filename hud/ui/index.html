@@ -550,11 +550,39 @@
       .tabs-group > .panel > h2 .title {
         display: none;
       }
+      /* The group folds, so a tab's own heading is only its stamp. */
+      aside .tabs-group > .panel > h2 {
+        cursor: default;
+      }
+      aside .tabs-group > .panel > h2::before {
+        content: none;
+      }
+      .tabs-group.collapsed > .panel {
+        display: none;
+      }
+      .tabs-group.collapsed > .tabstrip {
+        border-bottom-color: transparent;
+      }
       .tabstrip {
         display: flex;
         gap: 2px;
         padding: 6px 6px 0;
         border-bottom: 1px solid var(--card);
+        cursor: pointer;
+      }
+      .tabstrip .group-fold {
+        background: none;
+        border: 0;
+        color: var(--muted);
+        cursor: pointer;
+        padding: 6px 4px;
+        font: 11px/1 var(--mono);
+      }
+      .tabstrip .group-fold::before {
+        content: "\25BE";
+      }
+      .tabs-group.collapsed .tabstrip .group-fold::before {
+        content: "\25B8";
       }
       .tabstrip .tab {
         font: 600 11px/1 var(--mono);
@@ -669,6 +697,28 @@
       }
       aside .panel.collapsed > h2::before {
         content: "\25B8";
+      }
+      /* A card's order switch, in its heading. */
+      .sort-switch {
+        margin-left: 8px;
+        display: inline-flex;
+        gap: 2px;
+      }
+      .sort-switch .sort-mode {
+        font: 400 10px/1 var(--mono);
+        letter-spacing: 0.08em;
+        color: var(--muted);
+        background: none;
+        border: 1px solid transparent;
+        border-radius: 4px;
+        padding: 2px 6px;
+        cursor: pointer;
+        text-transform: none;
+        text-shadow: none;
+      }
+      .sort-switch .sort-mode[aria-pressed="true"] {
+        color: var(--magenta);
+        border-color: currentColor;
       }
       aside .panel > h2:focus-visible {
         outline: 1px solid var(--accent);
@@ -2242,6 +2292,8 @@
         };
         set(foldState(key) === false);
         const flip = () => {
+          // In a tab group the group folds, not the tab's own panel.
+          if (wrap.parentElement && wrap.parentElement.classList.contains("tabs-group")) return;
           const collapsed = !wrap.classList.contains("collapsed");
           set(collapsed);
           setFoldState(key, !collapsed);
@@ -2901,6 +2953,59 @@
         board: "nothing needs you",
       };
 
+      const byText = (a, b) => String(a ?? "").localeCompare(String(b ?? ""), undefined, { sensitivity: "base", numeric: true });
+
+      /**
+       * Orders a reader can pick for a card, shown as a switch in its heading;
+       * a card not named here has none. The first is the server's own order.
+       * The choice is the reader's view, kept per card like a fold, and never
+       * changes what the server sends.
+       */
+      const SORTS = {
+        boards: [
+          ["date", null],
+          ["name", (a, b) => byText(a.project, b.project) || byText(a.title, b.title)],
+        ],
+      };
+
+      function readSort(card) {
+        const modes = SORTS[card].map(([m]) => m);
+        try {
+          const v = window.localStorage.getItem("hud.sort." + card);
+          if (modes.includes(v)) return v;
+        } catch {
+          /* storage unavailable: the server's order stands */
+        }
+        return modes[0];
+      }
+
+      /** The heading's switch, made once per panel; each click re-renders the last response. */
+      function paintSort(mount, card) {
+        const h2 = mount.querySelector(":scope > h2");
+        if (!h2) return;
+        let box = h2.querySelector(".sort-switch");
+        if (!box) {
+          box = node("span", "sort-switch");
+          for (const [mode] of SORTS[card]) {
+            const b = node("button", "sort-mode", mode);
+            b.type = "button";
+            b.dataset.mode = mode;
+            b.addEventListener("click", () => {
+              try {
+                window.localStorage.setItem("hud.sort." + card, mode);
+              } catch {
+                /* storage unavailable or full: the choice lasts until reload */
+              }
+              renderCard(mount.lastResp, mount);
+            });
+            box.appendChild(b);
+          }
+          h2.insertBefore(box, h2.querySelector(".stamp"));
+        }
+        const current = readSort(card);
+        for (const b of box.querySelectorAll(".sort-mode")) b.setAttribute("aria-pressed", String(b.dataset.mode === current));
+      }
+
       /** Lines under a card's table that only that card can say; a card not named here has none. */
       const FOOTERS = {
         reviews: (items) => {
@@ -2971,6 +3076,7 @@
         const stamp = h2 ? h2.querySelector(".stamp") : null;
         const body = mount.querySelector(".body");
         body.textContent = "";
+        mount.lastResp = resp;
         if (!resp) {
           mount.hidden = true;
           if (stamp) stamp.textContent = "";
@@ -2986,7 +3092,13 @@
         }
         mount.classList.toggle("stale", !!resp.stale);
         if (stamp) stamp.textContent = resp.stale ? "as of " + fmtTime(resp.generated_at) : "";
-        const items = Array.isArray(resp.items) ? resp.items : [];
+        let items = Array.isArray(resp.items) ? resp.items : [];
+        if (SORTS[resp.card]) {
+          paintSort(mount, resp.card);
+          const mode = readSort(resp.card);
+          const by = SORTS[resp.card].find(([m]) => m === mode)[1];
+          if (by) items = [...items].sort(by);
+        }
         const columns = Array.isArray(resp.columns) ? resp.columns : [];
         RENDER_STALE = !!resp.stale;
         try {
@@ -3338,6 +3450,45 @@
         }
       }
 
+      /**
+       * A tab group folds as one: a caret at the head of the strip, or a click
+       * on the strip's empty space. The strip stays, so a folded group still
+       * shows each tab's count and mark. Kept per group through the fold
+       * helpers, like a panel.
+       */
+      function makeGroupCollapsible(box, group) {
+        const strip = box.querySelector(".tabstrip");
+        const caret = node("button", "group-fold");
+        caret.type = "button";
+        strip.prepend(caret);
+        const key = "hud.group." + group;
+        const set = (collapsed) => {
+          box.classList.toggle("collapsed", collapsed);
+          caret.setAttribute("aria-expanded", String(!collapsed));
+          caret.setAttribute("aria-label", (collapsed ? "Show " : "Fold ") + group);
+        };
+        set(foldState(key) === false);
+        caret.addEventListener("click", () => {
+          const collapsed = !box.classList.contains("collapsed");
+          set(collapsed);
+          setFoldState(key, !collapsed);
+        });
+        strip.addEventListener("click", (e) => {
+          if (e.target === strip) caret.click();
+        });
+      }
+
+      /**
+       * A panel inside a group no longer folds by itself: the group does. Its
+       * own saved fold would otherwise hide a tab with nothing left to open it.
+       */
+      function unfoldPanel(wrap) {
+        wrap.classList.remove("collapsed");
+        const h2 = wrap.querySelector(":scope > h2");
+        if (!h2) return;
+        for (const a of ["role", "tabindex", "aria-expanded"]) h2.removeAttribute(a);
+      }
+
       function applyTabs(tabs) {
         const aside = document.querySelector("aside");
         for (const [group, spec] of Object.entries(tabs)) {
@@ -3365,11 +3516,15 @@
             strip.setAttribute("role", "tablist");
             box.appendChild(strip);
             aside.insertBefore(box, el("wrap-" + cards[0]));
+            makeGroupCollapsible(box, group);
           }
           const strip = box.querySelector(".tabstrip");
           for (const name of cards) {
             const wrap = ensurePanel(name);
-            if (wrap.parentElement !== box) box.appendChild(wrap);
+            if (wrap.parentElement !== box) {
+              box.appendChild(wrap);
+              unfoldPanel(wrap);
+            }
             if (!strip.querySelector('[data-tab="' + name + '"]')) {
               const tab = node("button", "tab");
               tab.type = "button";
@@ -3377,7 +3532,11 @@
               tab.setAttribute("role", "tab");
               tab.appendChild(node("span", "tab-title", name));
               tab.appendChild(node("span", "tab-count"));
-              tab.addEventListener("click", () => selectTab(group, name));
+              tab.addEventListener("click", () => {
+                selectTab(group, name);
+                // Choosing a tab is asking to see it.
+                if (box.classList.contains("collapsed")) box.querySelector(".group-fold").click();
+              });
               strip.appendChild(tab);
             }
           }
