@@ -42,7 +42,8 @@ test("the shell keeps its two card panels, reviews first, each with a title the 
   const aside = html.slice(html.indexOf("<aside>"), html.indexOf("</aside>"));
   const firstPanel = aside.indexOf('class="panel"');
   assert.ok(aside.slice(firstPanel, aside.indexOf(">", firstPanel)).includes('id="wrap-reviews"'));
-  for (const id of ["wrap-board", "wrap-digest", "wrap-sessions", "wrap-loadout", "wrap-peers"]) {
+  // Loadout is not in the column: it opens from the header (ui.panels.test.mjs).
+  for (const id of ["wrap-board", "wrap-digest", "wrap-sessions", "wrap-peers"]) {
     assert.ok(aside.indexOf(`id="${id}"`) > aside.indexOf('id="wrap-reviews"'), `${id} comes after reviews`);
   }
 
