@@ -71,6 +71,7 @@ import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.m
 // Re-exported for the `hud` script's config probe, which imports only this module.
 export { remoteConfig, remoteStoreRows };
 import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
+import { projectInventory } from "./project.mjs";
 
 export { tokenizeCommand };
 
@@ -1964,13 +1965,14 @@ export function joinReviews(data, runs) {
 //
 //   /n/<repo-relative entry path>    trailing `.md` optional
 //   /s/<group>/<session-id>
+//   /p/<project>                     one project's inventory (project.mjs)
 //
-// Both serve the app shell and nothing else. Which entry, which session, or
+// All serve the app shell and nothing else. Which entry, which session, or
 // neither is decided in the client against the tree it already fetched — so a
 // well-formed link to something that has since been renamed lands in a working
 // HUD showing "not found", never on a server error.
 
-const DEEP_LINK_KINDS = { n: "entry", s: "session" };
+const DEEP_LINK_KINDS = { n: "entry", s: "session", p: "project" };
 
 /**
  * Parse a request target into a deep-link route.
@@ -1990,12 +1992,12 @@ const DEEP_LINK_KINDS = { n: "entry", s: "session" };
  *
  * @param {string} target
  * @param {{root?: string}} [opts]
- * @returns {{kind: 'entry'|'session'|'invalid'|null, path?: string,
- *            group?: string, id?: string, reason?: string}}
+ * @returns {{kind: 'entry'|'session'|'project'|'invalid'|null, path?: string,
+ *            group?: string, id?: string, project?: string, reason?: string}}
  */
 export function resolveRoute(target, opts = {}) {
   const pathname = String(target ?? "").split(/[?#]/)[0];
-  const m = /^\/([ns])\/(.*)$/.exec(pathname);
+  const m = /^\/([nsp])\/(.*)$/.exec(pathname);
   if (!m) return { kind: null };
   const kind = DEEP_LINK_KINDS[m[1]];
 
@@ -2015,6 +2017,11 @@ export function resolveRoute(target, opts = {}) {
     // split above never saw, so it is refused rather than re-split.
     if (/[/\\\0]/.test(decoded)) return { kind: "invalid", reason: "bad path segment" };
     segments.push(decoded);
+  }
+
+  if (kind === "project") {
+    if (segments.length !== 1) return { kind: "invalid", reason: "expected /p/<project>" };
+    return { kind: "project", project: segments[0] };
   }
 
   if (kind === "session") {
@@ -2295,6 +2302,7 @@ function handle(req, res, root, uiDir, dyn, refresh) {
   // reviews card under its old envelope.
   if (pathname === "/api/cards") return serveCardsList(res, root);
   if (pathname === "/api/page") return servePage(res, root, url.searchParams.get("path"));
+  if (pathname === "/api/project") return serveProject(res, root, url.searchParams.get("name"));
   const cardName = cardNameOf(pathname);
   if (cardName !== null) return serveCardRoute(req, res, root, url, dyn, cardName);
   if (pathname === "/api/reviews") return serveLegacy(res, root, url, dyn, "reviews");
@@ -2493,6 +2501,20 @@ function serveMarkdown(res, root, rel) {
  * gives it an opaque origin, so its own scripts run (a tracker draws itself)
  * but it cannot read the HUD's API or anything else on this origin.
  */
+/**
+ * `/api/project?name=<p>`: one project's inventory, the same document `hud
+ * project <p> --json` prints. Read-only, and it never shells out: PR state
+ * comes from the last `hud tidy`. A name that is not a project is a 404.
+ */
+function serveProject(res, root, name) {
+  try {
+    return sendJson(res, 200, projectInventory(root, String(name ?? "")));
+  } catch (err) {
+    if (err.code === "ENOPROJECT") return sendJson(res, 404, { error: err.message });
+    throw err;
+  }
+}
+
 function servePage(res, root, rel) {
   // `rel` arrives already percent-decoded by URLSearchParams.
   if (rel === null || rel === "") return sendText(res, 400, "missing ?path\n");

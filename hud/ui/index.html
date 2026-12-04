@@ -506,6 +506,38 @@
         margin: 0 0 16px;
       }
 
+      /* A project's page (/p/<project>): its kinds of work in one column. A
+         chip names a status or a loose end's kind; a loose end that is a fact
+         about something finished or out of date is in the warning colour. */
+      .project-view .chip {
+        font: 400 11px/1 var(--mono);
+        border: 1px solid currentColor;
+        border-radius: 4px;
+        padding: 2px 6px;
+        color: var(--muted);
+        vertical-align: middle;
+      }
+      .project-view .chip.project-status,
+      .project-view .chip.pr-open {
+        color: var(--magenta);
+      }
+      .project-view .chip[class*="loose-"],
+      .project-view .chip.pr-finished {
+        color: var(--accent);
+      }
+      .project-view li {
+        margin: 4px 0;
+      }
+      a.projectlink {
+        color: inherit;
+      }
+      h3.group a.grouplink {
+        font: 400 10px/1 var(--mono);
+        letter-spacing: 0;
+        text-transform: none;
+        color: var(--muted);
+      }
+
       /* ---- right column: dynamic panels ---- */
       .panel {
         border: 1px solid var(--card);
@@ -1163,6 +1195,7 @@
         if (parts[0] === "s" && rest.length === 2) {
           return { kind: "session", group: rest[0], id: rest[1] };
         }
+        if (parts[0] === "p" && rest.length === 1) return { kind: "project", project: rest[0] };
         return { kind: null };
       }
       function encodePath(p) {
@@ -1173,6 +1206,9 @@
       }
       function sessionUrl(group, id) {
         return "/s/" + encodePath(group) + "/" + encodePath(id);
+      }
+      function projectUrl(name) {
+        return "/p/" + encodeURIComponent(name);
       }
       // --- end route rules ---
 
@@ -1417,6 +1453,13 @@
               const gcount = node("span", "count", " (" + rows.length + ")");
               gcount.title = rows.length === 1 ? "1 entry" : rows.length + " entries, tail included";
               gh.appendChild(gcount);
+              // The project's own page. A plain click on it follows the link
+              // and is cancelled for the fold, so it never toggles the group.
+              if (section.name === "projects" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(g.name)) {
+                const pl = inAppLink(projectUrl(g.name), "page", "grouplink");
+                pl.title = "everything " + g.name + " holds, and its loose ends";
+                gh.append(" ", pl);
+              }
               // The key the server sorted on. Groups rank by warmth, and an
               // order the reader cannot see explains nothing — without this
               // the sequence looks arbitrary even though it is not.
@@ -2036,6 +2079,106 @@
         }
       }
 
+      /**
+       * One project, put back together: its brief, its loose ends, its rows
+       * from every card, its specs, notes and PR folders. The document is
+       * /api/project's, which `hud project <p> --json` also prints, so the page
+       * and an agent see the same thing. Display only: a loose end names a
+       * file and a fact, and nothing here moves or deletes anything.
+       */
+      async function openProject(name, push = true) {
+        clearNotFound();
+        if (push) history.pushState({ kind: "project", project: name }, "", projectUrl(name));
+        el("docpath").textContent = "projects/" + name;
+        const bodyEl = el("docbody");
+        bodyEl.textContent = "loading…";
+        listView.hidden = true;
+        docView.hidden = false;
+        window.scrollTo(0, 0);
+        el("left").scrollTop = 0;
+        let inv;
+        try {
+          const res = await fetch("/api/project?name=" + encodeURIComponent(name), { cache: "no-store" });
+          if (res.status === 404) {
+            closeDoc();
+            return showNotFound("no project " + name + " under projects/ — renamed, archived, or never here.");
+          }
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          inv = await res.json();
+        } catch (err) {
+          bodyEl.textContent = "could not load project " + name + ": " + err.message;
+          return;
+        }
+        bodyEl.textContent = "";
+        bodyEl.appendChild(projectNode(inv));
+      }
+
+      function projectNode(inv) {
+        const out = node("div", "project-view");
+        const h1 = node("h1", null, inv.project);
+        if (inv.status) h1.append(" ", node("span", "chip project-status", inv.status));
+        out.appendChild(h1);
+        const day = (iso) => (typeof iso === "string" ? iso.slice(0, 10) : "");
+        const section = (title, count) => {
+          const h2 = node("h2", null, title);
+          if (typeof count === "number") h2.append(" ", node("span", "greyed", String(count)));
+          out.appendChild(h2);
+          const ul = node("ul");
+          out.appendChild(ul);
+          return ul;
+        };
+        const item = (ul, parts, sub) => {
+          const li = node("li");
+          li.append(...parts);
+          if (sub) li.append(" ", node("span", "greyed", sub));
+          ul.appendChild(li);
+          return li;
+        };
+
+        const brief = node("p");
+        if (inv.context) brief.append("Context: ", inAppLink(entryUrl(inv.context.path), inv.context.title));
+        else brief.append(node("span", "greyed", "no CONTEXT.md"));
+        out.appendChild(brief);
+
+        const loose = section("Loose ends", inv.loose_ends.length);
+        if (!inv.loose_ends.length) item(loose, [node("span", "greyed", "none")]);
+        for (const l of inv.loose_ends) {
+          const li = item(loose, [node("span", "chip loose-" + l.kind, l.kind), " ", node("code", null, l.path)]);
+          li.append(node("div", "row-sub", l.why));
+        }
+
+        for (const c of inv.cards) {
+          const ul = section(c.title, c.items.length);
+          for (const i of c.items) {
+            const label = i.title || (i.pr ? "#" + i.pr : i.path);
+            const url = typeof i.url === "string" ? i.url : typeof i.note_url === "string" ? i.note_url : typeof i.pr_url === "string" ? i.pr_url : null;
+            item(ul, [url ? inAppLink(url, label) : label], day(i.updated));
+          }
+        }
+
+        if (inv.specs.length) {
+          const ul = section("Specs", inv.specs.length);
+          for (const sp of inv.specs) item(ul, [/\.md$/.test(sp.path) ? inAppLink(entryUrl(sp.path), sp.title) : node("code", null, sp.path)], day(sp.updated));
+        }
+
+        const notes = section("Notes", inv.notes_total);
+        if (!inv.notes.length) item(notes, [node("span", "greyed", "none")]);
+        for (const n of inv.notes) item(notes, [inAppLink(entryUrl(n.path), n.title)], n.date || day(n.updated));
+        if (inv.notes_total > inv.notes.length) {
+          item(notes, [node("span", "greyed", inv.notes_total - inv.notes.length + " older — in the tree under projects/" + inv.project + "/notes")]);
+        }
+
+        if (inv.prs.length) {
+          const ul = section("PR folders", inv.prs.length);
+          const as = inv.pr_state_as_of
+            ? "merged or open as of " + fmtTime(inv.pr_state_as_of) + " — hud project " + inv.project + " --check asks again"
+            : "unchecked — hud project " + inv.project + " --check asks GitHub";
+          ul.before(node("p", "row-sub greyed", as));
+          for (const p of inv.prs) item(ul, [node("code", null, "PR-" + p.number), " ", node("span", "chip pr-" + p.state, p.state)], p.why || "");
+        }
+        return out;
+      }
+
       function closeDoc() {
         docView.hidden = true;
         listView.hidden = false;
@@ -2077,6 +2220,7 @@
           closeDoc();
           return showNotFound("no note at " + route.path + " — renamed, archived, or never here.");
         }
+        if (route.kind === "project") return openProject(route.project, false);
         if (route.kind === "session") {
           closeDoc();
           if (!openSession(route.group, route.id, false)) {
@@ -2722,6 +2866,31 @@
         return a;
       }
 
+      /**
+       * A link to an in-app route (/n/, /p/) that a plain click follows without
+       * a reload, as noteLink does; anything else is an ordinary link.
+       */
+      function inAppLink(url, label, cls) {
+        const a = node("a", cls || null, label);
+        a.href = url;
+        if (/^\/[np]\//.test(url)) {
+          a.addEventListener("click", (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button !== 0) return;
+            ev.preventDefault();
+            history.pushState(parseRoute(url), "", url);
+            applyLocation();
+          });
+        }
+        return a;
+      }
+
+      /** A project's name as a link to its page, /p/<project>. */
+      function projectLink(name) {
+        const a = inAppLink(projectUrl(name), name, "projectlink");
+        a.title = "everything " + name + " holds, and its loose ends";
+        return a;
+      }
+
       /** A table from [id, heading, tooltip] columns and built rows; the id is each cell's class. */
       function gridNode(columns, rows) {
         const wrap = node("div", "prgrid");
@@ -2896,7 +3065,8 @@
           const reason = r.reason || r.state;
           cell(tr, reason ? node("span", r.state === "needs_you" ? "needs-you" : null, String(reason)) : undefined, "why");
         }],
-        project: ["project", "the project directory the run wrote into", (tr, r) => cell(tr, r.project, "project")],
+        project: ["project", "the project directory the run wrote into; opens the project's page", (tr, r) =>
+          cell(tr, typeof r.project === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(r.project) ? projectLink(r.project) : r.project, "project")],
         mode: ["mode", "default, light, deep, or engage", (tr, r) => cell(tr, r.mode, "mode")],
         phase: ["phase", "where the run is; while it runs, with its elapsed time; stale or abandoned when its session went quiet or died", (tr, r) => {
           // A run nothing will finish names why before where it stopped.

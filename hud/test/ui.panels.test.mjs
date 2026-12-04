@@ -100,3 +100,24 @@ test("trackers sort by date (the server's order) or by name, a reader's choice k
   assert.match(render, /items = \[\.\.\.items\]\.sort\(by\)/, "the response's own array is not reordered in place");
   assert.match(fn("paintSort"), /renderCard\(mount\.lastResp, mount\)/);
 });
+
+test("a project name links to its page, from a card's project cell and from the tree", () => {
+  assert.match(html, /function projectUrl\(name\) \{\s*return "\/p\/" \+ encodeURIComponent\(name\);/);
+  const cellDef = html.slice(html.indexOf('        project: ["project"'), html.indexOf('        mode: ["mode"'));
+  assert.match(cellDef, /projectLink\(r\.project\)/, "the project cell is a link");
+  assert.match(cellDef, /\/\^\[A-Za-z0-9\]\[A-Za-z0-9\._-\]\*\$\/\.test\(r\.project\)/, "only a name that can be a project directory");
+  assert.match(html, /section\.name === "projects" && .*\.test\(g\.name\)\) \{\s*const pl = inAppLink\(projectUrl\(g\.name\)/, "the tree's project groups link too");
+  assert.match(fn("applyLocation"), /if \(route\.kind === "project"\) return openProject\(route\.project, false\);/);
+});
+
+test("the project page reads /api/project, says when there is no such project, and only displays", () => {
+  const open = fn("openProject");
+  assert.match(open, /fetch\("\/api\/project\?name=" \+ encodeURIComponent\(name\)/);
+  assert.match(open, /res\.status === 404/);
+  assert.match(open, /showNotFound\(/);
+  const view = html.slice(html.indexOf("function projectNode(inv)"), html.indexOf("function closeDoc()"));
+  for (const part of ["inv.loose_ends", "inv.cards", "inv.specs", "inv.notes", "inv.prs", "inv.pr_state_as_of"]) {
+    assert.ok(view.includes(part), `the page shows ${part}`);
+  }
+  assert.ok(!/method:\s*"(POST|PUT|DELETE)"/.test(view), "no verb but GET");
+});

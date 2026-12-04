@@ -514,6 +514,43 @@ folder repointed. In a git tree the
 moves are staged, so git records renames; nothing is committed, which is
 `hud sync`'s job.
 
+## One project in one place
+
+```sh
+hud project              # every project, its status, notes and loose ends
+hud project <p>          # one project put back together
+hud project <p> --json   # the same document /api/project serves
+hud project <p> --check  # ask GitHub which of its PRs are merged, then show it
+```
+
+The page arranges the tree by kind, a card per kind and the notes tree on the
+left, so a project's work is spread across all of them. `hud project` and the
+page at `/p/<project>` put it back together: the project's `CONTEXT.md`, its
+rows from every `fs` card filtered by the row's `project` (so a card added to
+`hud.toml` appears with no change here), its specs, its notes newest first by
+the day each is about, and its PR folders. A project name in any card's
+`project` column, and the `page` link on each project group in the tree, open
+that page.
+
+It reads and never writes, and the page never shells out. Whether a PR is
+merged is the one fact that needs GitHub: `--check` asks it about that
+project's PR folders, by the same repository rule and query `hud tidy` uses,
+and keeps the answer in `.generated/pr-state.json`, which the page and every
+later run read. A folder no check has covered is `unchecked`.
+
+**Loose ends** are facts, each naming the file it is about:
+
+| Kind | The fact |
+| --- | --- |
+| `finished-pr` | the last `--check` found the PR merged or closed; `hud tidy --apply` moves it |
+| `stale` | a board or page not regenerated for 30 days while the project is not `done` |
+| `page-beside-boards` | a generated page in a project that also has boards; if the boards replaced it, it can go |
+| `no-context` | notes and no `CONTEXT.md` |
+| `context-behind` | `CONTEXT.md` last written 30 days or more before the newest note's day |
+
+Nothing moves or is deleted because of one: `hud tidy --apply` moves finished
+work, and whether a page is cruft is the reader's call.
+
 ## Mail between hosts
 
 When two machines sync through a remote, an agent on one can leave a note for

@@ -44,7 +44,7 @@ function projectStatus(root, project) {
 }
 
 /** The PR folder's repository: the run's state.json, else the folder's own `owner/repo#N`. */
-function repoOf(dir, number) {
+export function repoOf(dir, number) {
   try {
     const st = JSON.parse(fs.readFileSync(path.join(dir, "raw", "state.json"), "utf8"));
     if (typeof st.repo === "string" && REPO.test(st.repo)) return st.repo;

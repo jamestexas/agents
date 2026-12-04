@@ -122,6 +122,12 @@
 #                request is merged or closed, projects whose CONTEXT.md says
 #                done (hud-tidy.mjs); moves nothing unless --apply, which
 #                makes those moves, logs them and repoints index.md. --json
+#   project      one project put back together: its CONTEXT.md, its rows from
+#                every card, its specs, notes and PR folders, and its loose
+#                ends (project.mjs); bare, every project with its count of
+#                loose ends. Reads only, except --check, which asks GitHub
+#                which PRs are merged and keeps the answer in .generated/.
+#                --json; the page is /p/<project>
 #   smoke        integration gate against the real tree (smoke.sh)
 #   test         hermetic unit suite (node --test 'test/*.test.mjs')
 #
@@ -2401,6 +2407,7 @@ case "$command" in
     index) exec node "$MACHINERY_DIR/hud-index.mjs" "$@" ;;
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
+    project) exec node "$MACHINERY_DIR/project.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;
     test) exec node --test "$MACHINERY_DIR/test/*.test.mjs" "$@" ;;
     help | --help | -h) usage 0 ;;
