@@ -44,7 +44,8 @@ test("a definition is checked before it can run, and defaults are filled in", ()
     assert.ok(bad.errors.some((e) => e.includes(want)), `refuses ${want}: ${bad.errors.join("; ")}`);
   }
   const { def: d } = validateDef({ ...RAW, caps: undefined, hours: undefined, every: undefined }, "example");
-  assert.deepEqual(d.caps, { per_day: 20, per_item_per_day: 1, concurrent: 2, attempts: 2 });
+  assert.deepEqual(d.caps, { per_day: 20, per_item_per_day: null, concurrent: 2, attempts: 2 });
+  assert.equal(d.quiet, 0, "no quiet period unless asked for");
   assert.equal(d.hours, null, "no hours means always");
   assert.equal(d.every, 20 * MIN);
   assert.equal(parseDuration("0m"), null);
@@ -118,7 +119,7 @@ test("the daily cap counts across passes and resets on a new day", () => {
 });
 
 test("done is remembered per generation: same generation waits, a new one is new work", () => {
-  const d = def({ caps: { per_day: 20, per_item_per_day: 5, concurrent: 2, attempts: 2 } });
+  const d = def();
   let p = plan(d, null, [item("a")], NOW);
   p.state.items.a.status = "done";
   p = plan(d, p.state, [item("a")], NOW);
@@ -171,7 +172,7 @@ test("attention is announced once when it changes, and dispatches nothing by its
   assert.deepEqual(p.dispatch, []);
 });
 
-test("one item starts at most per_item_per_day generations a day; a retry is not a start", () => {
+test("an optional per_item_per_day caps how many generations one item starts a day; a retry is not a start", () => {
   const d = def({ caps: { per_day: 20, per_item_per_day: 1, concurrent: 5, attempts: 3 } });
   let p = plan(d, null, [item("a")], NOW);
   assert.equal(p.dispatch.length, 1);
@@ -185,6 +186,27 @@ test("one item starts at most per_item_per_day generations a day; a retry is not
   assert.deepEqual(plan(d, s2, [item("b")], NOW).dispatch.map((x) => x.item.id), ["b"]);
   const tomorrow = new Date(NOW.getTime() + 24 * 60 * MIN);
   assert.deepEqual(plan(d, p.state, [item("a", { generation: "g2" })], tomorrow).dispatch.map((x) => x.item.id), ["a"]);
+});
+
+test("with quiet, a change acts once it stops moving: a burst is one act, an old change acts at once", () => {
+  const d = def({ quiet: "15m" });
+  const ago = (m) => new Date(NOW.getTime() - m * MIN).toISOString();
+  let p = plan(d, null, [item("fresh", { changed_at: ago(5) }), item("old", { changed_at: ago(600) })], NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["old"]);
+  assert.match(p.skipped.find((x) => x.id === "fresh").reason, /^settling: changed 5m ago, acts after 15m quiet/);
+  assert.equal(p.state.items.fresh.status, "settling");
+  // Another push: the clock starts again from it.
+  const later = new Date(NOW.getTime() + 12 * MIN);
+  p = plan(d, p.state, [item("fresh", { generation: "g2", changed_at: new Date(later.getTime() - 2 * MIN).toISOString() })], later);
+  assert.deepEqual(p.dispatch, []);
+  // Quiet for 15m: one act, on the last generation.
+  const quiet = new Date(later.getTime() + 15 * MIN);
+  p = plan(d, p.state, [item("fresh", { generation: "g2", changed_at: new Date(later.getTime() - 2 * MIN).toISOString() })], quiet);
+  assert.deepEqual(p.dispatch.map((x) => [x.item.id, x.item.generation]), [["fresh", "g2"]]);
+  // No changed_at: the quiet period counts from when the loop first saw the generation.
+  const q = plan(d, null, [item("x")], NOW);
+  assert.deepEqual(q.dispatch, []);
+  assert.deepEqual(plan(d, q.state, [item("x")], new Date(NOW.getTime() + 15 * MIN)).dispatch.map((x) => x.item.id), ["x"]);
 });
 
 test("fill refuses a placeholder with no value", () => {

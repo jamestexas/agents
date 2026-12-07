@@ -9,7 +9,7 @@ export const COLUMNS = Object.freeze(["lane", "status", "title", "why"]);
 /** `open` hides what needs nothing: done and skipped items. */
 export const SCOPES = Object.freeze(["open", "all"]);
 
-const STATUSES = ["running", "failed", "deadletter", "queued", "new", "skipped", "done"];
+const STATUSES = ["running", "failed", "deadletter", "queued", "settling", "new", "skipped", "done"];
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const str = (v) => (typeof v === "string" && v !== "" ? v : null);
 

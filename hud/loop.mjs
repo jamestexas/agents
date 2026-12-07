@@ -73,10 +73,15 @@ export function validateDef(raw, name) {
   if (!NAME.test(String(name))) errors.push(`name "${name}" must be lowercase letters, digits and dashes`);
   const every = parseDuration(d.every ?? "20m");
   if (every === null) errors.push('every must look like "20m", "45s" or "2h"');
-  const caps = { per_day: 20, per_item_per_day: 1, concurrent: 2, attempts: 2, ...(isObject(d.caps) ? d.caps : {}) };
-  for (const k of ["per_day", "per_item_per_day", "concurrent", "attempts"]) {
+  const caps = { per_day: 20, per_item_per_day: null, concurrent: 2, attempts: 2, ...(isObject(d.caps) ? d.caps : {}) };
+  for (const k of ["per_day", "concurrent", "attempts"]) {
     if (!Number.isInteger(caps[k]) || caps[k] < 1) errors.push(`caps.${k} must be a whole number of at least 1`);
   }
+  if (caps.per_item_per_day !== null && (!Number.isInteger(caps.per_item_per_day) || caps.per_item_per_day < 1)) {
+    errors.push("caps.per_item_per_day must be a whole number of at least 1, or left out for no limit");
+  }
+  const quiet = d.quiet === undefined ? 0 : parseDuration(d.quiet);
+  if (quiet === null) errors.push('quiet must look like "15m"');
   let hours = null;
   if (d.hours !== undefined) {
     const h = isObject(d.hours) ? d.hours : {};
@@ -124,6 +129,7 @@ export function validateDef(raw, name) {
       name,
       title: typeof d.title === "string" ? d.title : name,
       every,
+      quiet,
       hours,
       caps,
       lanes,
@@ -265,6 +271,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       skipped.push({ id: item.id, lane, reason: "running" });
       continue;
     }
+    if (moved) rec.generation_seen_at = now.toISOString();
     if (moved && rec.status !== "new") {
       // A new generation is new work: the last outcome was about the old one.
       Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null, done_by: null });
@@ -294,6 +301,18 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       skipped.push({ id: item.id, lane, reason: `backing off until ${rec.next_at}` });
       continue;
     }
+    // Quiet: a generation acts once it has stopped moving, so a burst of
+    // changes is one act on the last of them. The item's own changed_at says
+    // when it last changed; without one, when this loop first saw it.
+    if (def.quiet) {
+      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at ?? "") || t;
+      const left = changed + def.quiet - t;
+      if (left > 0) {
+        rec.status = "settling";
+        skipped.push({ id: item.id, lane, reason: `settling: changed ${Math.round((t - changed) / MIN)}m ago, acts after ${def.quiet / MIN}m quiet` });
+        continue;
+      }
+    }
     rec.status = "queued";
     eligible.push({ item, lane, rec });
   }
@@ -320,7 +339,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     let reason = null;
     if (!open) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
-    else if (e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
+    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
     } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
     if (reason) {
@@ -667,7 +686,7 @@ function statusText(root, name) {
   const s = readState(root, name);
   const out = [`# ${name}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
-  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day} per item a day, ${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
   const lanes = def ? [...def.lanes.map((l) => l.name), "unsorted"] : [];

@@ -33,6 +33,7 @@ const PR_FIELDS = `
       author { login __typename }
       repository { nameWithOwner }
       files(first: 100) { nodes { path } }
+      commits(last: 1) { nodes { commit { committedDate } } }
       reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }`;
@@ -101,6 +102,7 @@ export function toItem(pr, me, weight, opts) {
     tickets: [...new Set(text.match(TICKET) ?? [])],
     weight,
     waiting_since: lastMine ?? pr.createdAt,
+    changed_at: pr.commits?.nodes?.[0]?.commit?.committedDate ?? null,
   };
   const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
   if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;

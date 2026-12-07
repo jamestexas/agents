@@ -39,7 +39,8 @@ A loop is content, so it lives in the tree beside everything else:
   "title": "Pull requests waiting on me",
   "every": "20m",
   "hours": { "days": [1, 2, 3, 4, 5], "from": "09:00", "to": "17:00", "tz": "America/Denver" },
-  "caps": { "per_day": 20, "per_item_per_day": 1, "concurrent": 2, "attempts": 2 },
+  "quiet": "15m",
+  "caps": { "per_day": 20, "concurrent": 2, "attempts": 2 },
   "lanes": [
     { "name": "project-one", "match": { "paths": ["services/one/"], "tickets": ["ONE-*"] } },
     { "name": "project-two", "match": { "repos": ["org/two"] } }
@@ -69,7 +70,8 @@ A loop is content, so it lives in the tree beside everything else:
 | `every` | time between passes: `45s`, `20m`, `2h` | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
-| `caps.per_item_per_day` | fresh generations one item may start per day; a retry of a failed act does not count. Keeps one busy item from spending the day's cap | 1 |
+| `quiet` | how long a new generation must stop changing before it is acted on, so a burst of changes is one act on the last of them. Counted from the item's `changed_at`, else from when the loop first saw the generation | none |
+| `caps.per_item_per_day` | optional: fresh generations one item may start per day; a retry of a failed act does not count | no limit |
 | `caps.concurrent` | acts running at once | 2 |
 | `caps.attempts` | tries per generation before the item is deadlettered | 2 |
 | `lanes` | priority order: an item ranks in the first lane it matches | none |
@@ -97,6 +99,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `paths`, `tickets`, `repo` | lane matching |
 | `weight` | rank within a lane: heavier first |
 | `waiting_since` | rank within a weight: longest waiting first |
+| `changed_at` | when the generation last changed, for `quiet` |
 | `skip` | a reason not to act; recorded, so the loop can say why |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched |
 
@@ -138,6 +141,7 @@ item not dispatched:
 | `deadlettered: …` | it failed `caps.attempts` times at this generation; a new generation clears it |
 | `no free slot (N at once)` | `caps.concurrent` is full |
 | `daily cap of N reached` | `caps.per_day` is spent for today |
+| `settling: changed Nm ago …` | the generation changed within `quiet`; it acts once it stops changing |
 | `already started N time(s) today …` | `caps.per_item_per_day` is spent for this item |
 | `outside hours` | the pass ran outside `hours` |
 | anything else | discover's own `skip` reason |
@@ -219,7 +223,8 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
 - **paths** the changed files, **tickets** ids like `ABC-123` in the title,
   branch or body, **repo**, **number**, **head**, **url**, **title**,
   **author**, **weight** from the query that found it (the heaviest when
-  several did), **waiting_since** your last review, else when it was opened.
+  several did), **waiting_since** your last review, else when it was opened,
+  **changed_at** the head commit's date, for `quiet`.
 - **skip**: drafts, your own pull requests, one you already reviewed at its
   current head, and optionally one another person
   already reviewed at its current head, or a bot's pull request over N lines.
