@@ -3,7 +3,7 @@
 // printed as loop items (a JSON array). Read-only; it asks GitHub through `gh`.
 //
 //   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
-//                       [--skip-reviewed-at-head] [--bot-max-lines N]
+//                       [--team org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -18,9 +18,13 @@
 //
 // Skipped, with the reason, rather than left out, so the loop can say why:
 // drafts; your own pull requests; one you already reviewed at its head; with
-// --skip-reviewed-at-head, one that
-// another person already reviewed at its current head; with --bot-max-lines,
-// a bot's pull request larger than N changed lines.
+// --skip-reviewed-at-head, one another person already reviewed at its head
+// when nothing waits on you; with --bot-max-lines, a bot's pull request larger
+// than N changed lines.
+//
+// Held, not skipped: one another person reviewed at its head while a review
+// request to you, or to a --team you named, is still pending. That wants your
+// call (often a quick approval), not another full review.
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -34,6 +38,7 @@ const PR_FIELDS = `
       repository { nameWithOwner }
       files(first: 100) { nodes { path } }
       commits(last: 1) { nodes { commit { committedDate } } }
+      reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
       reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }`;
@@ -52,7 +57,7 @@ const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
 
 export function parseArgs(argv) {
   const queries = [];
-  const opts = { skipReviewedAtHead: false, botMaxLines: null };
+  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
@@ -65,6 +70,11 @@ export function parseArgs(argv) {
       if (!queries.length) throw new Error("--weight comes after the --query it weighs");
       queries[queries.length - 1].weight = Number(argv[++i]) || 0;
     } else if (a === "--skip-reviewed-at-head") opts.skipReviewedAtHead = true;
+    else if (a === "--team") {
+      const t = argv[++i];
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(t ?? "")) throw new Error(`--team takes org/slug, not ${t}`);
+      opts.teams.push(t.toLowerCase());
+    }
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
     else throw new Error(`unknown argument ${a}`);
   }
@@ -111,11 +121,19 @@ export function toItem(pr, me, weight, opts) {
   else if (mineAtHead) item.skip = "you reviewed this head";
   else if (opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines) {
     item.skip = `a bot's pull request over ${opts.botMaxLines} lines`;
-  } else if (opts.skipReviewedAtHead) {
+  } else {
     const by = reviews.find(
       (r) => r.commit?.oid === pr.headRefOid && ["APPROVED", "CHANGES_REQUESTED"].includes(r.state) && !isBot(r.author) && r.author?.login !== me && r.author?.login !== author,
     );
-    if (by) item.skip = `reviewed at this head by ${by.author.login}`;
+    // Still waiting on you: a pending request to you, or to a team you named.
+    const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
+    const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
+    if (by && waiting) {
+      // Someone else reviewed this head and it still waits on you: a person's
+      // call (often a quick approval), not another full review.
+      const verb = by.state === "APPROVED" ? "approved" : "requested changes";
+      item.hold = `${by.author.login} ${verb} at this head; still waiting on ${waiting.login ? "you" : waiting.combinedSlug}`;
+    } else if (by && opts.skipReviewedAtHead) item.skip = `reviewed at this head by ${by.author.login}`;
   }
   return item;
 }

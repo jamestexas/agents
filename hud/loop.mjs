@@ -261,7 +261,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     });
     // Attention is news about an item that is not new work: a reply, a
     // label. It is announced when it changes and never dispatches anything.
-    const attention = typeof item.attention === "string" && item.attention ? item.attention : null;
+    const hold = typeof item.hold === "string" && item.hold ? item.hold : null;
+    const attention = typeof item.attention === "string" && item.attention ? item.attention : hold;
     if (attention !== (rec.attention ?? null)) {
       if (attention) notices.push({ id: item.id, lane, text: attention, url: rec.url, title: rec.title });
       rec.attention = attention;
@@ -282,7 +283,13 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       skipped.push({ id: item.id, lane, reason: item.skip });
       continue;
     }
-    if (rec.status === "skipped") Object.assign(rec, { status: "new", reason: null });
+    if (hold) {
+      // Held: it wants a person, not the act. Visible, announced, never dispatched.
+      Object.assign(rec, { status: "held", reason: hold });
+      skipped.push({ id: item.id, lane, reason: `held: ${hold}` });
+      continue;
+    }
+    if (rec.status === "skipped" || rec.status === "held") Object.assign(rec, { status: "new", reason: null });
     const doneBy = rec.status !== "done" ? doneAlready(item) : false;
     if (doneBy) {
       // Done some other way (by hand, by an earlier loop, on another

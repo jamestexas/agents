@@ -101,6 +101,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `waiting_since` | rank within a weight: longest waiting first |
 | `changed_at` | when the generation last changed, for `quiet` |
 | `skip` | a reason not to act; recorded, so the loop can say why |
+| `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced once, never dispatched; when discover stops saying it, the item is ordinary work again |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched |
 
 Any other field is available to the templates.
@@ -144,6 +145,7 @@ item not dispatched:
 | `settling: changed Nm ago …` | the generation changed within `quiet`; it acts once it stops changing |
 | `already started N time(s) today …` | `caps.per_item_per_day` is spent for this item |
 | `outside hours` | the pass ran outside `hours` |
+| `held: …` | discover says it wants a person, not the act |
 | anything else | discover's own `skip` reason |
 
 Before dispatching, a pass checks each item's done mark on disk, so work
@@ -213,7 +215,7 @@ Open pull requests from GitHub searches (`--query`) or named one by one
 
 ```
 node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
-                                      [--skip-reviewed-at-head] [--bot-max-lines N]
+                                      [--team org/slug ...] [--skip-reviewed-at-head] [--bot-max-lines N]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -225,6 +227,10 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   **author**, **weight** from the query that found it (the heaviest when
   several did), **waiting_since** your last review, else when it was opened,
   **changed_at** the head commit's date, for `quiet`.
+- **hold**: one another person reviewed at its current head while a review
+  request to you, or to a `--team org/slug` you named, is still pending. It
+  wants your call, often a quick approval, not another full review.
 - **skip**: drafts, your own pull requests, one you already reviewed at its
   current head, and optionally one another person
-  already reviewed at its current head, or a bot's pull request over N lines.
+  already reviewed at its current head when nothing waits on you, or a bot's
+  pull request over N lines.

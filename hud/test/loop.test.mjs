@@ -405,6 +405,32 @@ test("a head you already reviewed waits for a push; a reply only raises attentio
   assert.equal(toItem(pr({ reviews: mine, headRefOid: "h2" }), "me", 0, opts).skip, undefined, "a push is new work");
 });
 
+test("reviewed at this head by someone else: held while it still waits on you or your team, else skipped", () => {
+  const approved = { nodes: [{ author: { login: "sam" }, state: "APPROVED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  const team = { nodes: [{ requestedReviewer: { combinedSlug: "org/owners" } }] };
+  const me = { nodes: [{ requestedReviewer: { login: "me" } }] };
+  const t = { ...opts, teams: ["org/owners"] };
+  assert.equal(toItem(pr({ reviews: approved, reviewRequests: team }), "me", 0, t).hold, "sam approved at this head; still waiting on org/owners");
+  assert.equal(toItem(pr({ reviews: approved, reviewRequests: me }), "me", 0, t).hold, "sam approved at this head; still waiting on you");
+  const other = toItem(pr({ reviews: approved, reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: "org/else" } }] } }), "me", 0, t);
+  assert.equal(other.hold, undefined, "a team you did not name is not you");
+  assert.equal(other.skip, "reviewed at this head by sam");
+  assert.equal(toItem(pr({ reviewRequests: team }), "me", 0, t).hold, undefined, "nobody reviewed this head: a normal review");
+  assert.deepEqual(parseArgs(["--query", "q", "--team", "Org/Owners"]).opts.teams, ["org/owners"]);
+});
+
+test("a held item is visible and announced, never dispatched, and released when the hold lifts", () => {
+  const d = def();
+  let p = plan(d, null, [item("a", { hold: "sam approved; still waiting on you" })], NOW);
+  assert.deepEqual(p.dispatch, []);
+  assert.equal(p.state.items.a.status, "held");
+  assert.deepEqual(p.notices.map((n) => n.text), ["sam approved; still waiting on you"]);
+  assert.equal(p.skipped[0].reason, "held: sam approved; still waiting on you");
+  p = plan(d, p.state, [item("a")], NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["a"], "the hold lifted: back to work");
+  assert.ok(shape.inScope(shape.normalize({ loop: "x", id: "a", status: "held" }), "open"), "held shows on the open card");
+});
+
 test("results from several queries merge by id and keep the heaviest weight", () => {
   const data = (w) => ({ data: { viewer: { login: "me" }, search: { nodes: [pr()] } }, weight: w });
   const out = merge([data(1), data(3), data(2)], opts);
