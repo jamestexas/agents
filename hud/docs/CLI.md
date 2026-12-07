@@ -478,6 +478,26 @@ Two refusals:
 - **An object name that would land outside the cache, or bytes that do not
   match the listed md5, fail the pull.** The last good copy stays.
 
+## Several machines, one tree each
+
+Every machine keeps its own tree and pushes it to its own prefix,
+`hosts/<host>/`; it reads the others through `[read.<name>] remote` stores,
+pulled into a cache and never written. So:
+
+- **Nothing is uploaded twice from one machine.** A push compares each file's
+  md5 with the object already in the bucket and sends only what changed; a
+  pull reuses any cached copy whose md5 still matches.
+- **Nothing is shared between machines.** A file identical on two machines is
+  stored under both prefixes. That is a few small files, and costs nothing
+  worth reclaiming; what the layout buys is that no machine can overwrite
+  another's work.
+- **Duplicate work is the cost that matters, and it is checked where it is
+  spent.** A loop's `done.stores` ([LOOPS.md](LOOPS.md)) counts a done mark on
+  another machine's tree, so work done there is not repeated here; an agent
+  skill can make the same check before it starts (the review skill does, and
+  reruns only when asked). Run a given loop on one machine: its definition and
+  state live in that machine's tree, and the others only read them.
+
 ## Tidying finished work into the archive
 
 ```sh
