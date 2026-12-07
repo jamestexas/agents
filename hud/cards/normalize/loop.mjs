@@ -23,7 +23,9 @@ export function normalize(row) {
     status,
     title: str(row.title) ?? row.id,
     url: str(row.url),
-    reason: str(row.reason),
+    // The why column says both: why it waits, and any news about it.
+    reason: [str(row.reason), str(row.attention)].filter(Boolean).join(" · ") || null,
+    attention: str(row.attention),
     attempts: Number.isInteger(row.attempts) ? row.attempts : 0,
     session: str(row.session),
     started: str(row.started),

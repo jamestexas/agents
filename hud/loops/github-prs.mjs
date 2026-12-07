@@ -10,13 +10,14 @@
 // the same lane. A pull request found by several queries keeps its heaviest
 // weight.
 //
-// An item's generation is the head commit plus the number of comments other
-// people left since your own last review. So a push makes new work, and so
-// does a reply to you; a bot's comment or your own does not.
+// An item's generation is its head commit: only a push makes new work. Replies
+// from people (not bots, not you) since your own last review are counted into
+// `replies` and announced as `attention`, which the loop reports and never
+// acts on: a reply wants a person's answer, not another review.
 //
 // Skipped, with the reason, rather than left out, so the loop can say why:
-// drafts; your own pull requests; one you already reviewed at its head with
-// no reply since; with --skip-reviewed-at-head, one that
+// drafts; your own pull requests; one you already reviewed at its head; with
+// --skip-reviewed-at-head, one that
 // another person already reviewed at its current head; with --bot-max-lines,
 // a bot's pull request larger than N changed lines.
 
@@ -76,7 +77,8 @@ export function toItem(pr, me, weight, opts) {
   const text = `${pr.title ?? ""}\n${pr.headRefName ?? ""}\n${pr.body ?? ""}`;
   const item = {
     id: `${pr.repository.nameWithOwner}#${pr.number}`,
-    generation: `${pr.headRefOid}:${replies}`,
+    generation: pr.headRefOid,
+    replies,
     repo: pr.repository.nameWithOwner,
     number: pr.number,
     head: pr.headRefOid,
@@ -89,9 +91,10 @@ export function toItem(pr, me, weight, opts) {
     waiting_since: lastMine ?? pr.createdAt,
   };
   const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
+  if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;
   if (pr.isDraft) item.skip = "draft";
   else if (author === me) item.skip = "your own pull request";
-  else if (mineAtHead && replies === 0) item.skip = "you reviewed this head, and nobody has replied since";
+  else if (mineAtHead) item.skip = "you reviewed this head";
   else if (opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines) {
     item.skip = `a bot's pull request over ${opts.botMaxLines} lines`;
   } else if (opts.skipReviewedAtHead) {

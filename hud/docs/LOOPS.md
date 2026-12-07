@@ -39,7 +39,7 @@ A loop is content, so it lives in the tree beside everything else:
   "title": "Pull requests waiting on me",
   "every": "20m",
   "hours": { "days": [1, 2, 3, 4, 5], "from": "09:00", "to": "17:00", "tz": "America/Denver" },
-  "caps": { "per_day": 20, "concurrent": 2, "attempts": 2 },
+  "caps": { "per_day": 20, "per_item_per_day": 1, "concurrent": 2, "attempts": 2 },
   "lanes": [
     { "name": "project-one", "match": { "paths": ["services/one/"], "tickets": ["ONE-*"] } },
     { "name": "project-two", "match": { "repos": ["org/two"] } }
@@ -68,6 +68,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `every` | time between passes: `45s`, `20m`, `2h` | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
+| `caps.per_item_per_day` | fresh generations one item may start per day; a retry of a failed act does not count. Keeps one busy item from spending the day's cap | 1 |
 | `caps.concurrent` | acts running at once | 2 |
 | `caps.attempts` | tries per generation before the item is deadlettered | 2 |
 | `lanes` | priority order: an item ranks in the first lane it matches | none |
@@ -95,8 +96,13 @@ Only `id` and `generation` are required. The engine also reads:
 | `weight` | rank within a lane: heavier first |
 | `waiting_since` | rank within a weight: longest waiting first |
 | `skip` | a reason not to act; recorded, so the loop can say why |
+| `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched |
 
 Any other field is available to the templates.
+
+Choose the generation carefully: it is what costs money. It should change only
+when the work the act does would come out differently. News that wants a
+person rather than another act belongs in `attention`.
 
 ### Lanes
 
@@ -130,6 +136,7 @@ item not dispatched:
 | `deadlettered: …` | it failed `caps.attempts` times at this generation; a new generation clears it |
 | `no free slot (N at once)` | `caps.concurrent` is full |
 | `daily cap of N reached` | `caps.per_day` is spent for today |
+| `already started N time(s) today …` | `caps.per_item_per_day` is spent for this item |
 | `outside hours` | the pass ran outside `hours` |
 | anything else | discover's own `skip` reason |
 
@@ -168,7 +175,7 @@ Beside the definition, in the tree, so they sync with it:
   for 14 days after its item stops being discovered, so an item that drops out
   and comes back unchanged is not acted on twice.
 - `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
-  `failed`, `deadletter`, `error` and `tick`.
+  `failed`, `deadletter`, `attention`, `error` and `tick`.
 
 An act's output goes to `.generated/loops/<name>/`, which is not content.
 
@@ -202,13 +209,14 @@ node {machinery}/loops/github-prs.mjs --query "<search>" [--weight N] [--query .
                                       [--skip-reviewed-at-head] [--bot-max-lines N]
 ```
 
-- **id** `owner/repo#N`; **generation** the head commit plus the number of
-  comments other people left since your own last review. A push is new work,
-  and so is a reply to you; a bot's comment or your own is not.
+- **id** `owner/repo#N`; **generation** the head commit, so only a push is
+  new work. **replies** counts comments from people (not bots, not you) since
+  your own last review, and **attention** announces them: a reply wants an
+  answer from you, not another review.
 - **paths** the changed files, **tickets** ids like `ABC-123` in the title,
   branch or body, **repo**, **number**, **head**, **url**, **title**,
   **author**, **weight** from the query that found it (the heaviest when
   several did), **waiting_since** your last review, else when it was opened.
 - **skip**: drafts, your own pull requests, one you already reviewed at its
-  current head with no reply since, and optionally one another person
+  current head, and optionally one another person
   already reviewed at its current head, or a bot's pull request over N lines.

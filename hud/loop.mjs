@@ -71,8 +71,8 @@ export function validateDef(raw, name) {
   if (!NAME.test(String(name))) errors.push(`name "${name}" must be lowercase letters, digits and dashes`);
   const every = parseDuration(d.every ?? "20m");
   if (every === null) errors.push('every must look like "20m", "45s" or "2h"');
-  const caps = { per_day: 20, concurrent: 2, attempts: 2, ...(isObject(d.caps) ? d.caps : {}) };
-  for (const k of ["per_day", "concurrent", "attempts"]) {
+  const caps = { per_day: 20, per_item_per_day: 1, concurrent: 2, attempts: 2, ...(isObject(d.caps) ? d.caps : {}) };
+  for (const k of ["per_day", "per_item_per_day", "concurrent", "attempts"]) {
     if (!Number.isInteger(caps[k]) || caps[k] < 1) errors.push(`caps.${k} must be a whole number of at least 1`);
   }
   let hours = null;
@@ -234,6 +234,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     state.dispatched_today = 0;
   }
   const seen = new Set();
+  const notices = [];
   const eligible = [];
   const skipped = [];
   const laneRank = new Map(def.lanes.map((l, i) => [l.name, i]));
@@ -249,6 +250,13 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       url: typeof item.url === "string" ? item.url : rec.url ?? null,
       seen_at: now.toISOString(),
     });
+    // Attention is news about an item that is not new work: a reply, a
+    // label. It is announced when it changes and never dispatches anything.
+    const attention = typeof item.attention === "string" && item.attention ? item.attention : null;
+    if (attention !== (rec.attention ?? null)) {
+      if (attention) notices.push({ id: item.id, lane, text: attention, url: rec.url, title: rec.title });
+      rec.attention = attention;
+    }
     const moved = rec.generation !== item.generation;
     if (rec.status === "running") {
       skipped.push({ id: item.id, lane, reason: "running" });
@@ -307,16 +315,24 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     let reason = null;
     if (!open) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
-    else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
+    else if (e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
+      reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
+    } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
     if (reason) {
       skipped.push({ id: e.item.id, lane: e.lane, reason });
       continue;
     }
     slots--;
     state.dispatched_today++;
+    // A retry finishes work already started; only a fresh generation counts
+    // against the item's own daily cap.
+    if (e.rec.attempts === 0) {
+      e.rec.started_today = e.rec.started_day === day ? (e.rec.started_today ?? 0) + 1 : 1;
+      e.rec.started_day = day;
+    }
     dispatch.push({ item: e.item, lane: e.lane });
   }
-  return { state, dispatch, skipped, open };
+  return { state, dispatch, skipped, notices, open };
 }
 
 /**
@@ -579,6 +595,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       onSettled?.(id);
     });
   }
+  for (const n of p.notices) appendEvent(root, name, { event: "attention", ...n });
   appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open });
   writeState(root, name, p.state);
   return { def, ...p };
@@ -620,6 +637,7 @@ export function rows(root, names = listLoops(root)) {
         title: r.title ?? null,
         url: r.url ?? null,
         reason: r.reason ?? null,
+        attention: r.attention ?? null,
         attempts: r.attempts ?? 0,
         session: r.session ?? null,
         started: r.started ?? null,
@@ -638,7 +656,7 @@ function statusText(root, name) {
   const s = readState(root, name);
   const out = [`# ${name}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
-  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day} per item a day, ${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
   const lanes = def ? [...def.lanes.map((l) => l.name), "unsorted"] : [];
@@ -647,7 +665,7 @@ function statusText(root, name) {
     const inLane = items.filter(([, r]) => (r.lane ?? "unsorted") === lane);
     if (!inLane.length) continue;
     out.push("", `## ${lane} (${inLane.length})`);
-    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.reason ? `  — ${r.reason}` : ""}`);
+    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
   }
   return out.join("\n");
 }
@@ -681,6 +699,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       const w = (s) => process.stdout.write(s + "\n");
       w(`${flags.has("--dry-run") ? "would dispatch" : "dispatched"} ${p.dispatch.length}${p.open ? "" : " (outside hours)"}:`);
       for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.item.title ? `  ${d.item.title}` : ""}`);
+      for (const n of p.notices) w(`  attention ${n.id}: ${n.text}`);
       w(`waiting ${p.skipped.length}:`);
       for (const s of p.skipped) w(`  ${s.lane.padEnd(14)} ${s.id}  — ${s.reason}`);
       return 0;
