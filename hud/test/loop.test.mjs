@@ -98,6 +98,19 @@ test("lanes can match an item's author or one of its groups; \"other\" is reserv
   assert.ok(validateDef({ ...RAW, lanes: [{ name: "other" }] }, "example").errors.some((e) => e.includes('cannot be named "other"')));
 });
 
+test("with other: hold, items matching no lane are listed as held, quietly, and acted on again with other: act", () => {
+  const d = def({ other: "hold" });
+  const p = plan(d, null, [item("o1"), item("f1", { paths: ["svc/a/x"] })], NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["f1"]);
+  assert.equal(p.state.items.o1.status, "held");
+  assert.equal(p.skipped.find((x) => x.id === "o1").reason, "held: other is not acted on");
+  assert.deepEqual(p.notices, [], "no announcement per held other");
+  const back = plan(def({ other: "act" }), p.state, [item("o1")], NOW);
+  assert.deepEqual(back.dispatch.map((x) => x.item.id), ["o1"], "switching to act releases them");
+  assert.ok(validateDef({ ...RAW, other: "maybe" }, "example").errors.some((e) => e.includes("other must be")));
+  assert.equal(def().other, "act", "act by default");
+});
+
 test("a pass dispatches by lane, then weight, then longest waiting, within the caps", () => {
   const found = [
     item("u1", { waiting_since: "2026-01-01" }),

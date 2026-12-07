@@ -82,6 +82,8 @@ export function validateDef(raw, name) {
   if (caps.per_item_per_day !== null && (!Number.isInteger(caps.per_item_per_day) || caps.per_item_per_day < 1)) {
     errors.push("caps.per_item_per_day must be a whole number of at least 1, or left out for no limit");
   }
+  const other = d.other ?? "act";
+  if (!["act", "hold"].includes(other)) errors.push(`other must be "act" or "hold", not ${JSON.stringify(d.other)}`);
   const quiet = d.quiet === undefined ? 0 : parseDuration(d.quiet);
   if (quiet === null) errors.push('quiet must look like "15m"');
   let hours = null;
@@ -133,6 +135,7 @@ export function validateDef(raw, name) {
       title: typeof d.title === "string" ? d.title : name,
       every,
       quiet,
+      other,
       hours,
       caps,
       lanes,
@@ -305,6 +308,14 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     }
     if (rec.status === "done") {
       skipped.push({ id: item.id, lane, reason: rec.done_by ? `done at this generation, on ${rec.done_by}` : "done at this generation" });
+      continue;
+    }
+    if (def.other === "hold" && lane === OTHER) {
+      // Outside every lane: listed, never acted on. Quiet, unlike a hold from
+      // discover: "other" can be most of what discover finds, and announcing
+      // each would drown the news that matters.
+      Object.assign(rec, { status: "held", reason: "other: outside this loop's lanes" });
+      skipped.push({ id: item.id, lane, reason: "held: other is not acted on" });
       continue;
     }
     if (rec.status === "deadletter") {
@@ -726,7 +737,7 @@ function statusText(root, name, store = null) {
   const s = readState(root, name);
   const out = [`# ${name}${store ? ` (on ${store})` : ""}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
-  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
