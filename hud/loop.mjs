@@ -43,6 +43,8 @@ export const SCHEMA = "hud.loop/1";
 export const STATE_SCHEMA = "hud.loop-state/1";
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** The lane an item matching no lane goes to, ranked last. */
+export const OTHER = "other";
 const MIN = 60_000;
 const DAY_MS = 24 * 60 * MIN;
 /** How long a done generation is remembered after its item stops being discovered. */
@@ -107,10 +109,11 @@ export function validateDef(raw, name) {
       continue;
     }
     const match = isObject(l.match) ? l.match : {};
-    for (const k of ["paths", "tickets", "repos"]) {
+    for (const k of ["paths", "tickets", "repos", "authors", "groups"]) {
       if (match[k] !== undefined && !strList(match[k])) errors.push(`lanes[${i}].match.${k} must be a list of strings`);
     }
-    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [] } });
+    if (l.name === OTHER) errors.push(`lanes[${i}] cannot be named "${OTHER}": that is where items matching no lane go`);
+    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [], authors: match.authors ?? [], groups: match.groups ?? [] } });
   }
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
@@ -170,30 +173,34 @@ export function localDay(now = new Date(), tz = null) {
   return wallClock(now, tz).date;
 }
 
-/**
- * The lane an item belongs to: its own `lane` when it names one the loop has,
- * else the first lane whose match it meets, else "unsorted". Lanes are in
- * priority order, so first match is also highest rank. A path matches by
- * prefix; a ticket by equality, or by prefix when the pattern ends in `*`; a
- * repo by equality.
- */
 /** Whether a file path is the prefix path or inside it, by whole segments. */
 const under = (file, prefix) => {
   const base = prefix.replace(/\/+$/, "");
   return file === base || file.startsWith(base + "/");
 };
 
+/**
+ * The lane an item belongs to: its own `lane` when it names one the loop has,
+ * else the first lane whose match it meets, else OTHER. Lanes are in priority
+ * order, so first match is also highest rank. Within a lane, any one key
+ * matching is enough: a repo by equality; a path by prefix, whole segments; a
+ * ticket by equality, or by prefix when the pattern ends in `*`; an author by
+ * equality; a group when the item lists it in its `groups`.
+ */
 export function laneOf(item, lanes) {
   if (typeof item.lane === "string" && lanes.some((l) => l.name === item.lane)) return item.lane;
   const paths = strList(item.paths) ? item.paths : [];
   const tickets = strList(item.tickets) ? item.tickets : [];
+  const groups = strList(item.groups) ? item.groups : [];
   const ticketHit = (pat) => tickets.some((t) => (pat.endsWith("*") ? t.startsWith(pat.slice(0, -1)) : t === pat));
   for (const l of lanes) {
     if (typeof item.repo === "string" && l.match.repos.includes(item.repo)) return l.name;
     if (l.match.paths.some((p) => paths.some((f) => under(f, p)))) return l.name;
     if (l.match.tickets.some(ticketHit)) return l.name;
+    if (typeof item.author === "string" && l.match.authors.includes(item.author)) return l.name;
+    if (l.match.groups.some((g) => groups.includes(g))) return l.name;
   }
-  return "unsorted";
+  return OTHER;
 }
 
 /** Fills `{key}` from vars. Throws on a key with no value, so a half-built command never runs. */
@@ -593,7 +600,12 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   const { def, errors } = loadDef(root, name);
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
-  if (!dryRun) reap(root, def, state);
+  if (!dryRun) {
+    reap(root, def, state);
+    // Saved before discover, so the events just written and the state agree
+    // even if discover is slow or this process dies before the pass ends.
+    writeState(root, name, state);
+  }
   let found;
   try {
     found = await discover(root, def);
@@ -690,7 +702,7 @@ function rowsOf(tree, name) {
         loop: name,
         store: tree.store,
         id,
-        lane: r.lane ?? "unsorted",
+        lane: r.lane ?? OTHER,
         status: r.status,
         title: r.title ?? null,
         url: r.url ?? null,
@@ -717,10 +729,10 @@ function statusText(root, name, store = null) {
   if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
-  const lanes = def ? [...def.lanes.map((l) => l.name), "unsorted"] : [];
+  const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
   const items = Object.entries(s.items);
   for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {
-    const inLane = items.filter(([, r]) => (r.lane ?? "unsorted") === lane);
+    const inLane = items.filter(([, r]) => (r.lane ?? OTHER) === lane);
     if (!inLane.length) continue;
     out.push("", `## ${lane} (${inLane.length})`);
     for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);

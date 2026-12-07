@@ -96,7 +96,7 @@ Only `id` and `generation` are required. The engine also reads:
 | --- | --- |
 | `title`, `url` | the card and the event log |
 | `lane` | names a lane directly, instead of matching |
-| `paths`, `tickets`, `repo` | lane matching |
+| `paths`, `tickets`, `repo`, `author`, `groups` | lane matching |
 | `weight` | rank within a lane: heavier first |
 | `waiting_since` | rank within a weight: longest waiting first |
 | `changed_at` | when the generation last changed, for `quiet` |
@@ -121,9 +121,13 @@ matches:
   `services/one-two/x.go`).
 - `tickets`: one of the item's `tickets` equals one listed, or starts with it
   when the pattern ends in `*`.
+- `authors`: the item's `author` is one listed.
+- `groups`: the item lists one of these in its `groups` (a discover command
+  decides what a group is; the GitHub one uses teams).
 
-An item that matches no lane goes to `unsorted`, ranked last. A growing
-unsorted lane is the signal that the lanes no longer describe the work coming
+An item that matches no lane goes to `other`, ranked last; no lane may take
+that name. A growing
+other lane is the signal that the lanes no longer describe the work coming
 in.
 
 Within the caps, a pass dispatches by lane, then by `weight`, then by
@@ -172,8 +176,10 @@ systemctl --user daemon-reload
 systemctl --user enable --now hud-loop@reviews
 ```
 
-The acts are the service's children. Stopping the service stops them, and the
-next start settles each from its done mark.
+The unit uses `KillMode=process`: stopping or restarting the service stops
+the loop, not the acts it started. An act in flight runs to the end; the next
+start finds its process alive, waits for it, and settles it from its done
+mark. So restarting to pick up a change never throws away work in flight.
 
 ## State and events
 
@@ -220,7 +226,8 @@ Open pull requests from GitHub searches (`--query`) or named one by one
 
 ```
 node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
-                                      [--team org/slug ...] [--skip-reviewed-at-head] [--bot-max-lines N]
+                                      [--team org/slug ...] [--group org/slug ...]
+                                      [--skip-reviewed-at-head] [--bot-max-lines N]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -230,7 +237,8 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
 - **paths** the changed files, **tickets** ids like `ABC-123` in the title,
   branch or body, **repo**, **number**, **head**, **url**, **title**,
   **author**, **weight** from the query that found it (the heaviest when
-  several did), **waiting_since** your last review, else when it was opened,
+  several did), **groups** the `--group` teams its author is in, for lanes,
+  **waiting_since** your last review, else when it was opened,
   **changed_at** the head commit's date, for `quiet`.
 - **hold**: one another person reviewed at its current head while a review
   request to you, or to a `--team org/slug` you named, is still pending. It

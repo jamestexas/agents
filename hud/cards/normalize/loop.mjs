@@ -21,7 +21,7 @@ export function normalize(row) {
     loop: str(row.store) ? `${row.loop} (${row.store})` : row.loop,
     store: str(row.store),
     id: row.id,
-    lane: str(row.lane) ?? "unsorted",
+    lane: str(row.lane) ?? "other",
     status,
     title: str(row.title) ?? row.id,
     url: str(row.url),

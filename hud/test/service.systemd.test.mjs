@@ -70,6 +70,7 @@ test("hud-loop@.service keeps one loop running, named by its instance", () => {
   const u = unit("hud-loop@.service");
   assert.equal(verb(u.Service.ExecStart[0]), "loop run %i");
   assert.deepEqual(u.Service.Restart, ["always"]);
+  assert.deepEqual(u.Service.KillMode, ["process"], "a restart must not kill the acts in flight");
   assert.ok(u.Service.Environment.includes("HUD_ROOT=%h/hud"));
   assert.deepEqual(u.Install.WantedBy, ["default.target"]);
 });
