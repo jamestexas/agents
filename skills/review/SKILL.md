@@ -138,7 +138,9 @@ Resolve `<project>` as: an existing `$HUD_ROOT/projects/<x>/` whose
 stated; else an existing `$HUD_ROOT/projects/<x>/` with no `CONTEXT.md` whose
 name equals a top-level directory the change touches (`{{CONTEXT}}` is then
 `(none)`, and say in the hand-over that the project has no context file);
-else `inbox`.
+else `reviews`, the home for reviews no project claims. Never `inbox`: the HUD
+has a top-level `inbox/` section, and a project of that name reads in the nav
+as a second, unrelated inbox.
 
 ## Phase 1 — Evidence (script, no model)
 
