@@ -181,6 +181,15 @@
         font: 400 10px/1 var(--mono);
         color: var(--accent);
       }
+      #nav .count {
+        font: 400 10px/1 var(--mono);
+        color: var(--muted);
+      }
+      #nav details > summary {
+        cursor: pointer;
+        padding: 3px 6px;
+        list-style-position: inside;
+      }
       #nav .more {
         color: var(--muted);
         font-size: 12px;
@@ -1637,7 +1646,8 @@
 
       let projectSummaries = null;
       /** Sections longer than this are a link to the tree, not a list. */
-      const NAV_LIST_MAX = 30;
+      // Matches project.mjs's STALE_DAYS: the nav folds what has not moved in it.
+      const STALE_DAYS = 30;
 
       async function loadProjects() {
         try {
@@ -1659,6 +1669,22 @@
         return a;
       }
 
+      /** Home, scrolled to a section's heading in the tree and unfolded. */
+      function showSection(name) {
+        goHome();
+        markNav();
+        const head = [...listView.querySelectorAll("h2.section")].find((h) => h.textContent.trim().toLowerCase().startsWith(name));
+        const fold = head && head.closest("details");
+        if (fold) fold.open = true;
+        if (head) head.scrollIntoView({ block: "start" });
+      }
+
+      /*
+       * The nav says where you can go, not what is there: live projects one
+       * line each, the quiet ones folded under one line, and each section one
+       * line with its count. Entries are the middle column's to list; a nav
+       * that lists them grows with the tree until it is another tree.
+       */
       function renderNav() {
         const nav = el("nav");
         if (!nav || !currentTree) return;
@@ -1676,7 +1702,8 @@
         const byName = new Map((projectSummaries || []).map((p) => [p.project, p]));
         for (const section of currentTree.sections) {
           if (section.name === "projects") {
-            nav.appendChild(node("h2", null, "Projects"));
+            const live = [];
+            const quiet = [];
             for (const g of section.groups || []) {
               if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(g.name)) continue;
               // A group a mounted store contributes is not a project folder
@@ -1686,29 +1713,34 @@
               const n = sum && sum.loose_ends ? node("span", "loose", String(sum.loose_ends)) : null;
               if (n) n.title = sum.loose_ends + " loose end(s)";
               const a = navLink(projectUrl(g.name), g.name, n);
-              if (g.status && g.status !== "active") a.classList.add("quiet");
-              nav.appendChild(a);
+              if (sum && sum.active_at) a.title = g.name + " — last moved " + sum.active_at;
+              (sum && sum.quiet ? quiet : live).push(a);
+            }
+            nav.appendChild(node("h2", null, "Projects"));
+            for (const a of live) nav.appendChild(a);
+            if (quiet.length) {
+              const fold = document.createElement("details");
+              fold.id = "nav-quiet";
+              const sum = node("summary", "more", quiet.length + " quiet");
+              sum.title = "done, parked, or nothing moved in " + STALE_DAYS + " days";
+              fold.appendChild(sum);
+              for (const a of quiet) {
+                a.classList.add("quiet");
+                fold.appendChild(a);
+              }
+              nav.appendChild(fold);
             }
             continue;
           }
           if (!section.entries.length) continue;
-          nav.appendChild(node("h2", null, section.name));
-          if (section.entries.length > NAV_LIST_MAX) {
-            const more = node("a", "more", section.entries.length + " files, in the tree");
-            more.href = "/";
-            more.addEventListener("click", (ev) => {
-              ev.preventDefault();
-              goHome();
-              markNav();
-              const head = [...listView.querySelectorAll("h2.section")].find((h) => h.textContent.trim().toLowerCase().startsWith(section.name));
-              const fold = head && head.closest("details");
-              if (fold) fold.open = true;
-              if (head) head.scrollIntoView({ block: "start" });
-            });
-            nav.appendChild(more);
-            continue;
-          }
-          for (const e of section.entries) nav.appendChild(navLink(entryUrl(e.path), e.title || e.path));
+          if (!nav.querySelector("h2.sections")) nav.appendChild(node("h2", "sections", "Sections"));
+          const a = navLink("/", section.name, node("span", "count", String(section.entries.length)));
+          a.addEventListener("click", (ev) => {
+            if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button !== 0) return;
+            ev.preventDefault();
+            showSection(section.name);
+          });
+          nav.appendChild(a);
         }
         markNav();
       }
@@ -1724,6 +1756,7 @@
         if (inProject && ![...nav.querySelectorAll("a")].some((x) => x.getAttribute("href") === here)) here = "/p/" + inProject[1];
         const a = [...nav.querySelectorAll("a")].find((x) => x.getAttribute("href") === here);
         if (a) a.setAttribute("aria-current", "page");
+        if (a && a.closest("#nav-quiet")) a.closest("#nav-quiet").open = true;
       }
 
       /** Every project, above the tree: where things stand, before anything is opened. */

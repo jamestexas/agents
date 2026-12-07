@@ -285,9 +285,17 @@ export function projectInventory(root, project, opts = {}) {
     loose.push({ kind: "context-behind", path: context.path, why: `${Math.floor((newest - ctxAt) / DAY_MS)} days older than the newest note, ${notes[0].path}` });
   }
 
+  // When the project last moved: the day its newest note is about. Not a
+  // file's mtime: a remote pull, a checkout or hud tidy rewrites every file,
+  // and the nav would then read every project as touched today. The note's
+  // own date (frontmatter, else its file name) survives all three.
+  const activeAt = newest;
+
   return {
     project,
     status,
+    active_at: activeAt === null ? null : new Date(activeAt).toISOString().slice(0, 10),
+    quiet: (status !== null && status !== "active") || activeAt === null || now - activeAt > STALE_DAYS * DAY_MS,
     context,
     cards,
     notes,
@@ -306,7 +314,7 @@ export function projectSummaries(root, opts = {}) {
   return listProjects(root).map((p) => {
     const inv = projectInventory(root, p, { now, cards });
     const newest = inv.notes[0]?.date ?? null;
-    return { project: p, status: inv.status, title: inv.context?.title ?? null, notes: inv.notes_total, newest, loose_ends: inv.loose_ends.length };
+    return { project: p, status: inv.status, title: inv.context?.title ?? null, notes: inv.notes_total, newest, active_at: inv.active_at, quiet: inv.quiet, loose_ends: inv.loose_ends.length };
   });
 }
 
