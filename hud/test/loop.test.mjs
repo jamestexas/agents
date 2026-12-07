@@ -374,4 +374,6 @@ test("results from several queries merge by id and keep the heaviest weight", ()
   assert.equal(out[0].weight, 3);
   assert.deepEqual(parseArgs(["--query", "a", "--weight", "2", "--query", "b"]).queries, [{ q: "a", weight: 2 }, { q: "b", weight: 0 }]);
   assert.throws(() => parseArgs(["--weight", "1"]), /comes after/);
+  assert.deepEqual(parseArgs(["--pr", "o/r#9", "--weight", "1"]).queries, [{ pr: "o/r#9", weight: 1 }]);
+  assert.throws(() => parseArgs(["--pr", "o/r/9"]), /owner\/repo#N/);
 });

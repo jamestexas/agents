@@ -2,10 +2,11 @@
 // A `discover` command for hud loop: open pull requests from GitHub searches,
 // printed as loop items (a JSON array). Read-only; it asks GitHub through `gh`.
 //
-//   node github-prs.mjs --query "<search>" [--weight N] [--query ...]
+//   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
 //                       [--skip-reviewed-at-head] [--bot-max-lines N]
 //
-// Each --query is a GitHub search ("is:open is:pr review-requested:@me"); a
+// Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
+// each --pr names one pull request (found while it is open); a
 // --weight after it ranks that query's pull requests above lighter ones in
 // the same lane. A pull request found by several queries keeps its heaviest
 // weight.
@@ -27,20 +28,26 @@ import { fileURLToPath } from "node:url";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 
-const QUERY = `query($q: String!) {
-  viewer { login }
-  search(query: $q, type: ISSUE, first: 50) {
-    nodes { ... on PullRequest {
-      url number title body isDraft createdAt updatedAt additions deletions headRefOid headRefName
+const PR_FIELDS = `
+      url number title body state isDraft createdAt updatedAt additions deletions headRefOid headRefName
       author { login __typename }
       repository { nameWithOwner }
       files(first: 100) { nodes { path } }
       reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
-      reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }
-    } }
-  }
+      reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }`;
+
+const QUERY = `query($q: String!) {
+  viewer { login }
+  search(query: $q, type: ISSUE, first: 50) { nodes { ... on PullRequest { ${PR_FIELDS} } } }
 }`;
+
+const ONE = `query($owner: String!, $name: String!, $number: Int!) {
+  viewer { login }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
+}`;
+
+const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
 
 export function parseArgs(argv) {
   const queries = [];
@@ -48,6 +55,11 @@ export function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
+    else if (a === "--pr") {
+      const ref = argv[++i];
+      if (!PR_REF.test(ref ?? "")) throw new Error(`--pr takes owner/repo#N, not ${ref}`);
+      queries.push({ pr: ref, weight: 0 });
+    }
     else if (a === "--weight") {
       if (!queries.length) throw new Error("--weight comes after the --query it weighs");
       queries[queries.length - 1].weight = Number(argv[++i]) || 0;
@@ -55,7 +67,7 @@ export function parseArgs(argv) {
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
     else throw new Error(`unknown argument ${a}`);
   }
-  if (!queries.length || queries.some((q) => !q.q)) throw new Error("give at least one --query");
+  if (!queries.length || queries.some((q) => !q.q && !q.pr)) throw new Error("give at least one --query or --pr");
   return { queries, opts };
 }
 
@@ -121,12 +133,22 @@ export function merge(results, opts) {
   return [...byId.values()];
 }
 
-function gh(q) {
+/** One search, or one named pull request, as { viewer, search: { nodes } }. */
+function gh({ q, pr }) {
+  let args;
+  if (pr) {
+    const [, owner, name, number] = PR_REF.exec(pr);
+    args = ["api", "graphql", "-f", `query=${ONE}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
+  } else args = ["api", "graphql", "-f", `query=${QUERY}`, "-f", `q=${q}`];
   return new Promise((resolve, reject) => {
-    execFile("gh", ["api", "graphql", "-f", `query=${QUERY}`, "-f", `q=${q}`], { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
+    execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
       try {
-        resolve(JSON.parse(stdout).data);
+        const data = JSON.parse(stdout).data;
+        if (!pr) return resolve(data);
+        const one = data?.repository?.pullRequest;
+        // A closed or merged pull request is not a candidate, the same as a search for open ones.
+        resolve({ viewer: data?.viewer, search: { nodes: one && one.state !== "MERGED" && one.state !== "CLOSED" ? [one] : [] } });
       } catch (e) {
         reject(e);
       }
@@ -137,7 +159,7 @@ function gh(q) {
 export async function main(argv, { search = gh } = {}) {
   const { queries, opts } = parseArgs(argv);
   const results = [];
-  for (const { q, weight } of queries) results.push({ data: await search(q), weight });
+  for (const query of queries) results.push({ data: await search(query), weight: query.weight });
   process.stdout.write(JSON.stringify(merge(results, opts)) + "\n");
   return 0;
 }

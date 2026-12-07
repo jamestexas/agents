@@ -58,7 +58,7 @@ A loop is content, so it lives in the tree beside everything else:
   },
   "done": {
     "file": "projects/*/prs/PR-{number}/raw/state.json",
-    "equals": { "head": "{head}" }
+    "equals": { "head": "{head}", "phase": "rendered" }
   }
 }
 ```
@@ -202,10 +202,11 @@ skipped items.
 
 ### `loops/github-prs.mjs`
 
-Open pull requests from GitHub searches, through `gh`.
+Open pull requests from GitHub searches (`--query`) or named one by one
+(`--pr`, found while it is open), through `gh`.
 
 ```
-node {machinery}/loops/github-prs.mjs --query "<search>" [--weight N] [--query ...]
+node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
                                       [--skip-reviewed-at-head] [--bot-max-lines N]
 ```
 
