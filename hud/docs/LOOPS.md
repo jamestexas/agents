@@ -58,7 +58,8 @@ A loop is content, so it lives in the tree beside everything else:
   },
   "done": {
     "file": "projects/*/prs/PR-{number}/raw/state.json",
-    "equals": { "head": "{head}", "phase": "rendered" }
+    "equals": { "head": "{head}", "phase": "rendered" },
+    "stores": true
   }
 }
 ```
@@ -78,6 +79,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have | none |
+| `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
 
 Placeholders like `{url}` are filled from the item's own string and number
 fields, plus `{session}` (a fresh UUID per act), `{lane}`, `{root}` and

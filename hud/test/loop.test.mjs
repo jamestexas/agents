@@ -271,6 +271,22 @@ test("an act that leaves no mark fails, backs off, and is deadlettered after its
   assert.deepEqual(events(root).filter((e) => e.event !== "tick").map((e) => e.event), ["dispatch", "failed", "dispatch", "deadletter"]);
 });
 
+test("with done.stores, a done mark in another machine's synced tree counts, and says where", async (t) => {
+  const root = loopTree(t, { done: { file: "out/{number}.json", equals: { gen: "{generation}" }, stores: true } });
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-other-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(other, "out"));
+  fs.writeFileSync(path.join(other, "out/5.json"), JSON.stringify({ gen: "g1" }));
+  fs.writeFileSync(path.join(root, "hud.toml"), `[read.laptop]\npath = "${other}"\n`);
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [item("o/r#5", { number: 5 }), item("o/r#6", { number: 6 })] });
+  assert.deepEqual(p.dispatch.map((d) => d.item.id), ["o/r#6"]);
+  assert.equal(p.skipped.find((x) => x.id === "o/r#5").reason, "done at this generation, on laptop");
+  // Without done.stores, the other tree is not looked at.
+  fs.writeFileSync(path.join(root, "loops/example.json"), JSON.stringify({ ...RAW, hours: undefined }));
+  const q = await tick(root, "example", { dryRun: true, discover: async () => [item("o/r#5", { number: 5 })] });
+  assert.deepEqual(q.dispatch.map((d) => d.item.id), ["o/r#5"]);
+});
+
 test("--dry-run writes nothing and starts nothing", async (t) => {
   const root = loopTree(t);
   const p = await tick(root, "example", { dryRun: true, discover: async () => [item("a", { number: 1 })] });

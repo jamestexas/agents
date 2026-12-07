@@ -37,6 +37,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readStores } from "./server.mjs";
+
 export const SCHEMA = "hud.loop/1";
 export const STATE_SCHEMA = "hud.loop-state/1";
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
@@ -115,6 +117,7 @@ export function validateDef(raw, name) {
   const done = isObject(d.done) ? d.done : null;
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
   if (done && done.equals !== undefined && !isObject(done.equals)) errors.push("done.equals must be an object of field: value");
+  if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
   return {
     errors,
     def: {
@@ -126,7 +129,7 @@ export function validateDef(raw, name) {
       lanes,
       discover: d.discover,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
-      done: done ? { file: done.file, equals: done.equals ?? {} } : null,
+      done: done ? { file: done.file, equals: done.equals ?? {}, stores: done.stores === true } : null,
     },
   };
 }
@@ -264,7 +267,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     }
     if (moved && rec.status !== "new") {
       // A new generation is new work: the last outcome was about the old one.
-      Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null });
+      Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null, done_by: null });
     }
     rec.generation = item.generation;
     if (typeof item.skip === "string" && item.skip) {
@@ -273,12 +276,14 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       continue;
     }
     if (rec.status === "skipped") Object.assign(rec, { status: "new", reason: null });
-    if (rec.status !== "done" && doneAlready(item)) {
-      // Done some other way (by hand, by an earlier loop): record it, act on nothing.
-      Object.assign(rec, { status: "done", reason: null, next_at: null, finished: now.toISOString() });
+    const doneBy = rec.status !== "done" ? doneAlready(item) : false;
+    if (doneBy) {
+      // Done some other way (by hand, by an earlier loop, on another
+      // machine): record where, act on nothing.
+      Object.assign(rec, { status: "done", reason: null, next_at: null, finished: now.toISOString(), done_by: typeof doneBy === "string" ? doneBy : null });
     }
     if (rec.status === "done") {
-      skipped.push({ id: item.id, lane, reason: "done at this generation" });
+      skipped.push({ id: item.id, lane, reason: rec.done_by ? `done at this generation, on ${rec.done_by}` : "done at this generation" });
       continue;
     }
     if (rec.status === "deadletter") {
@@ -573,9 +578,15 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     }
     throw e;
   }
+  // Where an item's done mark is, if anywhere: this tree, else (with
+  // done.stores) a read-only store such as another machine's synced tree.
+  const stores = def.done.stores ? readStores(root).stores : [];
   const doneAlready = (item) => {
     try {
-      return isDone(root, def, varsFor(item, { root }));
+      const vars = varsFor(item, { root });
+      if (isDone(root, def, vars)) return true;
+      const other = stores.find((st) => isDone(st.path, def, vars));
+      return other ? other.name : false;
     } catch {
       return false; // a template the item cannot fill: not provably done
     }
@@ -665,7 +676,7 @@ function statusText(root, name) {
     const inLane = items.filter(([, r]) => (r.lane ?? "unsorted") === lane);
     if (!inLane.length) continue;
     out.push("", `## ${lane} (${inLane.length})`);
-    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
+    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
   }
   return out.join("\n");
 }
