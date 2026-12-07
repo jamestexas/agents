@@ -149,7 +149,7 @@ node $SKILL/scripts/elsewhere.mjs <owner/repo#N>    # [] or finished runs at the
 ```
 
 It looks in the HUD's read-only stores (another machine's synced tree, a
-shared tree) for a run of this PR at its current head that rendered. When it
+shared tree) for a run of this PR at its current head that rendered a verdict (a `--fast` PRELIMINARY run does not count). When it
 prints one or more and the arguments do not include `--again`, do not review
 that PR: its hand-over line is "Already reviewed at `<head, 7 chars>` on
 `<store>`: `<verdict>`, ended `<ended>` (`<path>`). Not run again; pass

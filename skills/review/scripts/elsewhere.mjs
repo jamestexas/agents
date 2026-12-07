@@ -12,9 +12,9 @@
 // never a gate, so anything it cannot do is "found nothing" and the review
 // goes ahead. Without <head>, asks GitHub for the current one through `gh`.
 //
-// Only this pull request at this head counts, and only a run that rendered:
-// a run still in progress, or one at an older head, is not a review of what
-// is there now.
+// Only this pull request at this head counts, and only a run that rendered a
+// verdict: a run still in progress, one at an older head, or a --fast first
+// look (PRELIMINARY) is not a review of what is there now.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -41,7 +41,8 @@ export function findRuns(root, repo, pr, head) {
       } catch {
         continue;
       }
-      if (s.repo !== repo || Number(s.pr) !== Number(pr) || s.head !== head || s.phase !== 'rendered') continue;
+      // A --fast run renders too, but PRELIMINARY is a first look, not a review.
+      if (s.repo !== repo || Number(s.pr) !== Number(pr) || s.head !== head || s.phase !== 'rendered' || s.verdict === 'PRELIMINARY') continue;
       out.push({ path: path.relative(root, file), head: s.head, verdict: s.verdict ?? null, ended: s.ended ?? null, started: s.started ?? null });
     }
   }

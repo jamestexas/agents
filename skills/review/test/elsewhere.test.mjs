@@ -23,6 +23,7 @@ test("only a rendered run of this PR at this head counts, live or archived", (t)
     "projects/a/prs/PR-7/raw": run,
     "archive/projects/b/prs/PR-7/raw": { ...run, verdict: "COMMENT" },
     "projects/c/prs/PR-7/raw": { ...run, phase: "settle" },
+    "projects/d/prs/PR-7/raw": { ...run, verdict: "PRELIMINARY" },
   });
   assert.deepEqual(findRuns(root, "o/r", 7, "h1").map((r) => [r.path, r.verdict]), [
     ["projects/a/prs/PR-7/raw/state.json", "APPROVE"],
