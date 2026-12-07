@@ -13,6 +13,12 @@ section is one line with its count, and opens in the middle column. Recency is
 read from the notes' own dates, never file times, which a sync or checkout
 rewrites.
 
+Both side columns are yours to arrange: ☰ and ▥ in the header hide and show
+the nav and the live column, and dragging a column's inner edge resizes it
+(double-click the edge for the default). A long panel scrolls inside itself so
+the ones below stay in reach; ⤢ on its heading shows it in full. All of it is
+kept in the browser, per reader.
+
 **The code is here; the content is not.** This directory holds only the
 machinery. Everything the HUD renders lives in a separate tree selected by
 `HUD_ROOT` (default `~/hud`), along with its `hud.toml` and everything the HUD

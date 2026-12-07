@@ -124,7 +124,8 @@ test("the project page reads /api/project, says when there is no such project, a
 
 test("three columns: a nav of projects and sections, the content, the live column", () => {
   assert.match(html, /<main>\s*(<!--[\s\S]*?-->\s*)?<nav id="nav"/, "the nav is the first column");
-  assert.match(html, /grid-template-columns: 220px minmax\(0, 1fr\) 340px/);
+  assert.match(html, /grid-template-columns: var\(--nav-w\) minmax\(0, 1fr\) var\(--aside-w\)/);
+  assert.match(html, /--nav-w: 220px;\s*--aside-w: 340px;/, "the defaults are the old widths");
   assert.match(fn("loadProjects"), /fetch\("\/api\/projects"/);
   const nav = fn("renderNav");
   assert.match(nav, /projectUrl\(g\.name\)/, "a project links to its page");
@@ -141,4 +142,27 @@ test("three columns: a nav of projects and sections, the content, the live colum
   assert.match(home, /projectLink\(p\.project\)/);
   assert.match(home, /listView\.prepend\(box\)/, "the table sits above the tree");
   assert.ok(!/method:\s*"(POST|PUT|DELETE)"/.test(nav + home), "no verb but GET");
+});
+
+test("the side columns collapse from the header and resize from their edges, kept per reader", () => {
+  assert.match(html, /<button id="toggle-nav"/);
+  assert.match(html, /<button id="toggle-aside"/);
+  assert.match(html, /class="col-grip nav"/);
+  assert.match(html, /class="col-grip aside"/);
+  assert.match(html, /main\.nav-collapsed \{\s*--nav-w: 0px;/);
+  assert.match(html, /main\.aside-collapsed \{\s*--aside-w: 0px;/);
+  const cols = fn("setupColumns");
+  assert.match(cols, /setPointerCapture/, "a drag keeps the pointer");
+  assert.match(cols, /writeWidth\(col/, "the width is remembered");
+  assert.match(cols, /setFoldState\(COL\[col\]\.key \+ "\.open"/, "and whether it is shown");
+  assert.match(cols, /dblclick/, "double-click resets");
+  assert.match(fn("readWidth"), /v >= COL\[col\]\.min && v <= COL\[col\]\.max/, "a stored width outside the bounds is ignored");
+  assert.ok(!/method:\s*"(POST|PUT|DELETE)"/.test(cols), "layout is the browser's; nothing reaches the server");
+});
+
+test("a panel's heading has a toggle that lifts its height cap, kept per panel", () => {
+  const mc = fn("makeCollapsible");
+  assert.match(mc, /"hud\.panel\.full\." \+ wrap\.id/);
+  assert.match(mc, /e\.stopPropagation\(\)/, "the toggle does not also fold the panel");
+  assert.match(html, /\.panel\.full > \.body \{\s*max-height: none;/);
 });
