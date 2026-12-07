@@ -1,0 +1,781 @@
+#!/usr/bin/env node
+// hud loop — run work on a cycle: find what needs doing, do the most important
+// of it, check it got done, and remember, so the next pass only acts on what
+// changed.
+//
+//   hud loop list                      every loop in the tree, with its last tick
+//   hud loop tick <name> [--dry-run]   one pass; --dry-run prints the plan and
+//                                      changes nothing
+//   hud loop run <name> [--once]       pass after pass on the loop's `every`; the
+//                                      service runs this
+//   hud loop status [<name>] [--json | --rows]
+//                                      what the loop knows: every item, its
+//                                      lane, its state and why. --rows is one
+//                                      JSON row per item, for a card
+//
+// A loop is content, not config: $HUD_ROOT/loops/<name>.json (schema
+// hud.loop/1, docs/LOOPS.md). It names a `discover` command that prints the
+// candidate items, the `lanes` that rank them, an `act` command run once per
+// item, a `done` test that says whether the act worked, and the caps. The
+// engine knows nothing about what an item is: an item is an id and a
+// generation, and the generation is what makes a pass cheap. An item whose
+// generation was already done is not acted on again; when the generation
+// moves, it is.
+//
+// Every decision is code, not judgment: whether to keep going, what to pick,
+// when to give up. The act may be an agent; the loop around it is not.
+//
+// State lives beside the definition, in the tree, so it syncs with it:
+// loops/<name>/state.json (what the loop knows) and loops/<name>/events.jsonl
+// (append-only: one line per dispatch, outcome and tick). An act's output goes
+// to .generated/loops/<name>/, which is not content.
+
+import { spawn, execFile } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { readStores } from "./server.mjs";
+
+export const SCHEMA = "hud.loop/1";
+export const STATE_SCHEMA = "hud.loop-state/1";
+const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const MIN = 60_000;
+const DAY_MS = 24 * 60 * MIN;
+/** How long a done generation is remembered after its item stops being discovered. */
+export const REMEMBER_DAYS = 14;
+/** The first retry waits this long; each later one twice as long, up to BACKOFF_MAX. */
+export const BACKOFF_BASE = 30 * MIN;
+export const BACKOFF_MAX = 4 * 60 * MIN;
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const strList = (v) => Array.isArray(v) && v.every((s) => typeof s === "string");
+
+/** "20m", "45s", "2h" in milliseconds; null for anything else. */
+export function parseDuration(v) {
+  const m = /^(\d+)(s|m|h)$/.exec(String(v ?? ""));
+  if (!m || Number(m[1]) === 0) return null;
+  return Number(m[1]) * { s: 1000, m: MIN, h: 60 * MIN }[m[2]];
+}
+
+/**
+ * A definition checked against hud.loop/1, with defaults filled in. Returns
+ * { def, errors }: a definition with errors is never run.
+ */
+export function validateDef(raw, name) {
+  const errors = [];
+  const d = isObject(raw) ? raw : {};
+  if (!isObject(raw)) errors.push("not a JSON object");
+  if (d.schema !== SCHEMA) errors.push(`schema must be "${SCHEMA}"`);
+  if (!NAME.test(String(name))) errors.push(`name "${name}" must be lowercase letters, digits and dashes`);
+  const every = parseDuration(d.every ?? "20m");
+  if (every === null) errors.push('every must look like "20m", "45s" or "2h"');
+  const caps = { per_day: 20, per_item_per_day: null, concurrent: 2, attempts: 2, ...(isObject(d.caps) ? d.caps : {}) };
+  for (const k of ["per_day", "concurrent", "attempts"]) {
+    if (!Number.isInteger(caps[k]) || caps[k] < 1) errors.push(`caps.${k} must be a whole number of at least 1`);
+  }
+  if (caps.per_item_per_day !== null && (!Number.isInteger(caps.per_item_per_day) || caps.per_item_per_day < 1)) {
+    errors.push("caps.per_item_per_day must be a whole number of at least 1, or left out for no limit");
+  }
+  const quiet = d.quiet === undefined ? 0 : parseDuration(d.quiet);
+  if (quiet === null) errors.push('quiet must look like "15m"');
+  let hours = null;
+  if (d.hours !== undefined) {
+    const h = isObject(d.hours) ? d.hours : {};
+    const days = h.days ?? [1, 2, 3, 4, 5];
+    const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+    if (!Array.isArray(days) || !days.every((x) => Number.isInteger(x) && x >= 0 && x <= 6)) errors.push("hours.days must list weekdays 0 (Sunday) to 6");
+    if (!hhmm.test(h.from ?? "") || !hhmm.test(h.to ?? "")) errors.push('hours.from and hours.to must be "HH:MM"');
+    let tz = null;
+    if (h.tz !== undefined) {
+      try {
+        new Intl.DateTimeFormat("en-US", { timeZone: h.tz });
+        tz = h.tz;
+      } catch {
+        errors.push(`hours.tz "${h.tz}" is not a time zone (an IANA name like "America/Denver")`);
+      }
+    }
+    hours = { days, from: h.from, to: h.to, tz };
+  }
+  const lanes = [];
+  for (const [i, l] of (Array.isArray(d.lanes) ? d.lanes : []).entries()) {
+    if (!isObject(l) || typeof l.name !== "string" || !l.name) {
+      errors.push(`lanes[${i}] needs a name`);
+      continue;
+    }
+    const match = isObject(l.match) ? l.match : {};
+    for (const k of ["paths", "tickets", "repos"]) {
+      if (match[k] !== undefined && !strList(match[k])) errors.push(`lanes[${i}].match.${k} must be a list of strings`);
+    }
+    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [] } });
+  }
+  if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
+  if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
+  const act = isObject(d.act) ? d.act : {};
+  if (!strList(act.cmd) || act.cmd.length === 0) errors.push("act.cmd must be a command: a non-empty list of strings");
+  const timeout = parseDuration(act.timeout ?? "60m");
+  if (timeout === null) errors.push('act.timeout must look like "60m"');
+  if (act.env !== undefined && !(isObject(act.env) && Object.values(act.env).every((v) => typeof v === "string"))) errors.push("act.env must map names to strings");
+  const done = isObject(d.done) ? d.done : null;
+  if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
+  if (done && done.equals !== undefined && !isObject(done.equals)) errors.push("done.equals must be an object of field: value");
+  if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
+  return {
+    errors,
+    def: {
+      name,
+      title: typeof d.title === "string" ? d.title : name,
+      every,
+      quiet,
+      hours,
+      caps,
+      lanes,
+      discover: d.discover,
+      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
+      done: done ? { file: done.file, equals: done.equals ?? {}, stores: done.stores === true } : null,
+    },
+  };
+}
+
+/**
+ * The wall clock in a time zone: weekday (0 is Sunday), minutes past midnight
+ * and calendar day. No zone: this machine's.
+ */
+export function wallClock(now = new Date(), tz = null) {
+  const p = (n) => String(n).padStart(2, "0");
+  if (!tz) return { day: now.getDay(), minutes: now.getHours() * 60 + now.getMinutes(), date: `${now.getFullYear()}-${p(now.getMonth() + 1)}-${p(now.getDate())}` };
+  const parts = Object.fromEntries(
+    new Intl.DateTimeFormat("en-US", { timeZone: tz, hourCycle: "h23", weekday: "short", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+      .formatToParts(now)
+      .map((x) => [x.type, x.value]),
+  );
+  const day = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"].indexOf(parts.weekday);
+  return { day, minutes: Number(parts.hour) * 60 + Number(parts.minute), date: `${parts.year}-${parts.month}-${parts.day}` };
+}
+
+/** Whether `now` falls inside the loop's hours, in its time zone. No hours: always. */
+export function inHours(def, now = new Date()) {
+  if (!def.hours) return true;
+  const c = wallClock(now, def.hours.tz);
+  if (!def.hours.days.includes(c.day)) return false;
+  const at = (s) => Number(s.slice(0, 2)) * 60 + Number(s.slice(3));
+  return c.minutes >= at(def.hours.from) && c.minutes < at(def.hours.to);
+}
+
+/** The calendar day the daily cap counts, in the loop's time zone. */
+export function localDay(now = new Date(), tz = null) {
+  return wallClock(now, tz).date;
+}
+
+/**
+ * The lane an item belongs to: its own `lane` when it names one the loop has,
+ * else the first lane whose match it meets, else "unsorted". Lanes are in
+ * priority order, so first match is also highest rank. A path matches by
+ * prefix; a ticket by equality, or by prefix when the pattern ends in `*`; a
+ * repo by equality.
+ */
+/** Whether a file path is the prefix path or inside it, by whole segments. */
+const under = (file, prefix) => {
+  const base = prefix.replace(/\/+$/, "");
+  return file === base || file.startsWith(base + "/");
+};
+
+export function laneOf(item, lanes) {
+  if (typeof item.lane === "string" && lanes.some((l) => l.name === item.lane)) return item.lane;
+  const paths = strList(item.paths) ? item.paths : [];
+  const tickets = strList(item.tickets) ? item.tickets : [];
+  const ticketHit = (pat) => tickets.some((t) => (pat.endsWith("*") ? t.startsWith(pat.slice(0, -1)) : t === pat));
+  for (const l of lanes) {
+    if (typeof item.repo === "string" && l.match.repos.includes(item.repo)) return l.name;
+    if (l.match.paths.some((p) => paths.some((f) => under(f, p)))) return l.name;
+    if (l.match.tickets.some(ticketHit)) return l.name;
+  }
+  return "unsorted";
+}
+
+/** Fills `{key}` from vars. Throws on a key with no value, so a half-built command never runs. */
+export function fill(template, vars) {
+  return template.replace(/\{([a-z_]+)\}/g, (_, k) => {
+    const v = vars[k];
+    if (v === undefined || v === null || v === "") throw new Error(`no value for {${k}}`);
+    return String(v);
+  });
+}
+
+const expandHome = (p) => (p && p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p);
+
+/** The template vars for an item: its scalar fields, plus the run's own. */
+function varsFor(item, extra) {
+  const vars = {};
+  for (const [k, v] of Object.entries(item)) if (typeof v === "string" || typeof v === "number") vars[k] = v;
+  return { ...vars, machinery: MACHINERY, ...extra };
+}
+
+/** An empty state for a loop that has never run. */
+export function emptyState(name) {
+  return { schema: STATE_SCHEMA, name, day: null, dispatched_today: 0, items: {}, last_tick: null };
+}
+
+const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempts - 1), BACKOFF_MAX);
+
+/**
+ * One pass's decisions, computed and not acted on: which items to dispatch and
+ * why every other one waits. Pure: it reads the definition, the state, what
+ * discover found and the time, and returns the new state beside the plan, so
+ * the same inputs always give the same plan and --dry-run is the real thing
+ * with the act left out.
+ *
+ * An item is skipped when: discover said so (its reason); its generation is
+ * already done; it is running; it was deadlettered at this generation; its
+ * backoff has not elapsed; or it is outside hours or over a cap. Of the rest,
+ * the highest-ranked go first: lane order, then the item's weight, then the
+ * longest waiting.
+ */
+export function plan(def, prev, found, now = new Date(), { doneAlready = () => false } = {}) {
+  const t = now.getTime();
+  const state = structuredClone(prev ?? emptyState(def.name));
+  const day = localDay(now, def.hours?.tz);
+  if (state.day !== day) {
+    state.day = day;
+    state.dispatched_today = 0;
+  }
+  const seen = new Set();
+  const notices = [];
+  const eligible = [];
+  const skipped = [];
+  const laneRank = new Map(def.lanes.map((l, i) => [l.name, i]));
+  for (const item of found) {
+    if (!isObject(item) || typeof item.id !== "string" || !item.id || typeof item.generation !== "string" || !item.generation) continue;
+    if (seen.has(item.id)) continue;
+    seen.add(item.id);
+    const lane = laneOf(item, def.lanes);
+    const rec = (state.items[item.id] ??= { generation: null, status: "new", attempts: 0 });
+    Object.assign(rec, {
+      lane,
+      title: typeof item.title === "string" ? item.title : rec.title ?? null,
+      url: typeof item.url === "string" ? item.url : rec.url ?? null,
+      seen_at: now.toISOString(),
+    });
+    // Attention is news about an item that is not new work: a reply, a
+    // label. It is announced when it changes and never dispatches anything.
+    const hold = typeof item.hold === "string" && item.hold ? item.hold : null;
+    const attention = typeof item.attention === "string" && item.attention ? item.attention : hold;
+    if (attention !== (rec.attention ?? null)) {
+      if (attention) notices.push({ id: item.id, lane, text: attention, url: rec.url, title: rec.title });
+      rec.attention = attention;
+    }
+    const moved = rec.generation !== item.generation;
+    if (rec.status === "running") {
+      skipped.push({ id: item.id, lane, reason: "running" });
+      continue;
+    }
+    if (moved) rec.generation_seen_at = now.toISOString();
+    if (moved && rec.status !== "new") {
+      // A new generation is new work: the last outcome was about the old one.
+      Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null, done_by: null });
+    }
+    rec.generation = item.generation;
+    if (typeof item.skip === "string" && item.skip) {
+      Object.assign(rec, { status: "skipped", reason: item.skip });
+      skipped.push({ id: item.id, lane, reason: item.skip });
+      continue;
+    }
+    if (hold) {
+      // Held: it wants a person, not the act. Visible, announced, never dispatched.
+      Object.assign(rec, { status: "held", reason: hold });
+      skipped.push({ id: item.id, lane, reason: `held: ${hold}` });
+      continue;
+    }
+    if (rec.status === "skipped" || rec.status === "held") Object.assign(rec, { status: "new", reason: null });
+    const doneBy = rec.status !== "done" ? doneAlready(item) : false;
+    if (doneBy) {
+      // Done some other way (by hand, by an earlier loop, on another
+      // machine): record where, act on nothing.
+      Object.assign(rec, { status: "done", reason: null, next_at: null, finished: now.toISOString(), done_by: typeof doneBy === "string" ? doneBy : null });
+    }
+    if (rec.status === "done") {
+      skipped.push({ id: item.id, lane, reason: rec.done_by ? `done at this generation, on ${rec.done_by}` : "done at this generation" });
+      continue;
+    }
+    if (rec.status === "deadletter") {
+      skipped.push({ id: item.id, lane, reason: `deadlettered: ${rec.reason ?? "failed"}` });
+      continue;
+    }
+    if (rec.next_at && Date.parse(rec.next_at) > t) {
+      skipped.push({ id: item.id, lane, reason: `backing off until ${rec.next_at}` });
+      continue;
+    }
+    // Quiet: a generation acts once it has stopped moving, so a burst of
+    // changes is one act on the last of them. The item's own changed_at says
+    // when it last changed; without one, when this loop first saw it.
+    if (def.quiet) {
+      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at ?? "") || t;
+      const left = changed + def.quiet - t;
+      if (left > 0) {
+        rec.status = "settling";
+        skipped.push({ id: item.id, lane, reason: `settling: changed ${Math.round((t - changed) / MIN)}m ago, acts after ${def.quiet / MIN}m quiet` });
+        continue;
+      }
+    }
+    rec.status = "queued";
+    eligible.push({ item, lane, rec });
+  }
+  // Forget what is no longer discovered, unless it is running; keep a done
+  // generation for REMEMBER_DAYS so an item that drops out of discovery and
+  // comes back unchanged is not acted on twice.
+  for (const [id, rec] of Object.entries(state.items)) {
+    if (seen.has(id) || rec.status === "running") continue;
+    const last = Date.parse(rec.finished ?? rec.seen_at ?? 0);
+    if (rec.status !== "done" || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
+  }
+  eligible.sort(
+    (a, b) =>
+      (laneRank.get(a.lane) ?? def.lanes.length) - (laneRank.get(b.lane) ?? def.lanes.length) ||
+      (Number(b.item.weight) || 0) - (Number(a.item.weight) || 0) ||
+      String(a.item.waiting_since ?? a.rec.seen_at).localeCompare(String(b.item.waiting_since ?? b.rec.seen_at)) ||
+      a.item.id.localeCompare(b.item.id),
+  );
+  const running = Object.values(state.items).filter((r) => r.status === "running").length;
+  let slots = Math.min(def.caps.concurrent - running, def.caps.per_day - state.dispatched_today);
+  const open = inHours(def, now);
+  const dispatch = [];
+  for (const e of eligible) {
+    let reason = null;
+    if (!open) reason = "outside hours";
+    else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
+    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
+      reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
+    } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
+    if (reason) {
+      skipped.push({ id: e.item.id, lane: e.lane, reason });
+      continue;
+    }
+    slots--;
+    state.dispatched_today++;
+    // A retry finishes work already started; only a fresh generation counts
+    // against the item's own daily cap.
+    if (e.rec.attempts === 0) {
+      e.rec.started_today = e.rec.started_day === day ? (e.rec.started_today ?? 0) + 1 : 1;
+      e.rec.started_day = day;
+    }
+    dispatch.push({ item: e.item, lane: e.lane });
+  }
+  return { state, dispatch, skipped, notices, open };
+}
+
+/**
+ * Whether an act left its mark: the first file matching `done.file` (one `*`
+ * per path segment allowed, filled from the item first) whose JSON has every
+ * `done.equals` field at its filled value.
+ */
+export function isDone(root, def, vars) {
+  const pattern = fill(def.done.file, vars);
+  const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
+  for (const file of globFiles(root, pattern)) {
+    let data;
+    try {
+      data = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      continue;
+    }
+    if (Object.entries(want).every(([k, v]) => data?.[k] === v)) return true;
+  }
+  return false;
+}
+
+/** Paths under root matching a pattern whose segments may contain `*`. */
+export function globFiles(root, pattern) {
+  let dirs = [root];
+  const parts = pattern.split("/").filter(Boolean);
+  for (const [i, part] of parts.entries()) {
+    const last = i === parts.length - 1;
+    const re = new RegExp("^" + part.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join("[^/]*") + "$");
+    const next = [];
+    for (const dir of dirs) {
+      let names;
+      try {
+        names = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const d of names) {
+        if (!re.test(d.name)) continue;
+        if (last ? d.isFile() : d.isDirectory()) next.push(path.join(dir, d.name));
+      }
+    }
+    dirs = next;
+  }
+  return dirs.sort();
+}
+
+// ------------------------------------------------------------------ the tree
+
+export const loopsDir = (root) => path.join(root, "loops");
+const defFile = (root, name) => path.join(loopsDir(root), `${name}.json`);
+const stateFile = (root, name) => path.join(loopsDir(root), name, "state.json");
+const eventsFile = (root, name) => path.join(loopsDir(root), name, "events.jsonl");
+const logDir = (root, name) => path.join(root, ".generated", "loops", name);
+
+export function loadDef(root, name) {
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(defFile(root, name), "utf8"));
+  } catch (e) {
+    return { def: null, errors: [e.code === "ENOENT" ? `no loop ${name}: ${defFile(root, name)} does not exist` : `${defFile(root, name)}: ${e.message}`] };
+  }
+  return validateDef(raw, name);
+}
+
+export function listLoops(root) {
+  try {
+    return fs
+      .readdirSync(loopsDir(root))
+      .filter((f) => f.endsWith(".json"))
+      .map((f) => f.slice(0, -5))
+      .filter((n) => NAME.test(n))
+      .sort();
+  } catch {
+    return [];
+  }
+}
+
+export function readState(root, name) {
+  try {
+    const s = JSON.parse(fs.readFileSync(stateFile(root, name), "utf8"));
+    return isObject(s) && isObject(s.items) ? s : emptyState(name);
+  } catch {
+    return emptyState(name);
+  }
+}
+
+function writeState(root, name, state) {
+  const file = stateFile(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify({ ...state, updated: new Date().toISOString() }, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
+export function appendEvent(root, name, event) {
+  const file = eventsFile(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), loop: name, ...event }) + "\n");
+}
+
+// ------------------------------------------------------------------ running
+
+/** What discover printed: one JSON array, or one JSON object per line. */
+export function parseItems(stdout) {
+  const text = String(stdout).trim();
+  if (!text) return [];
+  try {
+    const whole = JSON.parse(text);
+    if (Array.isArray(whole)) return whole;
+  } catch {
+    /* one per line */
+  }
+  return text.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
+}
+
+function runDiscover(root, def) {
+  const [cmd, ...args] = def.discover.map((a) => fill(a, { machinery: MACHINERY, root }));
+  return new Promise((resolve, reject) => {
+    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
+      try {
+        resolve(parseItems(stdout));
+      } catch (e) {
+        reject(new Error(`discover printed something that is not JSON items: ${e.message}`));
+      }
+    });
+  });
+}
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** Children this process started, by item id, so a long `run` can hear them exit. */
+const children = new Map();
+
+/** Settles a running item from its done test: done, else failed with backoff or deadletter. */
+function settle(root, def, state, id, why) {
+  const rec = state.items[id];
+  if (!rec || rec.status !== "running") return;
+  const vars = { ...(rec.vars ?? {}), session: rec.session };
+  let ok = false;
+  try {
+    ok = isDone(root, def, vars);
+  } catch {
+    ok = false;
+  }
+  rec.finished = new Date().toISOString();
+  delete rec.pid;
+  if (ok) {
+    Object.assign(rec, { status: "done", reason: null, next_at: null });
+    appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title });
+    return;
+  }
+  rec.attempts = (rec.attempts ?? 0) + 1;
+  const reason = why || "the act ended without its done mark";
+  if (rec.attempts >= def.caps.attempts) {
+    Object.assign(rec, { status: "deadletter", reason, next_at: null });
+    appendEvent(root, def.name, { event: "deadletter", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, url: rec.url });
+  } else {
+    const next = new Date(Date.now() + backoffMs(rec.attempts)).toISOString();
+    Object.assign(rec, { status: "failed", reason, next_at: next });
+    appendEvent(root, def.name, { event: "failed", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, retry_at: next, url: rec.url });
+  }
+}
+
+/** Running items whose process is gone (a restart, a crash) are settled from their done mark. */
+function reap(root, def, state) {
+  for (const [id, rec] of Object.entries(state.items)) {
+    if (rec.status !== "running" || children.has(id)) continue;
+    if (rec.pid && alive(rec.pid)) continue;
+    settle(root, def, state, id, "the act's process is gone");
+  }
+}
+
+function dispatchOne(root, def, state, { item, lane }, onExit) {
+  const session = crypto.randomUUID();
+  const vars = varsFor(item, { session, lane, root });
+  const argv = def.act.cmd.map((a) => fill(a, vars));
+  const env = { ...process.env, HUD_ROOT: root };
+  for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
+  const dir = logDir(root, def.name);
+  fs.mkdirSync(dir, { recursive: true });
+  const log = path.join(dir, `${item.id.replace(/[^A-Za-z0-9._-]+/g, "_")}-${session.slice(0, 8)}.log`);
+  const fd = fs.openSync(log, "a");
+  const child = spawn(argv[0], argv.slice(1), { cwd: expandHome(def.act.cwd) || root, env, stdio: ["ignore", fd, fd] });
+  fs.closeSync(fd);
+  const rec = state.items[item.id];
+  Object.assign(rec, {
+    status: "running",
+    session,
+    pid: child.pid,
+    started: new Date().toISOString(),
+    finished: null,
+    reason: null,
+    log: path.relative(root, log),
+    vars: Object.fromEntries(Object.entries(vars).filter(([k]) => !["machinery", "root"].includes(k))),
+  });
+  appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, generation: item.generation, session, url: rec.url, title: rec.title });
+  children.set(item.id, child);
+  const timer = setTimeout(() => {
+    child.timedOut = true;
+    child.kill("SIGTERM");
+  }, def.act.timeout);
+  timer.unref();
+  child.on("error", (e) => {
+    child.spawnError = e.message;
+  });
+  child.on("exit", (code, signal) => {
+    clearTimeout(timer);
+    children.delete(item.id);
+    onExit(item.id, child.spawnError ? `could not start: ${child.spawnError}` : child.timedOut ? `timed out after ${def.act.timeout / MIN}m` : code ? `exited ${code}` : signal ? `killed by ${signal}` : null);
+  });
+}
+
+/**
+ * One pass: reap, discover, plan, dispatch. With dryRun, discover and plan
+ * run and nothing is written or started. Returns the plan.
+ */
+export async function tick(root, name, { dryRun = false, discover = runDiscover, now = new Date(), onSettled } = {}) {
+  const { def, errors } = loadDef(root, name);
+  if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
+  const state = readState(root, name);
+  if (!dryRun) reap(root, def, state);
+  let found;
+  try {
+    found = await discover(root, def);
+  } catch (e) {
+    if (!dryRun) {
+      appendEvent(root, name, { event: "error", reason: e.message });
+      writeState(root, name, state);
+    }
+    throw e;
+  }
+  // Where an item's done mark is, if anywhere: this tree, else (with
+  // done.stores) a read-only store such as another machine's synced tree.
+  const stores = def.done.stores ? readStores(root).stores : [];
+  const doneAlready = (item) => {
+    try {
+      const vars = varsFor(item, { root });
+      if (isDone(root, def, vars)) return true;
+      const other = stores.find((st) => isDone(st.path, def, vars));
+      return other ? other.name : false;
+    } catch {
+      return false; // a template the item cannot fill: not provably done
+    }
+  };
+  const p = plan(def, state, found, now, { doneAlready });
+  const reasons = {};
+  for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
+  p.state.last_tick = { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open };
+  if (dryRun) return { def, ...p };
+  for (const d of p.dispatch) {
+    dispatchOne(root, def, p.state, d, (id, why) => {
+      // A later pass may have written state since this one: settle against
+      // what is on disk now, never against this pass's copy.
+      const current = readState(root, name);
+      settle(root, def, current, id, why);
+      writeState(root, name, current);
+      onSettled?.(id);
+    });
+  }
+  for (const n of p.notices) appendEvent(root, name, { event: "attention", ...n });
+  appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open });
+  writeState(root, name, p.state);
+  return { def, ...p };
+}
+
+/** Pass after pass until killed. Children outlive a pass; the process waits for none of them. */
+export async function run(root, name, { once = false } = {}) {
+  for (;;) {
+    const { def, errors } = loadDef(root, name);
+    if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
+    try {
+      const p = await tick(root, name);
+      process.stdout.write(`${new Date().toISOString()} ${name}: ${p.dispatch.length} dispatched, ${p.skipped.length} waiting${p.open ? "" : " (outside hours)"}\n`);
+    } catch (e) {
+      process.stderr.write(`${new Date().toISOString()} ${name}: ${e.message}\n`);
+    }
+    if (once) {
+      // Stay until this pass's acts settle, so --once is a whole pass.
+      while (children.size) await new Promise((r) => setTimeout(r, 1000));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, def.every));
+  }
+}
+
+// ------------------------------------------------------------------ reading
+
+/** One row per item, for the card and --rows: the lane, the state and why. */
+export function rows(root, names = listLoops(root)) {
+  const out = [];
+  for (const name of names) {
+    const s = readState(root, name);
+    for (const [id, r] of Object.entries(s.items)) {
+      out.push({
+        loop: name,
+        id,
+        lane: r.lane ?? "unsorted",
+        status: r.status,
+        title: r.title ?? null,
+        url: r.url ?? null,
+        reason: r.reason ?? null,
+        attention: r.attention ?? null,
+        attempts: r.attempts ?? 0,
+        session: r.session ?? null,
+        started: r.started ?? null,
+        finished: r.finished ?? null,
+        next_at: r.next_at ?? null,
+        dispatched_today: s.dispatched_today ?? 0,
+        last_tick: s.last_tick?.at ?? null,
+      });
+    }
+  }
+  return out;
+}
+
+function statusText(root, name) {
+  const { def, errors } = loadDef(root, name);
+  const s = readState(root, name);
+  const out = [`# ${name}${def ? ` — ${def.title}` : ""}`];
+  if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
+  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  const t = s.last_tick;
+  out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
+  const lanes = def ? [...def.lanes.map((l) => l.name), "unsorted"] : [];
+  const items = Object.entries(s.items);
+  for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {
+    const inLane = items.filter(([, r]) => (r.lane ?? "unsorted") === lane);
+    if (!inLane.length) continue;
+    out.push("", `## ${lane} (${inLane.length})`);
+    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
+  }
+  return out.join("\n");
+}
+
+// ------------------------------------------------------------------ cli
+
+const USAGE = `usage: hud loop list
+       hud loop tick <name> [--dry-run]
+       hud loop run <name> [--once]
+       hud loop status [<name>] [--json | --rows]`;
+
+export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
+  const [verb, ...rest] = argv;
+  const flags = new Set(rest.filter((a) => a.startsWith("--")));
+  const [name] = rest.filter((a) => !a.startsWith("--"));
+  const need = () => {
+    if (!name) throw new Error(USAGE);
+    return name;
+  };
+  switch (verb) {
+    case "list": {
+      for (const n of listLoops(root)) {
+        const { errors } = loadDef(root, n);
+        const t = readState(root, n).last_tick;
+        process.stdout.write(`${n.padEnd(20)} ${errors.length ? "INVALID" : "ok     "} ${t ? `last tick ${t.at}, dispatched ${t.dispatched}` : "never ticked"}\n`);
+      }
+      return 0;
+    }
+    case "tick": {
+      const p = await tick(root, need(), { dryRun: flags.has("--dry-run") });
+      const w = (s) => process.stdout.write(s + "\n");
+      w(`${flags.has("--dry-run") ? "would dispatch" : "dispatched"} ${p.dispatch.length}${p.open ? "" : " (outside hours)"}:`);
+      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.item.title ? `  ${d.item.title}` : ""}`);
+      for (const n of p.notices) w(`  attention ${n.id}: ${n.text}`);
+      w(`waiting ${p.skipped.length}:`);
+      for (const s of p.skipped) w(`  ${s.lane.padEnd(14)} ${s.id}  — ${s.reason}`);
+      return 0;
+    }
+    case "run":
+      await run(root, need(), { once: flags.has("--once") });
+      return 0;
+    case "status": {
+      if (flags.has("--rows")) {
+        process.stdout.write(JSON.stringify(rows(root, name ? [name] : undefined)) + "\n");
+        return 0;
+      }
+      const names = name ? [name] : listLoops(root);
+      if (flags.has("--json")) {
+        process.stdout.write(JSON.stringify(names.map((n) => ({ name: n, ...readState(root, n) })), null, 2) + "\n");
+        return 0;
+      }
+      process.stdout.write((names.length ? names.map((n) => statusText(root, n)).join("\n\n") : "no loops: add one at loops/<name>.json") + "\n");
+      return 0;
+    }
+    default:
+      process.stderr.write(USAGE + "\n");
+      return 2;
+  }
+}
+
+const real = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  main(process.argv.slice(2)).then(
+    (code) => (process.exitCode = code),
+    (e) => {
+      process.stderr.write(e.message + "\n");
+      process.exitCode = 1;
+    },
+  );
+}
