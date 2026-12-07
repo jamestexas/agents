@@ -660,14 +660,35 @@ export async function run(root, name, { once = false } = {}) {
 
 // ------------------------------------------------------------------ reading
 
+/**
+ * Where loops are read from: this tree, and with `stores`, every read-only
+ * store too (another machine's synced tree, say), each named by its store.
+ * A loop runs on one machine; this is how the others see it.
+ */
+export function treesFor(root, { stores = false, listStores = (r) => readStores(r).stores } = {}) {
+  return [{ root, store: null }, ...(stores ? listStores(root).map((st) => ({ root: st.path, store: st.name })) : [])];
+}
+
 /** One row per item, for the card and --rows: the lane, the state and why. */
-export function rows(root, names = listLoops(root)) {
+export function rows(root, names, opts = {}) {
   const out = [];
-  for (const name of names) {
-    const s = readState(root, name);
+  for (const tree of treesFor(root, opts)) {
+    for (const name of names ?? listLoops(tree.root)) {
+      if (!fs.existsSync(path.join(loopsDir(tree.root), `${name}.json`)) && !fs.existsSync(stateFile(tree.root, name))) continue;
+      out.push(...rowsOf(tree, name));
+    }
+  }
+  return out;
+}
+
+function rowsOf(tree, name) {
+  const out = [];
+  {
+    const s = readState(tree.root, name);
     for (const [id, r] of Object.entries(s.items)) {
       out.push({
         loop: name,
+        store: tree.store,
         id,
         lane: r.lane ?? "unsorted",
         status: r.status,
@@ -688,10 +709,10 @@ export function rows(root, names = listLoops(root)) {
   return out;
 }
 
-function statusText(root, name) {
+function statusText(root, name, store = null) {
   const { def, errors } = loadDef(root, name);
   const s = readState(root, name);
-  const out = [`# ${name}${def ? ` — ${def.title}` : ""}`];
+  const out = [`# ${name}${store ? ` (on ${store})` : ""}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
   if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
@@ -712,7 +733,7 @@ function statusText(root, name) {
 const USAGE = `usage: hud loop list
        hud loop tick <name> [--dry-run]
        hud loop run <name> [--once]
-       hud loop status [<name>] [--json | --rows]`;
+       hud loop status [<name>] [--json | --rows] [--stores]`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
   const [verb, ...rest] = argv;
@@ -745,16 +766,17 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       await run(root, need(), { once: flags.has("--once") });
       return 0;
     case "status": {
+      const stores = flags.has("--stores");
       if (flags.has("--rows")) {
-        process.stdout.write(JSON.stringify(rows(root, name ? [name] : undefined)) + "\n");
+        process.stdout.write(JSON.stringify(rows(root, name ? [name] : undefined, { stores })) + "\n");
         return 0;
       }
-      const names = name ? [name] : listLoops(root);
+      const found = treesFor(root, { stores }).flatMap((t) => (name ? [name] : listLoops(t.root)).filter((n) => fs.existsSync(path.join(loopsDir(t.root), `${n}.json`))).map((n) => ({ ...t, name: n })));
       if (flags.has("--json")) {
-        process.stdout.write(JSON.stringify(names.map((n) => ({ name: n, ...readState(root, n) })), null, 2) + "\n");
+        process.stdout.write(JSON.stringify(found.map((f) => ({ name: f.name, store: f.store, ...readState(f.root, f.name) })), null, 2) + "\n");
         return 0;
       }
-      process.stdout.write((names.length ? names.map((n) => statusText(root, n)).join("\n\n") : "no loops: add one at loops/<name>.json") + "\n");
+      process.stdout.write((found.length ? found.map((f) => statusText(f.root, f.name, f.store)).join("\n\n") : "no loops: add one at loops/<name>.json") + "\n");
       return 0;
     }
     default:
