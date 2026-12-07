@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -141,6 +141,21 @@ name equals a top-level directory the change touches (`{{CONTEXT}}` is then
 else `reviews`, the home for reviews no project claims. Never `inbox`: the HUD
 has a top-level `inbox/` section, and a project of that name reads in the nav
 as a second, unrelated inbox.
+
+**Already reviewed elsewhere.** Before phase 1, for each PR:
+
+```bash
+node $SKILL/scripts/elsewhere.mjs <owner/repo#N>    # [] or finished runs at the current head in a read-only store
+```
+
+It looks in the HUD's read-only stores (another machine's synced tree, a
+shared tree) for a run of this PR at its current head that rendered. When it
+prints one or more and the arguments do not include `--again`, do not review
+that PR: its hand-over line is "Already reviewed at `<head, 7 chars>` on
+`<store>`: `<verdict>`, ended `<ended>` (`<path>`). Not run again; pass
+`--again` to review it anyway." The other PRs in the queue go ahead. The
+check is a saving, not a gate: an empty list, a missing store or a failed
+lookup means review as usual.
 
 ## Phase 1 — Evidence (script, no model)
 
