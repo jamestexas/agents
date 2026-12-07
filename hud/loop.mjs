@@ -128,6 +128,7 @@ export function validateDef(raw, name) {
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
   if (done && done.equals !== undefined && !isObject(done.equals)) errors.push("done.equals must be an object of field: value");
   if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
+  if (done && done.not !== undefined && !isObject(done.not)) errors.push("done.not must be an object of field: value");
   return {
     errors,
     def: {
@@ -141,7 +142,7 @@ export function validateDef(raw, name) {
       lanes,
       discover: d.discover,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
-      done: done ? { file: done.file, equals: done.equals ?? {}, stores: done.stores === true } : null,
+      done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
     },
   };
 }
@@ -387,11 +388,14 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
 /**
  * Whether an act left its mark: the first file matching `done.file` (one `*`
  * per path segment allowed, filled from the item first) whose JSON has every
- * `done.equals` field at its filled value.
+ * `done.equals` field at its filled value and no `done.not` field at its
+ * value. `not` is for a mark that looks finished but is not the work: a
+ * preliminary pass, a dry run.
  */
 export function isDone(root, def, vars) {
   const pattern = fill(def.done.file, vars);
   const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
+  const refuse = Object.fromEntries(Object.entries(def.done.not ?? {}).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
   for (const file of globFiles(root, pattern)) {
     let data;
     try {
@@ -399,7 +403,7 @@ export function isDone(root, def, vars) {
     } catch {
       continue;
     }
-    if (Object.entries(want).every(([k, v]) => data?.[k] === v)) return true;
+    if (Object.entries(want).every(([k, v]) => data?.[k] === v) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return true;
   }
   return false;
 }

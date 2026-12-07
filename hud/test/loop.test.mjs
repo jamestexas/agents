@@ -247,6 +247,18 @@ test("done is a file the act leaves, matched by glob and by field", (t) => {
   assert.ok(!isDone(root, d, { number: 8, head: "abc" }));
 });
 
+test("done.not refuses a mark that looks finished but is not the work", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "runs"), { recursive: true });
+  const d = { done: { file: "runs/{number}.json", equals: { head: "{head}", phase: "rendered" }, not: { verdict: "PRELIMINARY" } } };
+  fs.writeFileSync(path.join(root, "runs/1.json"), JSON.stringify({ head: "h", phase: "rendered", verdict: "PRELIMINARY" }));
+  fs.writeFileSync(path.join(root, "runs/2.json"), JSON.stringify({ head: "h", phase: "rendered", verdict: "APPROVE" }));
+  assert.ok(!isDone(root, d, { number: 1, head: "h" }), "a preliminary pass is not done");
+  assert.ok(isDone(root, d, { number: 2, head: "h" }));
+  assert.ok(validateDef({ ...RAW, done: { file: "x", not: "PRELIMINARY" } }, "example").errors.some((e) => e.includes("done.not")));
+});
+
 test("discover output is one JSON array or one object per line", () => {
   assert.deepEqual(parseItems('[{"id":"a"}]'), [{ id: "a" }]);
   assert.deepEqual(parseItems('{"id":"a"}\n{"id":"b"}\n'), [{ id: "a" }, { id: "b" }]);
