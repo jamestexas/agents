@@ -3,7 +3,7 @@
 // printed as loop items (a JSON array). Read-only; it asks GitHub through `gh`.
 //
 //   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
-//                       [--team org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
+//                       [--team org/slug] [--group org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -21,6 +21,9 @@
 // --skip-reviewed-at-head, one another person already reviewed at its head
 // when nothing waits on you; with --bot-max-lines, a bot's pull request larger
 // than N changed lines.
+//
+// With --group org/slug (repeatable), each item lists in `groups` the named
+// teams its author belongs to, for a loop's lanes to match on.
 //
 // Held, not skipped: one another person reviewed at its head while a review
 // request to you, or to a --team you named, is still pending. That wants your
@@ -57,7 +60,7 @@ const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
 
 export function parseArgs(argv) {
   const queries = [];
-  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [] };
+  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
@@ -70,7 +73,11 @@ export function parseArgs(argv) {
       if (!queries.length) throw new Error("--weight comes after the --query it weighs");
       queries[queries.length - 1].weight = Number(argv[++i]) || 0;
     } else if (a === "--skip-reviewed-at-head") opts.skipReviewedAtHead = true;
-    else if (a === "--team") {
+    else if (a === "--group") {
+      const g = argv[++i];
+      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(g ?? "")) throw new Error(`--group takes org/slug, not ${g}`);
+      opts.groups.push(g.toLowerCase());
+    } else if (a === "--team") {
       const t = argv[++i];
       if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(t ?? "")) throw new Error(`--team takes org/slug, not ${t}`);
       opts.teams.push(t.toLowerCase());
@@ -113,6 +120,9 @@ export function toItem(pr, me, weight, opts) {
     weight,
     waiting_since: lastMine ?? pr.createdAt,
     changed_at: pr.commits?.nodes?.[0]?.commit?.committedDate ?? null,
+    groups: Object.entries(opts.members ?? {})
+      .filter(([, logins]) => logins.includes(author))
+      .map(([g]) => g),
   };
   const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
   if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;
@@ -176,8 +186,22 @@ function gh({ q, pr }) {
   });
 }
 
-export async function main(argv, { search = gh } = {}) {
+/** A GitHub team's members' logins, through `gh`. */
+function teamMembers(group) {
+  const [org, slug] = group.split("/");
+  return new Promise((resolve, reject) => {
+    execFile("gh", ["api", "--paginate", `orgs/${org}/teams/${slug}/members`, "--jq", ".[].login"], { maxBuffer: 8 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`gh: members of ${group}: ${String(stderr).trim().split("\n").pop() || err.message}`));
+      resolve(String(stdout).split("\n").filter(Boolean));
+    });
+  });
+}
+
+export async function main(argv, { search = gh, members = teamMembers } = {}) {
   const { queries, opts } = parseArgs(argv);
+  // Each --group resolved once per pass, so an item can say which groups its author is in.
+  opts.members = {};
+  for (const g of opts.groups) opts.members[g] = await members(g);
   const results = [];
   for (const query of queries) results.push({ data: await search(query), weight: query.weight });
   process.stdout.write(JSON.stringify(merge(results, opts)) + "\n");

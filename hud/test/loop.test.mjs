@@ -83,11 +83,19 @@ test("an item's lane is the first lane it matches: repo, path prefix, ticket; el
   assert.equal(laneOf({ repo: "o/second", paths: ["svc/a/x.go"] }, lanes), "first", "lane order wins over match kind");
   assert.equal(laneOf({ repo: "o/second" }, lanes), "second");
   assert.equal(laneOf({ paths: ["svc/a"] }, lanes), "first", "the prefix itself matches");
-  assert.equal(laneOf({ paths: ["svc/ab/x.go"] }, lanes), "unsorted", "a prefix matches whole segments");
+  assert.equal(laneOf({ paths: ["svc/ab/x.go"] }, lanes), "other", "a prefix matches whole segments");
   assert.equal(laneOf({ tickets: ["ABC-12"] }, lanes), "first");
-  assert.equal(laneOf({ tickets: ["XYZ-1"] }, lanes), "unsorted");
+  assert.equal(laneOf({ tickets: ["XYZ-1"] }, lanes), "other");
   assert.equal(laneOf({ lane: "second", paths: ["svc/a/x"] }, lanes), "second", "an item may name its lane");
-  assert.equal(laneOf({ lane: "nope" }, lanes), "unsorted", "but only one the loop has");
+  assert.equal(laneOf({ lane: "nope" }, lanes), "other", "but only one the loop has");
+});
+
+test("lanes can match an item's author or one of its groups; \"other\" is reserved", () => {
+  const { def: d } = validateDef({ ...RAW, lanes: [{ name: "mine", match: { authors: ["pat"] } }, { name: "team", match: { groups: ["org/owners"] } }] }, "example");
+  assert.equal(laneOf({ author: "pat", groups: ["org/owners"] }, d.lanes), "mine", "lane order first");
+  assert.equal(laneOf({ author: "sam", groups: ["org/owners"] }, d.lanes), "team");
+  assert.equal(laneOf({ author: "sam", groups: ["org/else"] }, d.lanes), "other");
+  assert.ok(validateDef({ ...RAW, lanes: [{ name: "other" }] }, "example").errors.some((e) => e.includes('cannot be named "other"')));
 });
 
 test("a pass dispatches by lane, then weight, then longest waiting, within the caps", () => {
@@ -309,6 +317,18 @@ test("with done.stores, a done mark in another machine's synced tree counts, and
   assert.deepEqual(q.dispatch.map((d) => d.item.id), ["o/r#5"]);
 });
 
+test("a pass saves what it settled before discovering, so a slow or failed discover loses nothing", async (t) => {
+  const root = loopTree(t);
+  fs.mkdirSync(path.join(root, "loops/example"), { recursive: true });
+  const state = emptyState("example");
+  state.items.gone = { generation: "g1", status: "running", pid: 2 ** 22 + 12345, attempts: 0 };
+  fs.writeFileSync(path.join(root, "loops/example/state.json"), JSON.stringify(state));
+  await assert.rejects(tick(root, "example", { discover: async () => { throw new Error("offline"); } }), /offline/);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items.gone.status, "failed", "the dead act was settled and saved");
+  assert.equal(s.items.gone.reason, "the act's process is gone");
+});
+
 test("--dry-run writes nothing and starts nothing", async (t) => {
   const root = loopTree(t);
   const p = await tick(root, "example", { dryRun: true, discover: async () => [item("a", { number: 1 })] });
@@ -441,6 +461,22 @@ test("a held item is visible and announced, never dispatched, and released when 
   p = plan(d, p.state, [item("a")], NOW);
   assert.deepEqual(p.dispatch.map((x) => x.item.id), ["a"], "the hold lifted: back to work");
   assert.ok(shape.inScope(shape.normalize({ loop: "x", id: "a", status: "held" }), "open"), "held shows on the open card");
+});
+
+test("--group tags each item with the named teams its author is in", async () => {
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (x) => out.push(x);
+  try {
+    await (await import("../loops/github-prs.mjs")).main(["--query", "q", "--group", "Org/Owners"], {
+      search: async () => ({ viewer: { login: "me" }, search: { nodes: [pr(), pr({ number: 10, url: "https://github.com/o/r/pull/10", author: { login: "sam" } })] } }),
+      members: async (g) => (g === "org/owners" ? ["pat"] : []),
+    });
+  } finally {
+    process.stdout.write = write;
+  }
+  const items = JSON.parse(out.join(""));
+  assert.deepEqual(items.map((i) => [i.id, i.groups]), [["o/r#9", ["org/owners"]], ["o/r#10", []]]);
 });
 
 test("results from several queries merge by id and keep the heaviest weight", () => {
