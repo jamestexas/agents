@@ -114,15 +114,55 @@
         flex: 1;
         min-height: 0;
         display: grid;
-        grid-template-columns: 220px minmax(0, 1fr) 340px;
+        position: relative;
+        /* Widths are the reader's: dragged at the column edges and kept in
+           localStorage. A collapsed column is width 0 and hidden. */
+        --nav-w: 220px;
+        --aside-w: 340px;
+        grid-template-columns: var(--nav-w) minmax(0, 1fr) var(--aside-w);
+      }
+      main.nav-collapsed {
+        --nav-w: 0px;
+      }
+      main.nav-collapsed #nav,
+      main.nav-collapsed .col-grip.nav {
+        display: none;
+      }
+      main.aside-collapsed {
+        --aside-w: 0px;
+      }
+      main.aside-collapsed aside,
+      main.aside-collapsed .col-grip.aside {
+        display: none;
+      }
+      /* The grips sit on the column edges, over the borders, and drag them. */
+      .col-grip {
+        position: absolute;
+        top: 0;
+        bottom: 0;
+        width: 7px;
+        cursor: col-resize;
+        z-index: 5;
+      }
+      .col-grip.nav {
+        left: calc(var(--nav-w) - 4px);
+      }
+      .col-grip.aside {
+        right: calc(var(--aside-w) - 4px);
+      }
+      .col-grip:hover,
+      .col-grip.dragging {
+        background: var(--card);
       }
       /* Narrower, the nav goes first: the home page's project table and the
          tree under it still reach everything it links to. */
       @media (max-width: 1180px) {
         main {
-          grid-template-columns: minmax(0, 1fr) 340px;
+          grid-template-columns: minmax(0, 1fr) var(--aside-w);
         }
-        #nav {
+        #nav,
+        .col-grip.nav,
+        #toggle-nav {
           display: none;
         }
       }
@@ -130,7 +170,9 @@
         main {
           grid-template-columns: minmax(0, 1fr);
         }
-        aside {
+        aside,
+        .col-grip.aside,
+        #toggle-aside {
           display: none;
         }
       }
@@ -913,6 +955,23 @@
         max-height: 30vh;
         overflow: auto;
       }
+      /* ⤢ on a panel's heading lifts the cap: the whole panel, no inner scroll. */
+      .panel.full > .body {
+        max-height: none;
+      }
+      .panel > h2 .expand {
+        margin-left: 6px;
+        background: none;
+        border: 0;
+        color: var(--muted);
+        cursor: pointer;
+        font: inherit;
+        padding: 0 2px;
+      }
+      .panel > h2 .expand:hover,
+      .panel.full > h2 .expand {
+        color: var(--accent);
+      }
       #wrap-digest > .body,
       #wrap-sessions > .body,
       #wrap-reviews > .body {
@@ -1192,9 +1251,11 @@
     <header>
       <!-- Dial: count of work-board items in state `needs_you`. -->
       <span class="dial" id="dial" title="work-board not yet loaded">&#9678; needs-you: &mdash;</span>
+      <button id="toggle-nav" title="show or hide the nav (drag its edge to resize)" aria-pressed="false">&#9776;</button>
       <span class="spacer"></span>
       <button id="open-settings" title="loadout: skills, agents, and where they drift" hidden>&#9881; loadout</button>
       <button id="refresh" title="reload the tree and every dynamic panel">&#8635;</button>
+      <button id="toggle-aside" title="show or hide the live column (drag its edge to resize)" aria-pressed="false">&#9707;</button>
       <span id="generated">generated &mdash;</span>
     </header>
 
@@ -1207,6 +1268,8 @@
            sections listed out. Built from the tree the page already fetched,
            so it never asks the server anything of its own but the counts. -->
       <nav id="nav" aria-label="projects and sections"></nav>
+      <div class="col-grip nav" data-col="nav" title="drag to resize; double-click to reset" aria-hidden="true"></div>
+      <div class="col-grip aside" data-col="aside" title="drag to resize; double-click to reset" aria-hidden="true"></div>
       <div id="left">
         <div id="notfound" hidden></div>
         <div id="list"></div>
@@ -2684,6 +2747,76 @@
       // paintConnState:end
 
       /**
+       * The two side columns: shown or hidden from the header, and sized by
+       * dragging their inner edge. Both are the reader's layout, kept in
+       * localStorage like a panel's fold; nothing reaches the server.
+       * Double-clicking an edge puts its width back to the default.
+       */
+      const COL = { nav: { key: "hud.col.nav", def: 220, min: 140, max: 520 }, aside: { key: "hud.col.aside", def: 340, min: 240, max: 1100 } };
+      function readWidth(col) {
+        try {
+          const v = Number(window.localStorage.getItem(COL[col].key + ".w"));
+          return v >= COL[col].min && v <= COL[col].max ? v : COL[col].def;
+        } catch {
+          return COL[col].def;
+        }
+      }
+      function writeWidth(col, w) {
+        try {
+          window.localStorage.setItem(COL[col].key + ".w", String(Math.round(w)));
+        } catch {
+          /* storage unavailable: the width lasts this page only */
+        }
+      }
+      function setupColumns() {
+        const main = document.querySelector("main");
+        if (!main) return;
+        const width = (col, w) => main.style.setProperty(col === "nav" ? "--nav-w" : "--aside-w", w + "px");
+        for (const col of ["nav", "aside"]) {
+          width(col, readWidth(col));
+          const btn = el("toggle-" + col);
+          const show = (open) => {
+            main.classList.toggle(col + "-collapsed", !open);
+            if (btn) btn.setAttribute("aria-pressed", String(!open));
+          };
+          show(foldState(COL[col].key + ".open") !== false);
+          if (btn) {
+            btn.addEventListener("click", () => {
+              const open = main.classList.contains(col + "-collapsed");
+              show(open);
+              setFoldState(COL[col].key + ".open", open);
+            });
+          }
+          const grip = main.querySelector(".col-grip." + col);
+          if (!grip) continue;
+          grip.addEventListener("dblclick", () => {
+            width(col, COL[col].def);
+            writeWidth(col, COL[col].def);
+          });
+          grip.addEventListener("pointerdown", (down) => {
+            down.preventDefault();
+            grip.setPointerCapture(down.pointerId);
+            grip.classList.add("dragging");
+            const box = main.getBoundingClientRect();
+            const clamp = (w) => Math.min(COL[col].max, Math.max(COL[col].min, w));
+            const move = (ev) => {
+              const w = clamp(col === "nav" ? ev.clientX - box.left : box.right - ev.clientX);
+              width(col, w);
+              grip.dataset.w = String(w);
+            };
+            const up = () => {
+              grip.classList.remove("dragging");
+              grip.removeEventListener("pointermove", move);
+              grip.removeEventListener("pointerup", up);
+              if (grip.dataset.w) writeWidth(col, Number(grip.dataset.w));
+            };
+            grip.addEventListener("pointermove", move);
+            grip.addEventListener("pointerup", up);
+          });
+        }
+      }
+
+      /**
        * A panel's heading folds it: click, Enter or Space. The state is kept
        * per panel through the fold helpers, so a folded panel stays folded
        * across reloads, and a browser without storage starts every panel open.
@@ -2700,6 +2833,27 @@
           h2.setAttribute("aria-expanded", String(!collapsed));
         };
         set(foldState(key) === false);
+        // ⤢: lift the body's height cap for this panel, kept like the fold.
+        if (!h2.querySelector(".expand")) {
+          const fullKey = "hud.panel.full." + wrap.id;
+          const btn = node("button", "expand", "\u2922");
+          btn.type = "button";
+          const paint = (full) => {
+            wrap.classList.toggle("full", full);
+            btn.title = full ? "cap this panel's height again" : "show this panel in full, no inner scroll";
+            btn.setAttribute("aria-pressed", String(full));
+          };
+          paint(foldState(fullKey) === true);
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const full = !wrap.classList.contains("full");
+            paint(full);
+            setFoldState(fullKey, full);
+          });
+          const stampEl = h2.querySelector(".stamp");
+          if (stampEl) h2.insertBefore(btn, stampEl);
+          else h2.appendChild(btn);
+        }
         const flip = () => {
           // In a tab group the group folds, not the tab's own panel.
           if (wrap.parentElement && wrap.parentElement.classList.contains("tabs-group")) return;
@@ -4244,6 +4398,7 @@
       // have answered — the tree for /n/, the sessions panel for /s/. The
       // remaining panels are not addressable, so nothing waits on them.
       for (const wrap of document.querySelectorAll("aside .panel")) makeCollapsible(wrap);
+      setupColumns();
       el("open-settings").addEventListener("click", () => el("settings").showModal());
       Promise.all([loadTree(), loadSessions()]).then(applyLocation);
       loadCards();
