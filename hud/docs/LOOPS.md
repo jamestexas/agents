@@ -161,6 +161,7 @@ hud loop tick reviews --dry-run   # the plan, changing nothing
 hud loop tick reviews             # one pass
 hud loop run reviews              # pass after pass on `every`
 hud loop status reviews           # every item by lane, with its state and why
+hud loop status --stores          # also the loops other machines run, from their synced trees
 ```
 
 As a service, one instance per loop:
@@ -200,8 +201,12 @@ shape   = "loop"
 title   = "Loops"
 scope   = "open"
 refresh = "1m"
-cmd     = ["hud", "loop", "status", "--rows"]
+cmd     = ["hud", "loop", "status", "--rows", "--stores"]
 ```
+
+`--stores` also reads the loops in every read-only store, so a HUD on one
+machine shows the loop another machine runs, from its synced tree (about a
+minute behind). Rows from a store name it: `reviews (workstation)`.
 
 One row per item: lane, status, title and why. `scope = "open"` hides done and
 skipped items.

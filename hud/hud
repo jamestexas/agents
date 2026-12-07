@@ -123,7 +123,8 @@
 #                done (hud-tidy.mjs); moves nothing unless --apply, which
 #                makes those moves, logs them and repoints index.md. --json
 #   loop <verb>  run work on a cycle (loop.mjs, docs/LOOPS.md): list | tick <name>
-#                [--dry-run] | run <name> [--once] | status [<name>] [--json|--rows].
+#                [--dry-run] | run <name> [--once] | status [<name>] [--json|--rows]
+#                [--stores] (also the loops in read-only stores, e.g. another machine).
 #                A loop is loops/<name>.json in the tree: a discover command, lanes
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing

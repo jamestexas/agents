@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, emptyState, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, emptyState, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { merge, parseArgs, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -326,6 +326,18 @@ test("status rows carry what the card shows, and the card shape reads them", asy
   assert.deepEqual(items.filter((i) => shape.inScope(i, "open")).map((i) => i.id), ["a"]);
   assert.equal(shape.normalize({ id: "x" }), null, "a row with no loop is not a row");
   assert.deepEqual(shape.COLUMNS, ["lane", "status", "title", "why"]);
+});
+
+test("--stores reads loops from read-only stores too, each row naming its store", async (t) => {
+  const here = loopTree(t, { act: { cmd: ["node", "-e", "0"], timeout: "1m" } });
+  const other = loopTree(t, { act: { cmd: ["node", "-e", "0"], timeout: "1m" } });
+  await tickAndSettle(other, [item("o/r#1", { number: 1, title: "elsewhere" })]);
+  const listStores = () => [{ name: "workstation", path: other }];
+  assert.deepEqual(rows(here), [], "this tree's loop has done nothing");
+  const r = rows(here, undefined, { stores: true, listStores });
+  assert.deepEqual(r.map((x) => [x.loop, x.store, x.id]), [["example", "workstation", "o/r#1"]]);
+  assert.equal(shape.normalize(r[0]).loop, "example (workstation)", "the card says which machine");
+  assert.deepEqual(treesFor(here).map((x) => x.store), [null], "without --stores, only this tree");
 });
 
 // ------------------------------------------------------------ github-prs

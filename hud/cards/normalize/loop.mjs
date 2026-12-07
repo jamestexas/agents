@@ -17,7 +17,9 @@ export function normalize(row) {
   if (!isObject(row) || !str(row.id) || !str(row.loop)) return null;
   const status = STATUSES.includes(row.status) ? row.status : "new";
   return {
-    loop: row.loop,
+    // A loop read from another machine's tree says so: the same name may run in both.
+    loop: str(row.store) ? `${row.loop} (${row.store})` : row.loop,
+    store: str(row.store),
     id: row.id,
     lane: str(row.lane) ?? "unsorted",
     status,
