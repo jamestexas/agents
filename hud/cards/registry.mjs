@@ -17,6 +17,7 @@ import * as fsKind from "./kinds/fs.mjs";
 import * as httpKind from "./kinds/http.mjs";
 import * as boards from "./normalize/boards.mjs";
 import * as ghReviews from "./normalize/gh-reviews.mjs";
+import * as loop from "./normalize/loop.mjs";
 import * as pages from "./normalize/pages.mjs";
 import * as reviewState from "./normalize/review-state.mjs";
 import * as workBoard from "./normalize/work-board.mjs";
@@ -93,6 +94,7 @@ export const KINDS = Object.freeze({
 export const SHAPES = Object.freeze({
   boards,
   "gh-reviews": ghReviews,
+  loop,
   "review-state": reviewState,
   "work-board": workBoard,
   pages,

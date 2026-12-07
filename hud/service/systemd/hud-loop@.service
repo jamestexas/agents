@@ -1,0 +1,17 @@
+# Keeps one hud loop going: `systemctl --user enable --now hud-loop@<name>`
+# runs loops/<name>.json pass after pass. The loop keeps its own hours and
+# caps, so the service runs always and the loop decides when to act. The acts
+# it starts are this service's children: stopping it stops them, and the next
+# start settles each from its done mark.
+[Unit]
+Description=hud loop %i
+
+[Service]
+Environment=HUD_ROOT=%h/hud
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/.local/bin/hud loop run %i
+Restart=always
+RestartSec=60
+
+[Install]
+WantedBy=default.target

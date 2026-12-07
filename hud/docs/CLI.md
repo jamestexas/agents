@@ -514,6 +514,16 @@ folder repointed. In a git tree the
 moves are staged, so git records renames; nothing is committed, which is
 `hud sync`'s job.
 
+## Running work on a cycle
+
+`hud loop` runs a loop defined in the tree at `loops/<name>.json`: a
+`discover` command that lists items, lanes that rank them, an `act` command
+run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
+prints the plan and changes nothing; `hud loop run <name>` is what the
+`hud-loop@<name>` systemd service keeps going; `hud loop status` shows every
+item by lane with its state and why. Details, including the bundled GitHub
+pull-request discover command: [LOOPS.md](LOOPS.md).
+
 ## One project in one place
 
 ```sh

@@ -1,0 +1,342 @@
+// hud loop: the decisions are code, so they are tested as code. plan() is
+// pure; tick() is driven with a fake discover and a real act (a node one-liner
+// that leaves the done mark, or does not).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { BACKOFF_BASE, emptyState, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { merge, parseArgs, toItem } from "../loops/github-prs.mjs";
+import * as shape from "../cards/normalize/loop.mjs";
+
+// A Wednesday, 10:00 local.
+const NOW = new Date(2026, 5, 17, 10, 0, 0);
+const MIN = 60_000;
+
+const RAW = {
+  schema: "hud.loop/1",
+  title: "example",
+  every: "20m",
+  hours: { days: [1, 2, 3, 4, 5], from: "09:00", to: "17:00" },
+  caps: { per_day: 3, concurrent: 2, attempts: 2 },
+  lanes: [
+    { name: "first", match: { paths: ["svc/a/"], tickets: ["ABC-*"] } },
+    { name: "second", match: { repos: ["o/second"] } },
+  ],
+  discover: ["true"],
+  act: { cmd: ["node", "-e", "0", "{id}"], timeout: "5m" },
+  done: { file: "out/{number}.json", equals: { gen: "{generation}" } },
+};
+const def = (over = {}) => {
+  const { def: d, errors } = validateDef({ ...RAW, ...over }, "example");
+  assert.deepEqual(errors, []);
+  return d;
+};
+const item = (id, extra = {}) => ({ id, generation: "g1", ...extra });
+
+test("a definition is checked before it can run, and defaults are filled in", () => {
+  assert.deepEqual(validateDef(RAW, "example").errors, []);
+  const bad = validateDef({ schema: "nope", every: "soon", caps: { per_day: 0 }, lanes: [{}], discover: [], act: {}, hours: { from: "9am" } }, "Bad Name");
+  for (const want of ["schema", "name", "every", "caps.per_day", "lanes[0]", "discover", "act.cmd", "done.file", "hours.from"]) {
+    assert.ok(bad.errors.some((e) => e.includes(want)), `refuses ${want}: ${bad.errors.join("; ")}`);
+  }
+  const { def: d } = validateDef({ ...RAW, caps: undefined, hours: undefined, every: undefined }, "example");
+  assert.deepEqual(d.caps, { per_day: 20, concurrent: 2, attempts: 2 });
+  assert.equal(d.hours, null, "no hours means always");
+  assert.equal(d.every, 20 * MIN);
+  assert.equal(parseDuration("0m"), null);
+  assert.equal(parseDuration("2h"), 2 * 60 * MIN);
+});
+
+test("hours are local weekdays and a half-open window", () => {
+  const d = def();
+  assert.ok(inHours(d, NOW));
+  assert.ok(!inHours(d, new Date(2026, 5, 17, 17, 0)), "17:00 is closed");
+  assert.ok(inHours(d, new Date(2026, 5, 17, 9, 0)), "09:00 is open");
+  assert.ok(!inHours(d, new Date(2026, 5, 20, 10, 0)), "Saturday");
+});
+
+test("hours can be kept in a named time zone, whatever the machine's clock", () => {
+  const d = def({ hours: { days: [1, 2, 3, 4, 5], from: "09:00", to: "17:00", tz: "America/Denver" } });
+  // 15:30 UTC on a Wednesday in June is 09:30 in Denver (UTC-6 in summer).
+  assert.ok(inHours(d, new Date(Date.UTC(2026, 5, 17, 15, 30))));
+  assert.ok(!inHours(d, new Date(Date.UTC(2026, 5, 17, 14, 30))), "08:30 in Denver");
+  // 03:00 UTC Thursday is still Wednesday evening in Denver.
+  assert.deepEqual(wallClock(new Date(Date.UTC(2026, 5, 18, 3, 0)), "America/Denver"), { day: 3, minutes: 21 * 60, date: "2026-06-17" });
+  assert.equal(localDay(new Date(Date.UTC(2026, 5, 18, 3, 0)), "America/Denver"), "2026-06-17", "the daily cap counts the zone's day");
+  assert.ok(validateDef({ ...RAW, hours: { ...RAW.hours, tz: "Mars/Olympus" } }, "example").errors.some((e) => e.includes("hours.tz")));
+});
+
+test("an item already done some other way is recorded done and not dispatched", () => {
+  const p = plan(def(), null, [item("a"), item("b")], NOW, { doneAlready: (it) => it.id === "a" });
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["b"]);
+  assert.equal(p.state.items.a.status, "done");
+  assert.equal(p.skipped.find((x) => x.id === "a").reason, "done at this generation");
+});
+
+test("an item's lane is the first lane it matches: repo, path prefix, ticket; else unsorted", () => {
+  const { lanes } = def();
+  assert.equal(laneOf({ repo: "o/second", paths: ["svc/a/x.go"] }, lanes), "first", "lane order wins over match kind");
+  assert.equal(laneOf({ repo: "o/second" }, lanes), "second");
+  assert.equal(laneOf({ paths: ["svc/a"] }, lanes), "first", "the prefix itself matches");
+  assert.equal(laneOf({ paths: ["svc/ab/x.go"] }, lanes), "unsorted", "a prefix matches whole segments");
+  assert.equal(laneOf({ tickets: ["ABC-12"] }, lanes), "first");
+  assert.equal(laneOf({ tickets: ["XYZ-1"] }, lanes), "unsorted");
+  assert.equal(laneOf({ lane: "second", paths: ["svc/a/x"] }, lanes), "second", "an item may name its lane");
+  assert.equal(laneOf({ lane: "nope" }, lanes), "unsorted", "but only one the loop has");
+});
+
+test("a pass dispatches by lane, then weight, then longest waiting, within the caps", () => {
+  const found = [
+    item("u1", { waiting_since: "2026-01-01" }),
+    item("s1", { repo: "o/second" }),
+    item("f-light", { paths: ["svc/a/x"], weight: 0, waiting_since: "2026-01-01" }),
+    item("f-heavy", { paths: ["svc/a/y"], weight: 2, waiting_since: "2026-06-01" }),
+  ];
+  const p = plan(def(), null, found, NOW);
+  assert.deepEqual(p.dispatch.map((d) => d.item.id), ["f-heavy", "f-light"], "two at once");
+  assert.deepEqual(p.skipped.map((s) => [s.id, s.reason]), [["s1", "no free slot (2 at once)"], ["u1", "no free slot (2 at once)"]]);
+  assert.equal(p.state.dispatched_today, 2);
+});
+
+test("the daily cap counts across passes and resets on a new day", () => {
+  const d = def({ caps: { per_day: 3, concurrent: 5, attempts: 2 } });
+  const found = ["a", "b", "c", "d"].map((id) => item(id));
+  let p = plan(d, null, found.slice(0, 2), NOW);
+  assert.equal(p.dispatch.length, 2);
+  // Both acts finished; two more appear.
+  for (const id of ["a", "b"]) p.state.items[id].status = "done";
+  p = plan(d, p.state, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["c"]);
+  assert.match(p.skipped.find((s) => s.id === "d").reason, /daily cap of 3/);
+  const tomorrow = new Date(NOW.getTime() + 24 * 60 * MIN);
+  p.state.items.c.status = "done";
+  assert.deepEqual(plan(d, p.state, found, tomorrow).dispatch.map((x) => x.item.id), ["d"]);
+});
+
+test("done is remembered per generation: same generation waits, a new one is new work", () => {
+  const d = def();
+  let p = plan(d, null, [item("a")], NOW);
+  p.state.items.a.status = "done";
+  p = plan(d, p.state, [item("a")], NOW);
+  assert.deepEqual(p.dispatch, []);
+  assert.equal(p.skipped[0].reason, "done at this generation");
+  p = plan(d, p.state, [item("a", { generation: "g2" })], NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["a"]);
+});
+
+test("running, deadlettered and backing-off items wait; a new generation clears a deadletter", () => {
+  const d = def();
+  const state = emptyState("example");
+  state.items.run = { generation: "g1", status: "running" };
+  state.items.dead = { generation: "g1", status: "deadletter", reason: "exited 1", attempts: 2 };
+  state.items.back = { generation: "g1", status: "failed", attempts: 1, next_at: new Date(NOW.getTime() + MIN).toISOString() };
+  const p = plan(d, state, [item("run"), item("dead"), item("back")], NOW);
+  assert.deepEqual(p.dispatch, []);
+  assert.deepEqual(Object.fromEntries(p.skipped.map((s) => [s.id, s.reason.split(":")[0].split(" until")[0]])), { run: "running", dead: "deadlettered", back: "backing off" });
+  const later = plan(d, p.state, [item("dead", { generation: "g2" })], NOW);
+  assert.deepEqual(later.dispatch.map((x) => x.item.id), ["dead"]);
+});
+
+test("discover's own skip is recorded with its reason; outside hours nothing is dispatched", () => {
+  const p = plan(def(), null, [item("a", { skip: "draft" }), item("b")], new Date(2026, 5, 17, 20, 0));
+  assert.deepEqual(p.dispatch, []);
+  assert.deepEqual(p.skipped.map((s) => [s.id, s.reason]), [["a", "draft"], ["b", "outside hours"]]);
+  assert.equal(p.state.items.a.status, "skipped");
+});
+
+test("an item no longer discovered is forgotten, except a recent done generation", () => {
+  const d = def();
+  const state = emptyState("example");
+  state.items.gone = { generation: "g1", status: "failed", seen_at: NOW.toISOString() };
+  state.items.recent = { generation: "g1", status: "done", finished: NOW.toISOString() };
+  state.items.old = { generation: "g1", status: "done", finished: "2026-01-01T00:00:00Z" };
+  const p = plan(d, state, [], NOW);
+  assert.deepEqual(Object.keys(p.state.items), ["recent"]);
+});
+
+test("fill refuses a placeholder with no value", () => {
+  assert.equal(fill("/review {id} --x {n}", { id: "o/r#1", n: 2 }), "/review o/r#1 --x 2");
+  assert.throws(() => fill("{missing}", {}), /no value for \{missing\}/);
+});
+
+test("done is a file the act leaves, matched by glob and by field", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "projects/p/prs/PR-7/raw"), { recursive: true });
+  fs.writeFileSync(path.join(root, "projects/p/prs/PR-7/raw/state.json"), JSON.stringify({ phase: "rendered", head: "abc" }));
+  const d = { done: { file: "projects/*/prs/PR-{number}/raw/state.json", equals: { phase: "rendered", head: "{head}" } } };
+  assert.deepEqual(globFiles(root, "projects/*/prs/PR-7/raw/state.json").length, 1);
+  assert.ok(isDone(root, d, { number: 7, head: "abc" }));
+  assert.ok(!isDone(root, d, { number: 7, head: "def" }), "a mark for another generation is not done");
+  assert.ok(!isDone(root, d, { number: 8, head: "abc" }));
+});
+
+test("discover output is one JSON array or one object per line", () => {
+  assert.deepEqual(parseItems('[{"id":"a"}]'), [{ id: "a" }]);
+  assert.deepEqual(parseItems('{"id":"a"}\n{"id":"b"}\n'), [{ id: "a" }, { id: "b" }]);
+  assert.deepEqual(parseItems(""), []);
+});
+
+function loopTree(t, over = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "loops"));
+  fs.writeFileSync(path.join(root, "loops/example.json"), JSON.stringify({ ...RAW, hours: undefined, ...over }));
+  return root;
+}
+
+/** Runs one tick and waits until every act it started has settled. */
+async function tickAndSettle(root, found) {
+  let left;
+  let done;
+  const settled = new Promise((r) => (done = r));
+  const p = await tick(root, "example", {
+    discover: async () => found,
+    onSettled: () => {
+      if (--left === 0) done();
+    },
+  });
+  left = p.dispatch.length;
+  if (left) await settled;
+  return p;
+}
+
+const events = (root) =>
+  fs
+    .readFileSync(path.join(root, "loops/example/events.jsonl"), "utf8")
+    .trim()
+    .split("\n")
+    .map((l) => JSON.parse(l));
+
+test("a tick runs the act, and an act that leaves its mark is done", async (t) => {
+  const write = "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({gen:process.argv[2]}))";
+  const root = loopTree(t, { act: { cmd: ["node", "-e", write, "{number}", "{generation}"], timeout: "1m" } });
+  await tickAndSettle(root, [item("o/r#5", { number: 5 })]);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items["o/r#5"].status, "done");
+  assert.match(s.items["o/r#5"].session, /^[0-9a-f-]{36}$/, "every act gets its own session id");
+  assert.deepEqual(events(root).map((e) => e.event), ["dispatch", "tick", "done"]);
+  // The next pass, same generation: nothing to do.
+  const again = await tick(root, "example", { discover: async () => [item("o/r#5", { number: 5 })] });
+  assert.equal(again.dispatch.length, 0);
+});
+
+test("an act that leaves no mark fails, backs off, and is deadlettered after its attempts", async (t) => {
+  const root = loopTree(t, { caps: { per_day: 10, concurrent: 2, attempts: 2 }, act: { cmd: ["node", "-e", "process.exit(3)"], timeout: "1m" } });
+  await tickAndSettle(root, [item("a", { number: 1 })]);
+  let s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items.a.status, "failed");
+  assert.equal(s.items.a.reason, "exited 3");
+  const wait = Date.parse(s.items.a.next_at) - Date.now();
+  assert.ok(wait > BACKOFF_BASE - MIN && wait <= BACKOFF_BASE, "the first retry waits the base backoff");
+  // Pretend the backoff passed.
+  s.items.a.next_at = new Date(Date.now() - 1000).toISOString();
+  fs.writeFileSync(path.join(root, "loops/example/state.json"), JSON.stringify(s));
+  await tickAndSettle(root, [item("a", { number: 1 })]);
+  s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items.a.status, "deadletter");
+  assert.deepEqual(events(root).filter((e) => e.event !== "tick").map((e) => e.event), ["dispatch", "failed", "dispatch", "deadletter"]);
+});
+
+test("--dry-run writes nothing and starts nothing", async (t) => {
+  const root = loopTree(t);
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [item("a", { number: 1 })] });
+  assert.equal(p.dispatch.length, 1);
+  assert.ok(!fs.existsSync(path.join(root, "loops/example")), "no state, no events");
+});
+
+test("status rows carry what the card shows, and the card shape reads them", async (t) => {
+  const root = loopTree(t, { act: { cmd: ["node", "-e", "0"], timeout: "1m" } });
+  await tickAndSettle(root, [item("a", { number: 1, title: "A thing", url: "https://example.invalid/a" }), item("b", { skip: "draft" })]);
+  const r = rows(root);
+  assert.deepEqual(r.map((x) => [x.id, x.status]).sort(), [["a", "failed"], ["b", "skipped"]]);
+  const items = r.map((x) => shape.normalize(x)).filter(Boolean).sort(shape.compare);
+  assert.deepEqual(items.map((i) => i.id), ["a", "b"], "failures sort above skips");
+  assert.deepEqual(items.filter((i) => shape.inScope(i, "open")).map((i) => i.id), ["a"]);
+  assert.equal(shape.normalize({ id: "x" }), null, "a row with no loop is not a row");
+  assert.deepEqual(shape.COLUMNS, ["lane", "status", "title", "why"]);
+});
+
+// ------------------------------------------------------------ github-prs
+
+const pr = (over = {}) => ({
+  url: "https://github.com/o/r/pull/9",
+  number: 9,
+  title: "fix(x): a thing (ABC-12)",
+  body: "",
+  isDraft: false,
+  createdAt: "2026-06-01T00:00:00Z",
+  additions: 10,
+  deletions: 2,
+  headRefOid: "h1",
+  headRefName: "abc-13-branch",
+  author: { login: "pat", __typename: "User" },
+  repository: { nameWithOwner: "o/r" },
+  files: { nodes: [{ path: "svc/a/x.go" }] },
+  reviews: { nodes: [] },
+  comments: { nodes: [] },
+  reviewThreads: { nodes: [] },
+  ...over,
+});
+const opts = { skipReviewedAtHead: true, botMaxLines: 100 };
+
+test("a pull request becomes an item: id, head generation, paths, tickets from title and branch", () => {
+  const it = toItem(pr(), "me", 2, opts);
+  assert.equal(it.id, "o/r#9");
+  assert.equal(it.generation, "h1:0");
+  assert.deepEqual(it.paths, ["svc/a/x.go"]);
+  assert.deepEqual(it.tickets, ["ABC-12"], "a lowercase branch name is not a ticket");
+  assert.equal(it.weight, 2);
+  assert.equal(it.skip, undefined);
+});
+
+test("replies from people since your last review move the generation; bots and you do not", () => {
+  const reviews = { nodes: [{ author: { login: "me" }, state: "COMMENTED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  const reviewThreads = {
+    nodes: [
+      {
+        comments: {
+          nodes: [
+            { author: { login: "pat" }, createdAt: "2026-06-03T00:00:00Z" },
+            { author: { login: "me" }, createdAt: "2026-06-03T01:00:00Z" },
+            { author: { login: "ci[bot]", __typename: "Bot" }, createdAt: "2026-06-03T02:00:00Z" },
+            { author: { login: "pat" }, createdAt: "2026-06-01T00:00:00Z" },
+          ],
+        },
+      },
+    ],
+  };
+  assert.equal(toItem(pr({ reviews, reviewThreads }), "me", 0, opts).generation, "h1:1");
+  assert.equal(toItem(pr({ reviews, reviewThreads }), "me", 0, opts).waiting_since, "2026-06-02T00:00:00Z");
+});
+
+test("drafts, your own, reviewed-at-head and large bot pull requests are skipped with a reason", () => {
+  assert.equal(toItem(pr({ isDraft: true }), "me", 0, opts).skip, "draft");
+  assert.equal(toItem(pr({ author: { login: "me" } }), "me", 0, opts).skip, "your own pull request");
+  const approved = { nodes: [{ author: { login: "sam" }, state: "APPROVED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  assert.equal(toItem(pr({ reviews: approved }), "me", 0, opts).skip, "reviewed at this head by sam");
+  const stale = { nodes: [{ ...approved.nodes[0], commit: { oid: "h0" } }] };
+  assert.equal(toItem(pr({ reviews: stale }), "me", 0, opts).skip, undefined, "an approval of an older head does not count");
+  assert.match(toItem(pr({ author: { login: "dep[bot]", __typename: "Bot" }, additions: 500 }), "me", 0, opts).skip, /bot's pull request over 100/);
+});
+
+test("a head you already reviewed waits until someone replies or pushes", () => {
+  const mine = { nodes: [{ author: { login: "me" }, state: "APPROVED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  assert.equal(toItem(pr({ reviews: mine }), "me", 0, opts).skip, "you reviewed this head, and nobody has replied since");
+  const reply = { nodes: [{ author: { login: "pat" }, createdAt: "2026-06-03T00:00:00Z" }] };
+  assert.equal(toItem(pr({ reviews: mine, comments: reply }), "me", 0, opts).skip, undefined, "a reply is new work");
+  assert.equal(toItem(pr({ reviews: mine, headRefOid: "h2" }), "me", 0, opts).skip, undefined, "a push is new work");
+});
+
+test("results from several queries merge by id and keep the heaviest weight", () => {
+  const data = (w) => ({ data: { viewer: { login: "me" }, search: { nodes: [pr()] } }, weight: w });
+  const out = merge([data(1), data(3), data(2)], opts);
+  assert.equal(out.length, 1);
+  assert.equal(out[0].weight, 3);
+  assert.deepEqual(parseArgs(["--query", "a", "--weight", "2", "--query", "b"]).queries, [{ q: "a", weight: 2 }, { q: "b", weight: 0 }]);
+  assert.throws(() => parseArgs(["--weight", "1"]), /comes after/);
+});

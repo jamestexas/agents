@@ -1,0 +1,214 @@
+# Loops
+
+A loop runs work on a cycle: it finds what needs doing, does the most important
+of it, checks that it got done, and remembers, so the next pass acts only on
+what changed. `hud loop` is the engine; what a loop does is up to its
+definition.
+
+Every decision a loop makes is code: what to pick, whether it worked, when to
+retry and when to give up. The act it runs may be an agent. The loop around
+it is not, so it never stops because something felt finished.
+
+## A pass
+
+```
+discover ──► items ──► plan ──► dispatch ──► act ──► done? ──► state + events
+                        ▲                                         │
+                        └───────────── next pass ◄────────────────┘
+```
+
+1. **Reap.** Settle any act whose process is gone, from its done mark.
+2. **Discover.** Run the `discover` command; it prints the candidate items.
+3. **Plan.** Rank and filter, without side effects (`--dry-run` stops here).
+4. **Dispatch.** Start `act` for each item the plan picked.
+5. **Record.** Write the state and append to the event log.
+
+An item is any JSON object with an `id` and a `generation`. The generation is
+the item's version: an item whose generation was already done is not acted on
+again, and when the generation changes, it is new work. That is what makes a
+pass cheap and what makes a loop safe to run often.
+
+## The definition
+
+A loop is content, so it lives in the tree beside everything else:
+`$HUD_ROOT/loops/<name>.json`, schema `hud.loop/1`.
+
+```json
+{
+  "schema": "hud.loop/1",
+  "title": "Pull requests waiting on me",
+  "every": "20m",
+  "hours": { "days": [1, 2, 3, 4, 5], "from": "09:00", "to": "17:00", "tz": "America/Denver" },
+  "caps": { "per_day": 20, "concurrent": 2, "attempts": 2 },
+  "lanes": [
+    { "name": "project-one", "match": { "paths": ["services/one/"], "tickets": ["ONE-*"] } },
+    { "name": "project-two", "match": { "repos": ["org/two"] } }
+  ],
+  "discover": [
+    "node", "{machinery}/loops/github-prs.mjs",
+    "--query", "is:open is:pr review-requested:@me archived:false", "--weight", "2",
+    "--query", "is:open is:pr reviewed-by:@me archived:false",
+    "--skip-reviewed-at-head", "--bot-max-lines", "100"
+  ],
+  "act": {
+    "cmd": ["claude", "-p", "/your-skill {url}", "--session-id", "{session}",
+            "--permission-mode", "auto", "--max-budget-usd", "15"],
+    "cwd": "~/src/your-repo",
+    "timeout": "60m"
+  },
+  "done": {
+    "file": "projects/*/prs/PR-{number}/raw/state.json",
+    "equals": { "head": "{head}" }
+  }
+}
+```
+
+| key | what | default |
+| --- | --- | --- |
+| `every` | time between passes: `45s`, `20m`, `2h` | `20m` |
+| `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
+| `caps.per_day` | acts started per local day | 20 |
+| `caps.concurrent` | acts running at once | 2 |
+| `caps.attempts` | tries per generation before the item is deadlettered | 2 |
+| `lanes` | priority order: an item ranks in the first lane it matches | none |
+| `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |
+| `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
+| `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
+| `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
+| `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
+| `done.equals` | fields that file's JSON must have | none |
+
+Placeholders like `{url}` are filled from the item's own string and number
+fields, plus `{session}` (a fresh UUID per act), `{lane}`, `{root}` and
+`{machinery}` (this directory, for the bundled adapters). A placeholder with no
+value refuses the act rather than running a half-built command.
+
+### Items
+
+Only `id` and `generation` are required. The engine also reads:
+
+| field | used for |
+| --- | --- |
+| `title`, `url` | the card and the event log |
+| `lane` | names a lane directly, instead of matching |
+| `paths`, `tickets`, `repo` | lane matching |
+| `weight` | rank within a lane: heavier first |
+| `waiting_since` | rank within a weight: longest waiting first |
+| `skip` | a reason not to act; recorded, so the loop can say why |
+
+Any other field is available to the templates.
+
+### Lanes
+
+Lanes are the loop's priorities, in order. An item goes to the first lane it
+matches:
+
+- `repos`: the item's `repo` equals one listed.
+- `paths`: one of the item's `paths` is the listed path or inside it, by whole
+  segments (`services/one/` matches `services/one/x.go`, not
+  `services/one-two/x.go`).
+- `tickets`: one of the item's `tickets` equals one listed, or starts with it
+  when the pattern ends in `*`.
+
+An item that matches no lane goes to `unsorted`, ranked last. A growing
+unsorted lane is the signal that the lanes no longer describe the work coming
+in.
+
+Within the caps, a pass dispatches by lane, then by `weight`, then by
+`waiting_since`.
+
+## When an item waits
+
+`hud loop tick <name> --dry-run` and `hud loop status` give a reason for every
+item not dispatched:
+
+| reason | meaning |
+| --- | --- |
+| `done at this generation` | already done, by this loop or any other way (its done mark is on disk); waits for the generation to move |
+| `running` | its act is still going |
+| `backing off until …` | it failed; retries wait 30m, then 1h, 2h, up to 4h |
+| `deadlettered: …` | it failed `caps.attempts` times at this generation; a new generation clears it |
+| `no free slot (N at once)` | `caps.concurrent` is full |
+| `daily cap of N reached` | `caps.per_day` is spent for today |
+| `outside hours` | the pass ran outside `hours` |
+| anything else | discover's own `skip` reason |
+
+Before dispatching, a pass checks each item's done mark on disk, so work
+already done another way (by hand, or by an earlier run) is recorded as done
+and not repeated. An act's exit code is recorded but does not decide success:
+only the done mark does. An act that exits 0 without leaving it has failed; one that is
+killed after leaving it is done.
+
+## Running a loop
+
+```sh
+hud loop tick reviews --dry-run   # the plan, changing nothing
+hud loop tick reviews             # one pass
+hud loop run reviews              # pass after pass on `every`
+hud loop status reviews           # every item by lane, with its state and why
+```
+
+As a service, one instance per loop:
+
+```sh
+cp service/systemd/hud-loop@.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now hud-loop@reviews
+```
+
+The acts are the service's children. Stopping the service stops them, and the
+next start settles each from its done mark.
+
+## State and events
+
+Beside the definition, in the tree, so they sync with it:
+
+- `loops/<name>/state.json`: every item the loop knows, with its lane,
+  generation, status, attempts, session and reason. A done generation is kept
+  for 14 days after its item stops being discovered, so an item that drops out
+  and comes back unchanged is not acted on twice.
+- `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
+  `failed`, `deadletter`, `error` and `tick`.
+
+An act's output goes to `.generated/loops/<name>/`, which is not content.
+
+The event log is the integration point. Anything that should hear about the
+loop (a terminal, a chat session, a notifier) follows that file; it does not
+need to know how the loop works.
+
+## On a card
+
+```toml
+[cards.loops]
+kind    = "cmd"
+shape   = "loop"
+title   = "Loops"
+scope   = "open"
+refresh = "1m"
+cmd     = ["hud", "loop", "status", "--rows"]
+```
+
+One row per item: lane, status, title and why. `scope = "open"` hides done and
+skipped items.
+
+## Bundled discover commands
+
+### `loops/github-prs.mjs`
+
+Open pull requests from GitHub searches, through `gh`.
+
+```
+node {machinery}/loops/github-prs.mjs --query "<search>" [--weight N] [--query ...]
+                                      [--skip-reviewed-at-head] [--bot-max-lines N]
+```
+
+- **id** `owner/repo#N`; **generation** the head commit plus the number of
+  comments other people left since your own last review. A push is new work,
+  and so is a reply to you; a bot's comment or your own is not.
+- **paths** the changed files, **tickets** ids like `ABC-123` in the title,
+  branch or body, **repo**, **number**, **head**, **url**, **title**,
+  **author**, **weight** from the query that found it (the heaviest when
+  several did), **waiting_since** your last review, else when it was opened.
+- **skip**: drafts, your own pull requests, one you already reviewed at its
+  current head with no reply since, and optionally one another person
+  already reviewed at its current head, or a bot's pull request over N lines.

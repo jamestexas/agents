@@ -122,6 +122,11 @@
 #                request is merged or closed, projects whose CONTEXT.md says
 #                done (hud-tidy.mjs); moves nothing unless --apply, which
 #                makes those moves, logs them and repoints index.md. --json
+#   loop <verb>  run work on a cycle (loop.mjs, docs/LOOPS.md): list | tick <name>
+#                [--dry-run] | run <name> [--once] | status [<name>] [--json|--rows].
+#                A loop is loops/<name>.json in the tree: a discover command, lanes
+#                in priority order, an act command, a done test and caps. Every
+#                decision is code; --dry-run prints the plan and changes nothing
 #   project      one project put back together: its CONTEXT.md, its rows from
 #                every card, its specs, notes and PR folders, and its loose
 #                ends (project.mjs); bare, every project with its count of
@@ -2407,6 +2412,7 @@ case "$command" in
     index) exec node "$MACHINERY_DIR/hud-index.mjs" "$@" ;;
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
+    loop) exec node "$MACHINERY_DIR/loop.mjs" "$@" ;;
     project) exec node "$MACHINERY_DIR/project.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;
     test) exec node --test "$MACHINERY_DIR/test/*.test.mjs" "$@" ;;
