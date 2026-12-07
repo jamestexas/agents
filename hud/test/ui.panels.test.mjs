@@ -129,7 +129,11 @@ test("three columns: a nav of projects and sections, the content, the live colum
   const nav = fn("renderNav");
   assert.match(nav, /projectUrl\(g\.name\)/, "a project links to its page");
   assert.match(nav, /!byName\.has\(g\.name\)\) continue/, "a mounted group with no project folder is left out");
-  assert.match(nav, /section\.entries\.length > NAV_LIST_MAX/, "a long section is a link, not a list");
+  assert.match(nav, /sum\.quiet \? quiet : live/, "a quiet project folds; a live one is a line");
+  assert.match(nav, /document\.createElement\("details"\)/, "the quiet ones sit under one fold");
+  assert.match(nav, /showSection\(section\.name\)/, "a section is one line that opens it in the tree");
+  assert.ok(!/for \(const e of section\.entries\)/.test(nav), "the nav lists no entries, however short the section");
+  assert.match(fn("markNav"), /#nav-quiet/, "a quiet project on screen opens its fold");
   assert.match(fn("markNav"), /aria-current/);
   assert.match(fn("markNav"), /\/\^\\\/n\\\/projects\\\//, "a note in a project marks the project");
   assert.match(fn("applyLocation"), /markNav\(\)/);

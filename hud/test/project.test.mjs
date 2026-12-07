@@ -178,9 +178,25 @@ test("every note is listed, not just the newest few", (t) => {
 
 test("a summary carries what the home table and the nav show", (t) => {
   const [alpha] = projectSummaries(tree(t), { now: NOW });
-  assert.deepEqual(Object.keys(alpha).sort(), ["loose_ends", "newest", "notes", "project", "status", "title"]);
+  assert.deepEqual(Object.keys(alpha).sort(), ["active_at", "loose_ends", "newest", "notes", "project", "quiet", "status", "title"]);
   assert.equal(alpha.notes, 2);
   assert.equal(alpha.newest, "2026-06-20");
+});
+
+test("a project is quiet when it is done or parked, or nothing in it moved for STALE_DAYS", (t) => {
+  const root = tree(t, {
+    "projects/gamma/notes/2026-01-02-old.md": "# Last word, months ago\n",
+    "projects/delta/CONTEXT.md": "---\nstatus: parked\n---\n",
+    "projects/delta/notes/2026-06-29-yesterday.md": "# Fresh, but parked\n",
+  });
+  // Every file was just written, as after a pull or a checkout: the mtimes say
+  // "today" for all of them, and the notes' own dates must win.
+  const by = Object.fromEntries(projectSummaries(root, { now: NOW }).map((s) => [s.project, s]));
+  assert.equal(by.alpha.quiet, false, "a note ten days old keeps it live");
+  assert.equal(by.beta.quiet, false, "29 days is still inside the window");
+  assert.equal(by.gamma.quiet, true, "nothing since January, though the file was written today");
+  assert.equal(by.gamma.active_at, "2026-01-02");
+  assert.equal(by.delta.quiet, true, "parked folds whatever its notes say");
 });
 
 test("/api/projects serves the summaries and writes nothing", async (t) => {
