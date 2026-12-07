@@ -70,6 +70,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `every` | time between passes: `45s`, `20m`, `2h` | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
+| `other` | `act`: items matching no lane are acted on, ranked last. `hold`: they are listed as `held` and never acted on, without an announcement each. Switch to `act` for a stretch when you want the whole queue covered | `act` |
 | `quiet` | how long a new generation must stop changing before it is acted on, so a burst of changes is one act on the last of them. Counted from the item's `changed_at`, else from when the loop first saw the generation | none |
 | `caps.per_item_per_day` | optional: fresh generations one item may start per day; a retry of a failed act does not count | no limit |
 | `caps.concurrent` | acts running at once | 2 |
@@ -149,7 +150,7 @@ item not dispatched:
 | `settling: changed Nm ago …` | the generation changed within `quiet`; it acts once it stops changing |
 | `already started N time(s) today …` | `caps.per_item_per_day` is spent for this item |
 | `outside hours` | the pass ran outside `hours` |
-| `held: …` | discover says it wants a person, not the act |
+| `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
 | anything else | discover's own `skip` reason |
 
 Before dispatching, a pass checks each item's done mark on disk, so work
