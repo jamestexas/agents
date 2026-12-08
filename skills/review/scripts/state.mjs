@@ -475,8 +475,12 @@ function countFindings(findings) {
 // when check.mjs printed it.
 function parseGates(text) {
   const g = { ledger: null, triage: null, blocking: null };
+  // Every gate check.mjs prints, not a fixed list: a gate recorded nowhere
+  // fails silently, and a run that fails one reads as clean in the HUD.
+  // `fast:` is the mode line, not a gate.
   for (const line of String(text).split('\n')) {
-    const m = line.match(/^(ledger|triage|blocking|outputs):\s*(.*)$/);
+    const m = line.match(/^([a-z]+):\s*(.*)$/);
+    if (!m || m[1] === 'fast') continue;
     if (!m) continue;
     const ok = /— ok\s*$/.test(m[2]);
     // Several lines may name one gate (gate 3 reports per finding); one

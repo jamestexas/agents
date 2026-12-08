@@ -573,18 +573,27 @@ absent means unknown.
 ## Phase 6 — Teach and render (one sub-agent, then scripts)
 
 `state.mjs <run> phase teach`. Dispatch `prompts/teach.md` with
-`{{AUTHORSHIP}}` and `{{CONTEXT}}` = the project's `CONTEXT.md` path, or
-the literal `(none)` when there is no project. Wait with `await.mjs <run>
-work/summary.md --budget 1800`. Then:
+`{{AUTHORSHIP}}`, `{{CONTEXT}}` = the project's `CONTEXT.md` path, or
+the literal `(none)` when there is no project, and `{{POLICY}}` =
+`$HUD_ROOT/review-policy.md`, or `(none)` when that file is absent. Wait with
+`await.mjs <run> work/summary.md work/post.md --budget 1800`. Then:
 
 ```bash
 node $SKILL/scripts/state.mjs <run> output teach
 node $SKILL/scripts/render.mjs <run> --title "PR N — <title>" --out <notes path>
-node $SKILL/scripts/check.mjs <run>
+node $SKILL/scripts/check.mjs <run>      # fix what it names, then run it again
 node $SKILL/scripts/state.mjs <run> finish note=<notes path relative to $HUD_ROOT>
 node $SKILL/scripts/await.mjs <run> <PR folder>/explain.md --budget 1800   # again on exit 3
 node $SKILL/scripts/focus-map.mjs <PR folder> --run <run>   # also removes the PR worktree
 ```
+
+`check.mjs` runs before `finish`, so a run is never recorded as ended with
+a gate it would fail at posting time. When it fails, fix what each line
+names in the run's own files (a claim citing the wrong source, a summary
+missing its **Unverified** section) and run it again; never change a
+verdict or a finding to pass it. After two attempts, finish anyway:
+`finish` records every gate check.mjs prints, so the failing one shows in
+`state.json` and the HUD rather than reading as clean.
 
 If that wait exits 4, the explain pass died without writing `explain.md`.
 Skip the join, remove the worktree the join would have removed (`bash
@@ -768,8 +777,8 @@ writes `work/freshness.json`:
   item or reply in its thread instead of repeating the finding. Never post
   a finding as new that someone else raised after the snapshot.
 
-Then write the body, `<run>/work/post.md`, from `summary.md` and the
-freshness activity above: the TL;DR, the verdict and the next steps, in the
+Then revise the body phase 6 drafted, `<run>/work/post.md`, against
+`summary.md` and the freshness activity above (write it if it is missing): the TL;DR, the verdict and the next steps, in the
 policy's prose rules. A body for a COMMENT or REQUEST_CHANGES keeps the
 summary's "mostly good, but" shape: what held, then each thing that blocks
 approval with who raised it and the route to approval. An open blocker raised

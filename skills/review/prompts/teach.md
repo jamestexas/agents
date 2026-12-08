@@ -4,7 +4,7 @@ everything under `{{EVIDENCE}}` and `{{WORK}}`. Project context file:
 {{CONTEXT}} (the literal `(none)` means there is no project context). Post
 nothing.
 
-Write three files:
+Write four files:
 - `{{WORK}}/summary.md`: starts with `**TL;DR**`; it has no heading of any
   level (the renderer supplies the artifact's one H1). `**TL;DR**` (three
   sentences: what it does, whether it blocks, what to do), `**Verdict**`
@@ -74,3 +74,12 @@ Write three files:
   the situated layer skipped in that table rather than inventing project
   context.
 Reply with one line: `done`.
+
+The fourth file is `{{WORK}}/post.md`: the body a post would carry, drafted
+now so a run that ends unattended can still be posted as it stands. Write it
+from `summary.md` for the PR's author, in the prose rules of the review
+policy at `{{POLICY}}` (the literal `(none)` means there is none: then keep
+it short and plain). It holds the verdict's reason and what the author
+should do, never ledger rows, claim ids or anything under "For you only".
+No prefix: `post.mjs` adds the policy's. Phase 7 revises it if the PR moved
+on before posting.
