@@ -744,19 +744,37 @@ writes `work/freshness.json`:
   item or reply in its thread instead of repeating the finding. Never post
   a finding as new that someone else raised after the snapshot.
 
-Then refuse if `check.mjs` fails; stage the review body from `summary.md` +
-the `post` findings in `work/postable.json` (re-run
-`postable.mjs <run>` first; never the reviewer-only or already-raised ones) to
-`<run>/work/post.md`. A body for a COMMENT or REQUEST_CHANGES keeps the
+Then write the body, `<run>/work/post.md`, from `summary.md` and the
+freshness activity above: the TL;DR, the verdict and the next steps, in the
+policy's prose rules. A body for a COMMENT or REQUEST_CHANGES keeps the
 summary's "mostly good, but" shape: what held, then each thing that blocks
 approval with who raised it and the route to approval. An open blocker raised
 in someone else's thread is named there with its link and not repeated as an
-inline comment. Apply the freshness caps and every
-rule in the policy file (prefixes, per-author discuss-only,
-comment-not-approve cases), print it, and post with `gh pr review`. For the
-operator's own PRs, stop after staging. Append the review URL to the
-artifact and record it:
-`state.mjs <run> posted url=<review url> state=<APPROVED|CHANGES_REQUESTED|COMMENTED>`.
+inline comment. To word a finding's inline comment yourself, put it in
+`<run>/work/post.comments.json` keyed by the finding's title; otherwise its
+tag, title and blast are used.
+
+Everything after the body is `post.mjs`, with no model in it:
+
+```bash
+node $SKILL/scripts/postable.mjs <run>
+node $SKILL/scripts/post.mjs <run> stage          # checks, prints the exact payload
+node $SKILL/scripts/post.mjs <run> send <head>    # posts it, records it
+```
+
+`stage` refuses, naming each reason, when the run has not rendered, was a
+`--fast` look, was already posted, fails `check.mjs`, has no
+`work/freshness.json` or one that says the PR closed or the head moved, has
+no policy file, or the author is discuss-only in it. It caps APPROVE at
+COMMENT when freshness saw a failed check, prefixes the body and every
+comment, puts each posted finding (never the reviewer-only or already-raised
+ones) inline when its lines are in the diff and in the body otherwise, and
+writes `work/post.payload.json`. Show the operator what it printed. `send`
+posts that payload only if it was staged for `<head>` and the live PR is
+still open at `<head>`, never for the operator's own PR (staged only, by
+policy), and records the URL with `state.mjs <run> posted`. The checkable
+policy rules live in the policy file's frontmatter (`prefix`,
+`discuss_only`, `own`; see the header of `scripts/post.mjs`).
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one

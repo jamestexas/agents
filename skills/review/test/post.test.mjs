@@ -1,0 +1,160 @@
+// post.mjs: phase 7's checks and the post itself, with no model in them.
+// Fixtures are synthetic; GitHub is a stub.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { diffLines, parsePolicy, send, stage } from '../scripts/post.mjs';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const HEAD = 'abc123';
+const PATCH = [
+  'diff --git a/svc/a.go b/svc/a.go',
+  '--- a/svc/a.go',
+  '+++ b/svc/a.go',
+  '@@ -10,3 +10,4 @@ func f() {',
+  ' keep',
+  '-gone',
+  '+new one',
+  '+new two',
+  ' keep',
+  '',
+].join('\n');
+const POLICY = '---\nprefix: "[bot] "\ndiscuss_only: [quiet*, other]\nown: stage\n---\n\n# prose for the model\n';
+
+function runDir({ state = {}, fresh = {}, findings = [], body = 'TL;DR: fine.', author = 'someone', policy = POLICY } = {}) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-post-'));
+  const run = path.join(base, 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'good'), run, { recursive: true });
+  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'APPROVE', mode: 'default', viewer: 'me', posted: null, ...state }));
+  fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify({ state: { value: 'OPEN', open: true }, head: { then: HEAD, now: HEAD, moved: false }, verdict_cap: null, ...fresh }));
+  fs.writeFileSync(path.join(run, 'work', 'findings.json'), JSON.stringify(findings));
+  if (body !== null) fs.writeFileSync(path.join(run, 'work', 'post.md'), body);
+  fs.mkdirSync(path.join(run, 'evidence', 'git'), { recursive: true });
+  fs.writeFileSync(path.join(run, 'evidence', 'git', 'diff.patch'), PATCH);
+  fs.mkdirSync(path.join(run, 'evidence', 'pr'), { recursive: true });
+  fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, threads: { status: 'ok', items: [] } }));
+  const root = path.join(base, 'hud');
+  fs.mkdirSync(root);
+  if (policy !== null) fs.writeFileSync(path.join(root, 'review-policy.md'), policy);
+  return { run, root };
+}
+const ok = () => true;
+const finding = (over = {}) => ({ tag: 'Non-blocking', title: 'rename it', file_line: 'svc/a.go:11', blast: 'readability', rows: [1], claims: ['c1'], ...over });
+
+test('diffLines: the right-side lines each file\'s hunks cover, removed lines excluded', () => {
+  assert.deepEqual([...diffLines(PATCH).get('svc/a.go')], [10, 11, 12, 13]);
+});
+
+test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage' });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage' });
+  assert.equal(parsePolicy(undefined), null);
+});
+
+test('stage: a clean run becomes a payload; findings on the diff go inline, the rest into the body', () => {
+  const { run, root } = runDir({ findings: [finding(), finding({ title: 'off the diff', file_line: 'svc/a.go:40' })] });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const p = r.payload;
+  assert.equal(p.event, 'APPROVE');
+  assert.equal(p.head, HEAD);
+  assert.match(p.body, /^\[bot\] TL;DR: fine\./, 'the policy prefix leads the body');
+  assert.match(p.body, /- \*\*Non-blocking\*\* \(`svc\/a\.go:40`\): off the diff/);
+  assert.deepEqual(p.comments.map((c) => [c.path, c.line, c.side]), [['svc/a.go', 11, 'RIGHT']]);
+  assert.match(p.comments[0].body, /^\[bot\] \*\*Non-blocking:\*\* rename it/);
+});
+
+test('stage: a range on the diff becomes a multi-line comment; a range half off the diff goes to the body', () => {
+  const { run, root } = runDir({ findings: [finding({ file_line: 'svc/a.go:11-12' }), finding({ title: 'half', file_line: 'svc/a.go:12-20' })] });
+  const p = stage(run, { root, runCheck: ok }).payload;
+  assert.deepEqual(p.comments.map((c) => [c.start_line, c.line]), [[11, 12]]);
+  assert.match(p.body, /half/);
+});
+
+test('stage: a failed check caps APPROVE at COMMENT and says so', () => {
+  const { run, root } = runDir({ fresh: { verdict_cap: 'COMMENT' } });
+  const p = stage(run, { root, runCheck: ok }).payload;
+  assert.equal(p.event, 'COMMENT');
+  assert.match(p.capped, /APPROVE capped at COMMENT/);
+});
+
+test('stage: refuses, naming every reason', () => {
+  const cases = [
+    [{ state: { verdict: 'PRELIMINARY', mode: 'fast' } }, /PRELIMINARY/],
+    [{ state: { phase: 'teach' } }, /has not rendered/],
+    [{ state: { posted: { url: 'u', state: 'APPROVED' } } }, /already posted/],
+    [{ fresh: { head: { then: HEAD, now: 'def456', moved: true } } }, /head moved/],
+    [{ fresh: { state: { value: 'MERGED', open: false } } }, /the PR is merged/],
+    [{ author: 'quiet-one' }, /quiet-one is discuss-only/],
+    [{ policy: null }, /no posting policy/],
+    [{ body: null }, /no work\/post\.md/],
+  ];
+  for (const [over, why] of cases) {
+    const { run, root } = runDir(over);
+    const r = stage(run, { root, runCheck: ok });
+    assert.equal(r.ok, false, `expected a refusal for ${why}`);
+    assert.ok(r.reasons.some((x) => why.test(x)), `${why} in ${JSON.stringify(r.reasons)}`);
+  }
+  const { run, root } = runDir();
+  assert.match(stage(run, { root, runCheck: () => false }).reasons.join(), /check\.mjs fails/);
+});
+
+test('stage: the operator\'s own PR is staged but marked stage-only', () => {
+  const { run, root } = runDir({ author: 'me' });
+  assert.equal(stage(run, { root, runCheck: ok }).payload.stage_only, true);
+});
+
+// ---- send
+
+function staged(over = {}) {
+  const { run, root } = runDir(over);
+  const r = stage(run, { root, runCheck: ok });
+  fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
+  return run;
+}
+const fakeGh = ({ state = 'OPEN', head = HEAD, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+  const calls = [];
+  const fn = (args, input) => {
+    calls.push({ args, input });
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head }), stderr: '' };
+    return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
+  };
+  fn.calls = calls;
+  return fn;
+};
+
+test('send: posts the staged payload at the named head and records it', () => {
+  const run = staged({ findings: [finding()] });
+  const gh = fakeGh();
+  const recorded = [];
+  const r = send(run, HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const post = gh.calls.find((c) => c.args[0] === 'api');
+  assert.deepEqual(post.args.slice(0, 2), ['api', 'repos/owner/repo/pulls/1/reviews']);
+  const review = JSON.parse(post.input);
+  assert.equal(review.commit_id, HEAD);
+  assert.equal(review.event, 'APPROVE');
+  assert.equal(review.comments.length, 1);
+  assert.deepEqual(recorded[0].slice(1), ['https://example.test/r/1', 'APPROVED']);
+});
+
+test('send: refuses a head other than the staged one, a moved or closed PR, an own PR, nothing staged', () => {
+  const never = () => { throw new Error('no GitHub call expected'); };
+  assert.match(send(staged(), 'other', { runGh: never }).reasons.join(), /staged review is for abc123, not other/);
+  assert.match(send(staged(), HEAD, { runGh: fakeGh({ head: 'def456' }) }).reasons.join(), /head moved to def456/);
+  assert.match(send(staged(), HEAD, { runGh: fakeGh({ state: 'MERGED' }) }).reasons.join(), /the PR is merged/);
+  assert.match(send(staged({ author: 'me' }), HEAD, { runGh: never }).reasons.join(), /own PR/);
+  const { run } = runDir();
+  assert.match(send(run, HEAD, { runGh: never }).reasons.join(), /nothing staged/);
+});
+
+test('send: a refused review is reported and not recorded', () => {
+  const recorded = [];
+  const r = send(staged(), HEAD, { runGh: fakeGh({ post: null }), record: (...a) => recorded.push(a) });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /GitHub refused the review: HTTP 422/);
+  assert.equal(recorded.length, 0);
+});
