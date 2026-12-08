@@ -78,6 +78,25 @@ const statePath = path.join(run, 'state.json');
 const ev = (f) => path.join(run, 'evidence', f);
 const work = (f) => path.join(run, 'work', f);
 const readIf = (p) => (fs.existsSync(p) ? fs.readFileSync(p, 'utf8') : null);
+/**
+ * Whether the PR's head has moved since the evidence was taken, asked of
+ * GitHub at each phase boundary. A push during a review makes every later
+ * phase a review of the wrong commit, and only the post step would notice,
+ * after the whole run was paid for. One cheap call per phase stops it early.
+ * Anything that cannot be checked (no gh, no network, not a PR run) is "not
+ * moved": the check saves work, it never blocks it. REVIEW_HEAD_CHECK=0 turns
+ * it off.
+ */
+function headMoved(s) {
+  if (process.env.REVIEW_HEAD_CHECK === '0') return null;
+  const target = jsonIf(ev('target.json'));
+  const then = s?.head ?? target?.head ?? null;
+  if (target?.kind !== 'pr' || !target.repo || !target.pr || !then) return null;
+  const r = spawnSync('gh', ['pr', 'view', String(target.pr), '-R', target.repo, '--json', 'headRefOid', '-q', '.headRefOid'], { encoding: 'utf8', timeout: 30000 });
+  const now = r.status === 0 ? String(r.stdout).trim() : '';
+  return now && now !== then ? { then, now } : null;
+}
+
 const jsonIf = (p) => { const t = readIf(p); if (t === null) return null; try { return JSON.parse(t); } catch { return null; } };
 const now = () => new Date().toISOString();
 
@@ -341,7 +360,13 @@ const ops = {
     const name = rest.shift();
     if (!name || name.includes('=')) usage();
     kv([]);
-    const t = transition(current(), name);
+    const s0 = current();
+    const moved = headMoved(s0);
+    if (moved) {
+      console.error(`state.mjs phase: the PR head moved from ${moved.then} to ${moved.now} while this review ran; it is a review of a commit that is no longer the PR. Stop here: \`state.mjs ${run} abandon\`, then review again.`);
+      process.exit(5);
+    }
+    const t = transition(s0, name);
     if (t.noop) { writeState(readEvents()); return; }
     append('phase', { name, skipped: t.skipped });
   },

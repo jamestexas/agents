@@ -248,6 +248,13 @@ written, ends with `node $SKILL/scripts/state.mjs <run> output <name>`
 Post with `posted`. `state.json` is a progress file, not evidence:
 no phase reads it.
 
+`phase` also asks GitHub for the PR's head. If it moved since the evidence
+was taken, `phase` exits 5 and names both commits: the rest of the run would
+review a commit that is no longer the PR. Stop, run `state.mjs <run>
+abandon`, and say in the hand-over that the head moved; a review of the new
+head starts over (a loop sees the new generation on its own). A head that
+cannot be checked (no `gh`, no network) never stops a phase.
+
 ## Several PRs
 
 `/review 42088 42090 owner/repo#39311` reviews each PR on its own: one run

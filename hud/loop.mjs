@@ -121,6 +121,7 @@ export function validateDef(raw, name) {
   }
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
+  if (d.request !== undefined && (!strList(d.request) || !d.request.some((a) => a.includes("{ref}")))) errors.push("request must be a command naming {ref}, like discover's for one item");
   const act = isObject(d.act) ? d.act : {};
   if (!strList(act.cmd) || act.cmd.length === 0) errors.push("act.cmd must be a command: a non-empty list of strings");
   const timeout = parseDuration(act.timeout ?? "60m");
@@ -144,6 +145,7 @@ export function validateDef(raw, name) {
       caps,
       lanes,
       discover: d.discover,
+      request: strList(d.request) ? d.request : null,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
       done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
     },
@@ -334,7 +336,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       skipped.push({ id: item.id, lane, reason: rec.done_by ? `done at this generation, on ${rec.done_by}` : "done at this generation" });
       continue;
     }
-    if (def.other === "hold" && lane === OTHER) {
+    if (def.other === "hold" && lane === OTHER && item.requested !== true) {
       // Outside every lane: listed, never acted on. Quiet, unlike a hold from
       // discover: "other" can be most of what discover finds, and announcing
       // each would drown the news that matters.
@@ -375,6 +377,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   }
   eligible.sort(
     (a, b) =>
+      Number(b.item.requested === true) - Number(a.item.requested === true) ||
       (laneRank.get(a.lane) ?? def.lanes.length) - (laneRank.get(b.lane) ?? def.lanes.length) ||
       (Number(b.item.weight) || 0) - (Number(a.item.weight) || 0) ||
       String(a.item.waiting_since ?? a.rec.seen_at).localeCompare(String(b.item.waiting_since ?? b.rec.seen_at)) ||
@@ -386,7 +389,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   const dispatch = [];
   for (const e of eligible) {
     let reason = null;
-    if (!open) reason = "outside hours";
+    if (!open && e.item.requested !== true) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
     else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
@@ -462,6 +465,53 @@ export const loopsDir = (root) => path.join(root, "loops");
 const defFile = (root, name) => path.join(loopsDir(root), `${name}.json`);
 const stateFile = (root, name) => path.join(loopsDir(root), name, "state.json");
 const eventsFile = (root, name) => path.join(loopsDir(root), name, "events.jsonl");
+const requestsFile = (root, name) => path.join(loopsDir(root), name, "requests.jsonl");
+
+/** How long a request waits for its item to be acted on before it lapses. */
+export const REQUEST_TTL_MS = DAY_MS;
+
+/**
+ * Asks the loop to act on one item by hand. Appended, never rewritten here,
+ * so it cannot race the running loop's own writes; the next pass reads it.
+ */
+export function addRequest(root, name, ref, now = new Date()) {
+  const file = requestsFile(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify({ ref, at: now.toISOString() })}\n`);
+}
+
+/** Pending requests, newest per ref, lapsed ones dropped. */
+export function readRequests(root, name, now = new Date()) {
+  let text = "";
+  try {
+    text = fs.readFileSync(requestsFile(root, name), "utf8");
+  } catch {
+    return [];
+  }
+  const byRef = new Map();
+  for (const line of text.split("\n")) {
+    try {
+      const r = JSON.parse(line);
+      if (typeof r?.ref === "string" && now - Date.parse(r.at) < REQUEST_TTL_MS) byRef.set(r.ref, r);
+    } catch {
+      /* a torn or foreign line */
+    }
+  }
+  return [...byRef.values()];
+}
+
+/**
+ * Drops the requests this pass settled, re-reading the file first so a
+ * request appended while the pass ran survives.
+ */
+function dropRequests(root, name, settled, now) {
+  if (!settled.size) return;
+  const pending = readRequests(root, name, now).filter((r) => !settled.has(r.ref));
+  const file = requestsFile(root, name);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, pending.map((r) => JSON.stringify(r)).join("\n") + (pending.length ? "\n" : ""));
+  fs.renameSync(tmp, file);
+}
 const logDir = (root, name) => path.join(root, ".generated", "loops", name);
 
 export function loadDef(root, name) {
@@ -525,8 +575,8 @@ export function parseItems(stdout) {
   return text.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 }
 
-function runDiscover(root, def) {
-  const [cmd, ...args] = def.discover.map((a) => fill(a, { machinery: MACHINERY, root }));
+function runDiscover(root, def, argv = def.discover, extra = {}) {
+  const [cmd, ...args] = argv.map((a) => fill(a, { machinery: MACHINERY, root, ...extra }));
   return new Promise((resolve, reject) => {
     execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
@@ -662,7 +712,7 @@ function dispatchOne(root, def, state, { item, lane }, onExit) {
  * One pass: reap, discover, plan, dispatch. With dryRun, discover and plan
  * run and nothing is written or started. Returns the plan.
  */
-export async function tick(root, name, { dryRun = false, discover = runDiscover, now = new Date(), onSettled } = {}) {
+export async function tick(root, name, { dryRun = false, discover = runDiscover, discoverOne, now = new Date(), onSettled } = {}) {
   const { def, errors } = loadDef(root, name);
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
@@ -681,6 +731,30 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       writeState(root, name, state);
     }
     throw e;
+  }
+  // Requests: items a person asked for by hand, found through the loop's
+  // own one-item command, then planned like any other (quiet, holds, caps,
+  // done marks), ahead of the rest, outside hours, and even outside every
+  // lane. Each is settled once its item is dispatched, done, skipped or gone.
+  const one = discoverOne ?? ((ref) => runDiscover(root, def, def.request, { ref }));
+  const requests = def.request ? readRequests(root, name, now) : [];
+  const requestedIds = new Map();
+  const settledRefs = new Set();
+  for (const r of requests) {
+    let items;
+    try {
+      items = await one(r.ref);
+    } catch (e) {
+      if (!dryRun) appendEvent(root, name, { event: "error", reason: `request ${r.ref}: ${e.message}` });
+      continue;
+    }
+    if (!items.length) settledRefs.add(r.ref);
+    for (const item of items) {
+      if (!isObject(item) || typeof item.id !== "string") continue;
+      found = found.filter((f) => f?.id !== item.id);
+      found.push({ ...item, requested: true });
+      requestedIds.set(item.id, r.ref);
+    }
   }
   // Where an item's done mark is, if anywhere: this tree, else (with
   // done.stores) a read-only store such as another machine's synced tree.
@@ -710,6 +784,11 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       onSettled?.(id);
     });
   }
+  for (const [id, ref] of requestedIds) {
+    const status = p.state.items[id]?.status;
+    if (p.dispatch.some((d) => d.item.id === id) || ["done", "skipped", "deadletter"].includes(status)) settledRefs.add(ref);
+  }
+  dropRequests(root, name, settledRefs, now);
   for (const n of p.notices) appendEvent(root, name, { event: "attention", ...n });
   appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open });
   writeState(root, name, p.state);
@@ -732,7 +811,25 @@ export async function run(root, name, { once = false } = {}) {
       while (children.size) await new Promise((r) => setTimeout(r, 1000));
       return;
     }
-    await new Promise((r) => setTimeout(r, def.every));
+    await waitOrRequest(root, name, def.every);
+  }
+}
+
+/** Sleeps `ms`, or less when a request lands, so a hand-started item does not wait a whole interval. */
+async function waitOrRequest(root, name, ms) {
+  const file = requestsFile(root, name);
+  const mtime = () => {
+    try {
+      return fs.statSync(file).mtimeMs;
+    } catch {
+      return 0;
+    }
+  };
+  const start = mtime();
+  const until = Date.now() + ms;
+  while (Date.now() < until) {
+    await new Promise((r) => setTimeout(r, Math.min(5000, until - Date.now())));
+    if (mtime() > start) return;
   }
 }
 
@@ -811,7 +908,8 @@ function statusText(root, name, store = null) {
 const USAGE = `usage: hud loop list
        hud loop tick <name> [--dry-run]
        hud loop run <name> [--once]
-       hud loop status [<name>] [--json | --rows] [--stores]`;
+       hud loop status [<name>] [--json | --rows] [--stores]
+       hud loop request <name> <ref>`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
   const [verb, ...rest] = argv;
@@ -843,6 +941,16 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
     case "run":
       await run(root, need(), { once: flags.has("--once") });
       return 0;
+    case "request": {
+      const ref = rest.filter((a) => !a.startsWith("--"))[1];
+      if (!ref) throw new Error(USAGE);
+      const { def, errors } = loadDef(root, need());
+      if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
+      if (!def.request) throw new Error(`loop ${name} has no "request" command, so it cannot take an item by hand`);
+      addRequest(root, name, ref);
+      process.stdout.write(`requested ${ref} on ${name}; the running loop picks it up within seconds, through its usual checks\n`);
+      return 0;
+    }
     case "status": {
       const stores = flags.has("--stores");
       if (flags.has("--rows")) {

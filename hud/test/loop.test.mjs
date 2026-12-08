@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -643,4 +643,44 @@ test("lane vars: every lane an item matches contributes; the owning lane wins, t
   assert.deepEqual(laneVarsFor(item, "team", def.lanes), { mode: "--deep", budget: "30" }, "the earlier matching lane beats a later one");
   assert.deepEqual(laneVarsFor(item, "slow", { ...def }.lanes), { mode: "--light", budget: "30" }, "the owning lane wins its own keys");
   assert.deepEqual(laneVarsFor({ id: "o/r#2", author: "ann", paths: ["docs/x.md"] }, "team", def.lanes), {}, "no other lane matched");
+});
+
+// ---- requests: an item asked for by hand goes through the loop's own path.
+
+test("a request is found through the one-item command and planned first, even outside every lane and outside hours", async (t) => {
+  const root = loopTree(t, { other: "hold", hours: { days: [6], from: "09:00", to: "10:00" }, request: ["echo", "{ref}"] });
+  addRequest(root, "example", "o/r#9");
+  const p = await tick(root, "example", {
+    dryRun: true,
+    now: new Date("2026-01-05T12:00:00Z"), // a Monday: outside the Saturday hours
+    discover: async () => [item("o/first#1", { paths: ["svc/a/x"] })],
+    discoverOne: async (ref) => (ref === "o/r#9" ? [item("o/r#9", { paths: ["elsewhere/x"] })] : []),
+  });
+  assert.deepEqual(p.dispatch.map((d) => d.item.id), ["o/r#9"], "the requested item, though it is in no lane and it is outside hours");
+  assert.ok(p.skipped.some((s) => s.id === "o/first#1" && s.reason === "outside hours"), "the rest still keep hours");
+});
+
+test("a request keeps the loop's checks: a settling item waits, and the request stays until it is acted on", async (t) => {
+  const root = loopTree(t, { quiet: "15m", request: ["echo", "{ref}"] });
+  addRequest(root, "example", "o/r#9", new Date("2026-01-05T11:59:00Z"));
+  const now = new Date("2026-01-05T12:00:00Z");
+  const fresh = item("o/r#9", { changed_at: "2026-01-05T11:58:00Z" });
+  const p = await tick(root, "example", { now, discover: async () => [], discoverOne: async () => [fresh] });
+  assert.equal(p.dispatch.length, 0);
+  assert.match(p.skipped.find((s) => s.id === "o/r#9").reason, /settling/);
+  assert.deepEqual(readRequests(root, "example", now).map((r) => r.ref), ["o/r#9"], "still pending");
+});
+
+test("a request is settled when its item is done or gone; a lapsed one is dropped", async (t) => {
+  const root = loopTree(t, { request: ["echo", "{ref}"], done: { file: "out/{id}.json" } });
+  const now = new Date("2026-01-05T12:00:00Z");
+  addRequest(root, "example", "o/r#gone", now);
+  addRequest(root, "example", "o/r#old", new Date("2026-01-03T12:00:00Z"));
+  await tick(root, "example", { now, discover: async () => [], discoverOne: async () => [] });
+  assert.deepEqual(readRequests(root, "example", now), [], "the closed item's request settled, the two-day-old one lapsed");
+});
+
+test("request must be a one-item command naming {ref}; `hud loop request` needs one", () => {
+  assert.ok(validateDef({ ...RAW, request: ["echo", "no-ref"] }, "example").errors.some((e) => e.includes("{ref}")));
+  assert.deepEqual(validateDef({ ...RAW, request: ["node", "x.mjs", "--pr", "{ref}"] }, "example").errors, []);
 });
