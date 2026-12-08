@@ -42,6 +42,13 @@ plus two optional keys:
   lines or in other words. A thread on the same path whose line falls inside
   the finding's `file_line` range is matched by script anyway; use this key
   for the matches only a reader can see.
+  Write `"raised_in": false` when a thread does sit on the finding's lines
+  but raises a different point (a nearby question, an earlier version of the
+  problem, the same code for another reason). The script matches threads by
+  line alone, so without this a new finding is filed under a thread that
+  never raised it and is never posted. A finding you dispositioned as
+  `confirmed` because no thread covers it gets `false` whenever such a thread
+  exists.
 Keep both kinds in the confirmed set; `postable.mjs` holds them back from
 the post and from the verdict.
 where `claims` are ids from `{{WORK}}/claims.jsonl` (readers' ids and

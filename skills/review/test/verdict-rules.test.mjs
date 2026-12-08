@@ -36,3 +36,17 @@ test('SKILL.md: phase 7 posts from postable.json and pending checks do not cap',
   assert.match(skill, /postable\.mjs/);
   assert.doesNotMatch(skill, /a check is failing or pending, or the checks probe is\s+UNAVAILABLE, so the verdict is capped/);
 });
+
+test('teach: an open already-raised blocker caps the verdict at COMMENT, and the TL;DR takes the "mostly good, but" shape', () => {
+  const t = prompt('teach.md');
+  assert.match(t, /Blocking whose thread is still open[\s\S]*?caps the verdict at COMMENT/);
+  assert.match(t, /"mostly good, but"[\s\S]*?what held[\s\S]*?who raised it[\s\S]*?route to approval/);
+});
+
+test('triage: raised_in false overrules a line-only thread match', () => {
+  assert.match(prompt('triage.md'), /"raised_in": false/);
+});
+
+test('SKILL.md: a COMMENT body keeps the "mostly good, but" shape', () => {
+  assert.match(skill, /"mostly good, but" shape/);
+});

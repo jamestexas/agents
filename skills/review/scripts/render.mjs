@@ -58,7 +58,8 @@ const reviewerMd = of('reviewer').length
 const raisedLine = (f) => {
   const r = f.raised ?? {};
   const where = r.url ? `[${r.where ?? 'thread'}](${r.url})` : `\`${r.where ?? '?'}\``;
-  return `${findingLine(f)} Raised in ${where}${r.answer ? `; answered: ${r.answer}` : '; no answer from the author yet'}.`;
+  const blocker = f.tag === 'Blocking' && r.open !== false ? ' Still open, so it keeps this PR from approval.' : '';
+  return `${findingLine(f)} Raised in ${where}${r.answer ? `; answered: ${r.answer}` : '; no answer from the author yet'}.${blocker}`;
 };
 const raisedMd = of('already-raised').length
   ? ['## Already raised in the PR', '', 'Add to the existing thread instead of repeating these.', '',
