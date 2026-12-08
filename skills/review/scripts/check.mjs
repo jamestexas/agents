@@ -34,7 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { splitCells } from './cells.mjs';
 import { fold } from './runstate.mjs';
-import { classifyRun, counts } from './postable.mjs';
+import { classifyRun, counts, openBlockers } from './postable.mjs';
 
 const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
@@ -177,7 +177,10 @@ gate('blocking', (fail, pass) => {
 // 3b. audience: findings held back from the post (reviewer-only, or already
 // raised in an existing thread; postable.mjs decides which) never decide the
 // verdict. A Blocking finding is never reviewer-only, and the verdict line may
-// not turn on a ledger row that only held-back findings rest on.
+// not turn on a ledger row that only held-back findings rest on. The one
+// exception is an already-raised Blocking finding whose thread is still open:
+// it is a blocker the PR still carries, so the verdict may not be APPROVE, and
+// it may name that finding's row.
 // Silent when nothing is held back, so a run without such findings reads as
 // it always did.
 const classified = classifyRun(run);
@@ -188,10 +191,15 @@ if (classified?.some((f) => f.disposition !== 'post')) {
       if (f.tag === 'Blocking' && f.disposition === 'reviewer') { bad = true; fail(`"${f.title}" is Blocking but reviewer-only; a finding that blocks is the author's to hear`); }
     }
     const verdictLine = (read('summary.md') ?? '').split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const open = openBlockers(classified);
+    if (/\bAPPROVE\b/.test(verdictLine)) {
+      for (const f of open) { bad = true; fail(`the verdict approves over "${f.title}", a Blocking finding still open in ${f.raised?.url ?? 'an existing thread'}; cap it at COMMENT and point at the thread`); }
+    }
     const afterRow = verdictLine.match(/\brows?\b(.*)$/i)?.[1] ?? '';
     const named = [...afterRow.matchAll(/\d+/g)].map((m) => Number(m[0]));
     for (const n of named) {
       const resting = classified.filter((f) => (f.rows || []).map(Number).includes(n));
+      if (resting.some((f) => open.includes(f))) continue;
       if (resting.length && resting.every((f) => f.disposition !== 'post')) { bad = true; fail(`the verdict turns on ledger row ${n}, which only reviewer-only or already-raised findings rest on`); }
     }
     if (!bad) pass(counts(classified));

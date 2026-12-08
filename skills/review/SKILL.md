@@ -747,7 +747,11 @@ writes `work/freshness.json`:
 Then refuse if `check.mjs` fails; stage the review body from `summary.md` +
 the `post` findings in `work/postable.json` (re-run
 `postable.mjs <run>` first; never the reviewer-only or already-raised ones) to
-`<run>/work/post.md`, apply the freshness caps and every
+`<run>/work/post.md`. A body for a COMMENT or REQUEST_CHANGES keeps the
+summary's "mostly good, but" shape: what held, then each thing that blocks
+approval with who raised it and the route to approval. An open blocker raised
+in someone else's thread is named there with its link and not repeated as an
+inline comment. Apply the freshness caps and every
 rule in the policy file (prefixes, per-author discuss-only,
 comment-not-approve cases), print it, and post with `gh pr review`. For the
 operator's own PRs, stop after staging. Append the review URL to the

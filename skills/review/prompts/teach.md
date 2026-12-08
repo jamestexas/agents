@@ -15,7 +15,12 @@ Write three files:
   `post`. A finding under `reviewer` (`audience: "reviewer"`: sibling-PR
   merge order or conflicting edits, which the authors sequence themselves)
   or under `already_raised` (an existing thread raises it) never decides the
-  verdict, and the verdict line never names its row. REQUEST_CHANGES if any
+  verdict, and the verdict line never names its row. One exception: an
+  `already_raised` finding tagged Blocking whose thread is still open
+  (`raised.open` is not false) is a blocker the PR still carries, whoever
+  raised it. It caps the verdict at COMMENT, not REQUEST_CHANGES (the ask is
+  already in its thread), and the verdict line names its row and links the
+  thread. REQUEST_CHANGES if any
   posted finding is Blocking. COMMENT if there is no Blocking but at least one
   posted Question whose answer could become Blocking for THIS PR (say which
   row). Otherwise APPROVE, with the posted Non-blocking items and Questions as
@@ -28,6 +33,13 @@ Write three files:
   pass. List them in the verdict line instead. A check that waits on a review
   (a codeowners or approval gate) doesn't count either way: it waits for the
   approval itself. Phase 7 re-checks this against the live PR before posting.
+  When the verdict is not APPROVE, the TL;DR takes the "mostly good, but"
+  shape: first what held (the load-bearing rows that settled clean, in a
+  clause, not a list), then each item that stands between the PR and an
+  approval, with who raised it (this review, or a link to the thread that
+  did) and the route to approval: the fix, or the answer that would settle
+  it. A reader should know from the TL;DR alone how close the PR is and
+  what one change gets it there.
   `**What to do next**` covers only the posted findings. After it, when
   `postable.json` holds any, add `**For you only**` (the reviewer-only
   findings, as an FYI for the operator's planning) and `**Already raised**`
