@@ -528,6 +528,20 @@ const alive = (pid) => {
   }
 };
 
+/**
+ * What a recorded pid is a pid on: this boot of this machine. A state restored
+ * onto a new machine, or read after a reboot, carries pids that name nothing
+ * there, or name some other process. The boot id tells them apart on Linux;
+ * elsewhere the host name is the best there is.
+ */
+export function machineId() {
+  try {
+    return `${os.hostname()}/${fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
+  } catch {
+    return os.hostname();
+  }
+}
+
 /** Children this process started, by item id, so a long `run` can hear them exit. */
 const children = new Map();
 
@@ -544,6 +558,7 @@ function settle(root, def, state, id, why) {
   }
   rec.finished = new Date().toISOString();
   delete rec.pid;
+  delete rec.machine;
   if (ok) {
     Object.assign(rec, { status: "done", reason: null, next_at: null });
     appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title });
@@ -561,12 +576,21 @@ function settle(root, def, state, id, why) {
   }
 }
 
-/** Running items whose process is gone (a restart, a crash) are settled from their done mark. */
-function reap(root, def, state) {
+/**
+ * Running items this process did not start are settled from their done mark
+ * once their process is gone (a restart, a crash). A pid recorded on another
+ * machine or boot is not looked up, and one still alive past the act's
+ * timeout is taken for a reused pid rather than waited on forever: the timer
+ * that would have stopped the act died with the process that set it.
+ */
+export function reap(root, def, state, { now = Date.now(), machine = machineId(), isAlive = alive } = {}) {
   for (const [id, rec] of Object.entries(state.items)) {
     if (rec.status !== "running" || children.has(id)) continue;
-    if (rec.pid && alive(rec.pid)) continue;
-    settle(root, def, state, id, "the act's process is gone");
+    let why = "the act's process is gone";
+    if (rec.machine && rec.machine !== machine) why = "the act ran on another machine or before a reboot";
+    else if (rec.started && now - Date.parse(rec.started) > def.act.timeout) why = `the act outlived its ${def.act.timeout / MIN}m timeout`;
+    else if (rec.pid && isAlive(rec.pid)) continue;
+    settle(root, def, state, id, why);
   }
 }
 
@@ -590,6 +614,7 @@ function dispatchOne(root, def, state, { item, lane }, onExit) {
     status: "running",
     session,
     pid: child.pid,
+    machine: machineId(),
     started: new Date().toISOString(),
     finished: null,
     reason: null,
