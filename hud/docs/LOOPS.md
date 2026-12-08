@@ -241,6 +241,7 @@ request that sorts past the first page is still found.
 node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
                                       [--team org/slug ...] [--group org/slug ...]
                                       [--skip-reviewed-at-head] [--bot-max-lines N]
+                                      [--ci] [--review-gated <regex>]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -256,6 +257,12 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
 - **hold**: one another person reviewed at its current head while a review
   request to you, or to a `--team org/slug` you named, is still pending. It
   wants your call, often a quick approval, not another full review.
+  With `--ci`, also held while the head's checks are failing or still
+  running: a red pull request is the author's to fix first, and one whose
+  checks still run is likely to be pushed to again. The hold lifts on the
+  first pass after the checks go green. Checks that wait on a review (a
+  codeowners or approval gate, or the names `--review-gated` matches) don't
+  count. **checks** carries the head's rollup state.
 - **skip**: drafts, your own pull requests, one you already reviewed at its
   current head, and optionally one another person
   already reviewed at its current head when nothing waits on you, or a bot's

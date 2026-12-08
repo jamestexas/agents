@@ -4,6 +4,7 @@
 //
 //   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
 //                       [--team org/slug] [--group org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
+//                       [--ci] [--review-gated <regex>]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -28,6 +29,14 @@
 // Held, not skipped: one another person reviewed at its head while a review
 // request to you, or to a --team you named, is still pending. That wants your
 // call (often a quick approval), not another full review.
+//
+// With --ci, also held while the head's checks are failing or still running.
+// A red pull request is the author's to fix first, and a review of it can only
+// end in "fix CI"; one whose checks still run is likely to be pushed to again.
+// Either way the review would be of the wrong commit or say less than it
+// could, so it waits for green and the hold lifts on the next pass. A check
+// that waits on a review (a codeowners or approval gate; --review-gated sets
+// which names) does not count: it waits on the review itself.
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
@@ -40,7 +49,7 @@ const PR_FIELDS = `
       author { login __typename }
       repository { nameWithOwner }
       files(first: 100) { nodes { path } }
-      commits(last: 1) { nodes { commit { committedDate } } }
+      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
       reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
       reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
@@ -71,9 +80,47 @@ const ONE = `query($owner: String!, $name: String!, $number: Int!) {
 
 const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
 
+/** Every check on a pull request's head, asked for only when its rollup is not green. */
+const CHECKS = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit {
+    statusCheckRollup { contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name status conclusion }
+      ... on StatusContext { context state }
+    } } }
+  } } } } }
+}`;
+
+/** Checks that wait on a review: they turn green when the approval lands, so they never hold one. */
+export const REVIEW_GATED = /codeowners|review[- ]?gate|approval|approved/i;
+
+const FAILED = new Set(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
+const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+
+/**
+ * Why a head's checks hold its review, or null when they do not: failing
+ * checks first (the author's to fix), then running ones. Pure.
+ */
+export function ciHold(contexts, reviewGated = REVIEW_GATED) {
+  const failing = [];
+  let running = 0;
+  for (const c of contexts ?? []) {
+    const name = c.name ?? c.context ?? "";
+    if (reviewGated.test(name)) continue;
+    const done = c.__typename === "StatusContext" ? !["PENDING", "EXPECTED"].includes(c.state) : c.status === "COMPLETED";
+    const result = c.__typename === "StatusContext" ? c.state : c.conclusion;
+    if (!done) running += 1;
+    else if (FAILED.has(result)) failing.push(name);
+    else if (!PASSED.has(result)) running += 1;
+  }
+  if (failing.length) return `checks failing: ${failing.slice(0, 3).join(", ")}${failing.length > 3 ? ` and ${failing.length - 3} more` : ""}; reviewed once green`;
+  if (running) return `${running} check${running === 1 ? "" : "s"} still running; reviewed once green`;
+  return null;
+}
+
 export function parseArgs(argv) {
   const queries = [];
-  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [] };
+  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [], ci: false, reviewGated: REVIEW_GATED };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
@@ -96,6 +143,8 @@ export function parseArgs(argv) {
       opts.teams.push(t.toLowerCase());
     }
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
+    else if (a === "--ci") opts.ci = true;
+    else if (a === "--review-gated") opts.reviewGated = new RegExp(argv[++i], "i");
     else throw new Error(`unknown argument ${a}`);
   }
   if (!queries.length || queries.some((q) => !q.q && !q.pr)) throw new Error("give at least one --query or --pr");
@@ -133,6 +182,7 @@ export function toItem(pr, me, weight, opts) {
     weight,
     waiting_since: lastMine ?? pr.createdAt,
     changed_at: pr.commits?.nodes?.[0]?.commit?.committedDate ?? null,
+    checks: pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
     groups: Object.entries(opts.members ?? {})
       .filter(([, logins]) => logins.includes(author))
       .map(([g]) => g),
@@ -242,6 +292,27 @@ function gh({ q, pr }) {
   });
 }
 
+/** The checks on a pull request's head, through `gh`. */
+async function headChecks(item) {
+  const [owner, name] = item.repo.split("/");
+  const data = await graphql(["api", "graphql", "-f", `query=${CHECKS}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${item.number}`]);
+  return data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
+}
+
+/**
+ * With --ci, holds each item the loop could act on whose head is not green.
+ * Only those are asked about, so a green, skipped or held item costs nothing.
+ */
+export async function holdForCi(items, opts, checks = headChecks) {
+  if (!opts.ci) return items;
+  for (const item of items) {
+    if (item.skip || item.hold || !item.checks || item.checks === "SUCCESS") continue;
+    const why = ciHold(await checks(item), opts.reviewGated);
+    if (why) item.hold = why;
+  }
+  return items;
+}
+
 /** A GitHub team's members' logins, through `gh`. */
 function teamMembers(group) {
   const [org, slug] = group.split("/");
@@ -253,14 +324,14 @@ function teamMembers(group) {
   });
 }
 
-export async function main(argv, { search = gh, members = teamMembers } = {}) {
+export async function main(argv, { search = gh, members = teamMembers, checks = headChecks } = {}) {
   const { queries, opts } = parseArgs(argv);
   // Each --group resolved once per pass, so an item can say which groups its author is in.
   opts.members = {};
   for (const g of opts.groups) opts.members[g] = await members(g);
   const results = [];
   for (const query of queries) results.push({ data: await search(query), weight: query.weight });
-  process.stdout.write(JSON.stringify(merge(results, opts)) + "\n");
+  process.stdout.write(JSON.stringify(await holdForCi(merge(results, opts), opts, checks)) + "\n");
   return 0;
 }
 
