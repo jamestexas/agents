@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { BACKOFF_BASE, emptyState, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
-import { merge, parseArgs, toItem } from "../loops/github-prs.mjs";
+import { MAX_RESULTS, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
 // A Wednesday, 10:00 local.
@@ -518,6 +518,30 @@ test("--group tags each item with the named teams its author is in", async () =>
   }
   const items = JSON.parse(out.join(""));
   assert.deepEqual(items.map((i) => [i.id, i.groups]), [["o/r#9", ["org/owners"]], ["o/r#10", []]]);
+});
+
+test("a search reads every page, not just the first 50, up to a ceiling", async () => {
+  const pages = { null: { n: [1, 2], next: "c1" }, c1: { n: [3], next: "c2" }, c2: { n: [4], next: null } };
+  const asked = [];
+  const out = await searchAll("q", {
+    page: async (after) => {
+      asked.push(after);
+      const p = pages[after];
+      return { viewer: { login: "me" }, search: { nodes: p.n.map((number) => ({ number })), pageInfo: { hasNextPage: !!p.next, endCursor: p.next } } };
+    },
+  });
+  assert.deepEqual(asked, [null, "c1", "c2"]);
+  assert.deepEqual(out.search.nodes.map((x) => x.number), [1, 2, 3, 4]);
+  assert.equal(out.viewer.login, "me");
+  let calls = 0;
+  const capped = await searchAll("q", {
+    page: async () => {
+      calls++;
+      return { search: { nodes: Array.from({ length: 50 }, (_, i) => ({ number: i })), pageInfo: { hasNextPage: true, endCursor: "x" } } };
+    },
+  });
+  assert.equal(capped.search.nodes.length, MAX_RESULTS, "stops at the ceiling");
+  assert.equal(calls, MAX_RESULTS / 50, "the ceiling counts results, not pages");
 });
 
 test("results from several queries merge by id and keep the heaviest weight", () => {
