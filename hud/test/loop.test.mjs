@@ -354,6 +354,22 @@ test("a pass saves what it settled before discovering, so a slow or failed disco
   assert.equal(s.items.gone.reason, "the act's process is gone");
 });
 
+test("the loop's vars fill the act, and a lane's vars override them for its items", async (t) => {
+  const write = "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({gen:process.argv[2],mode:process.argv[3]}))";
+  const root = loopTree(t, {
+    vars: { mode: "--default" },
+    lanes: [{ name: "deep", vars: { mode: "--deep" }, match: { repos: ["o/deep"] } }],
+    caps: { per_day: 10, concurrent: 5, attempts: 2 },
+    act: { cmd: ["node", "-e", write, "{number}", "{generation}", "{mode}"], timeout: "1m" },
+  });
+  await tickAndSettle(root, [item("o/deep#1", { number: 1, repo: "o/deep" }), item("o/r#2", { number: 2, repo: "o/r" })]);
+  const mode = (n) => JSON.parse(fs.readFileSync(path.join(root, `out/${n}.json`), "utf8")).mode;
+  assert.equal(mode(1), "--deep", "the lane's value");
+  assert.equal(mode(2), "--default", "the loop's default");
+  assert.ok(validateDef({ ...RAW, vars: { mode: 1 } }, "example").errors.some((e) => e.includes("vars must map")));
+  assert.ok(validateDef({ ...RAW, lanes: [{ name: "x", vars: [] }] }, "example").errors.some((e) => e.includes("lanes[0].vars")));
+});
+
 test("--dry-run writes nothing and starts nothing", async (t) => {
   const root = loopTree(t);
   const p = await tick(root, "example", { dryRun: true, discover: async () => [item("a", { number: 1 })] });
