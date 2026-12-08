@@ -1,0 +1,219 @@
+#!/usr/bin/env node
+// post.mjs — phase 7's mechanics, with no model in them. A run's review
+// reaches the PR only through here, so every rule about what may be posted
+// lives in one place and the writer of the body never holds the credential.
+//
+//   post.mjs <run> stage          check the run, build the exact payload,
+//                                 write work/post.payload.json, print it
+//   post.mjs <run> send <head>    post the staged payload, if the live PR is
+//                                 still open at <head>; record it in state.json
+//
+// What the model still writes is the body, work/post.md: the summary's
+// TL;DR, verdict and next steps in the policy's shape, with any new activity
+// on the PR already weighed. Everything here is a check on it, not a
+// judgement of it.
+//
+// stage refuses, naming every reason, when:
+//   - the run has not rendered, or was a --fast first look (PRELIMINARY);
+//   - the run was already posted;
+//   - check.mjs fails;
+//   - work/freshness.json is missing, or says the PR closed or the head moved;
+//   - there is no posting policy, or the PR's author is discuss-only in it;
+//   - work/post.md is missing or empty.
+// The event is the run's verdict, capped at COMMENT when freshness saw a
+// failed check. Each posted finding becomes an inline comment on its first
+// line when that line is in the diff, and a bullet in the body otherwise:
+// GitHub refuses a review whose comment sits off the diff.
+//
+// send refuses unless the staged payload is for <head>, the live PR is open
+// at <head>, the run is not posted yet, and the PR is not the operator's own
+// (stage only, by policy). The head is an argument on purpose: whoever asks
+// to post names the commit they read, and nothing else gets posted.
+//
+// The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
+// the rules a script can check; the prose below it is for the model:
+//
+//   ---
+//   prefix: "🤖 "                # start of every posted body and comment
+//   discuss_only: [someone*]     # authors never posted to (globs)
+//   own: stage                   # the operator's own PRs: stage, never send
+//   ---
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { classify, lineRange } from './postable.mjs';
+
+const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
+const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
+const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { return undefined; } };
+
+/** The policy's checkable rules from its frontmatter; null when there is no policy. */
+export function parsePolicy(text) {
+  if (typeof text !== 'string') return null;
+  const policy = { prefix: '', discuss_only: [], own: 'stage' };
+  const fm = text.match(/^---\n([\s\S]*?)\n---/);
+  if (!fm) return policy;
+  for (const line of fm[1].split('\n')) {
+    const m = line.match(/^(\w+):\s*(.*?)\s*(#.*)?$/);
+    if (!m) continue;
+    const [, key, raw] = m;
+    const unquote = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
+    if (key === 'discuss_only') policy.discuss_only = raw.replace(/^\[|\]$/g, '').split(',').map(unquote).filter(Boolean);
+    else if (key === 'prefix') policy.prefix = unquote(raw);
+    else if (key === 'own') policy.own = unquote(raw);
+  }
+  return policy;
+}
+
+const glob = (pattern, s) => new RegExp(`^${pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\?/g, '.')}$`, 'i').test(s);
+
+/** Right-side line numbers each file's hunks cover, from a unified diff. */
+export function diffLines(patch) {
+  const out = new Map();
+  let file = null;
+  let line = 0;
+  for (const l of String(patch ?? '').split('\n')) {
+    if (l.startsWith('+++ ')) {
+      file = l.startsWith('+++ b/') ? l.slice(6) : null;
+      if (file && !out.has(file)) out.set(file, new Set());
+      continue;
+    }
+    const h = l.match(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
+    if (h) { line = Number(h[1]); continue; }
+    if (!file || !line) continue;
+    if (l.startsWith('-')) continue;
+    if (l.startsWith('+') || l.startsWith(' ')) { out.get(file).add(line); line += 1; }
+  }
+  return out;
+}
+
+const withPrefix = (prefix, s) => (prefix && !s.startsWith(prefix) ? `${prefix}${s}` : s);
+const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUEST_CHANGES' };
+
+/**
+ * The payload for a run, or the reasons it may not be posted.
+ * @returns {{ok: true, payload: object} | {ok: false, reasons: string[]}}
+ */
+export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck } = {}) {
+  const reasons = [];
+  const s = readJSON(path.join(run, 'state.json')) ?? {};
+  if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
+  if (s.verdict === 'PRELIMINARY' || s.mode === 'fast') reasons.push('a --fast first look (PRELIMINARY) is never posted');
+  if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
+  if (!runCheck(run)) reasons.push('check.mjs fails; fix the run before posting');
+
+  const fresh = readJSON(path.join(run, 'work', 'freshness.json'));
+  if (!fresh) reasons.push('no work/freshness.json; run freshness.mjs against a recheck first');
+  else {
+    if (!fresh.state?.open) reasons.push(`the PR is ${String(fresh.state?.value ?? 'not open').toLowerCase()}`);
+    if (fresh.head?.moved) reasons.push(`the head moved since the review (${fresh.head.then} -> ${fresh.head.now}); re-review`);
+  }
+
+  const policy = parsePolicy(readText(path.join(root, 'review-policy.md')));
+  const context = readJSON(path.join(run, 'evidence', 'pr', 'context.json'));
+  const author = context?.pr?.author ?? null;
+  const own = Boolean(author && s.viewer && author === s.viewer);
+  if (!policy) reasons.push(`no posting policy at ${path.join(root, 'review-policy.md')}; nothing is posted without one`);
+  else if (author && policy.discuss_only.some((p) => glob(p, author))) reasons.push(`${author} is discuss-only in the policy: present the review, never post it`);
+
+  const body = readText(path.join(run, 'work', 'post.md'))?.trim();
+  if (!body) reasons.push('no work/post.md: the body is written before staging');
+
+  const verdict = EVENTS[s.verdict];
+  if (!verdict && s.verdict !== 'PRELIMINARY') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
+  if (reasons.length) return { ok: false, reasons };
+
+  const event = fresh.verdict_cap === 'COMMENT' && verdict === 'APPROVE' ? 'COMMENT' : verdict;
+  const lines = diffLines(readText(path.join(run, 'evidence', 'git', 'diff.patch')));
+  const texts = readJSON(path.join(run, 'work', 'post.comments.json')) ?? {};
+  const findings = readJSON(path.join(run, 'work', 'findings.json'));
+  const posted = Array.isArray(findings) ? classify(findings, context).filter((f) => f.disposition === 'post') : [];
+  const comments = [];
+  const offDiff = [];
+  for (const f of posted) {
+    const text = typeof texts[f.title] === 'string' ? texts[f.title] : `**${f.tag}:** ${f.title}\n\n${String(f.blast ?? '').trim()}`;
+    const r = lineRange(f.file_line);
+    if (r && lines.get(r.path)?.has(r.to) && lines.get(r.path)?.has(r.from)) {
+      comments.push({ path: r.path, ...(r.from !== r.to ? { start_line: r.from, start_side: 'RIGHT' } : {}), line: r.to, side: 'RIGHT', body: withPrefix(policy.prefix, text) });
+    } else {
+      offDiff.push(`- **${f.tag}** (\`${f.file_line ?? '?'}\`): ${f.title}`);
+    }
+  }
+  const fullBody = withPrefix(policy.prefix, [body, ...(offDiff.length ? ['', ...offDiff] : [])].join('\n'));
+  return {
+    ok: true,
+    payload: {
+      repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
+      event, capped: event !== verdict ? `${verdict} capped at COMMENT: a check failed` : null,
+      body: fullBody, comments,
+    },
+  };
+}
+
+function defaultCheck(run) {
+  return spawnSync('node', [path.join(here, 'check.mjs'), run], { encoding: 'utf8' }).status === 0;
+}
+
+function gh(args, input) {
+  const r = spawnSync('gh', args, { encoding: 'utf8', input, timeout: 60000 });
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+}
+
+/** Posts a staged payload if the live PR is still open at head. */
+export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
+  const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
+  const s = readJSON(path.join(run, 'state.json')) ?? {};
+  const reasons = [];
+  if (!payload) return { ok: false, reasons: ['nothing staged: run `post.mjs <run> stage` first'] };
+  if (!head || head !== payload.head) reasons.push(`the staged review is for ${payload.head}, not ${head || '(no head given)'}`);
+  if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
+  if (payload.stage_only) reasons.push('the operator\'s own PR: staged, not posted');
+  if (reasons.length) return { ok: false, reasons };
+  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid']);
+  const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
+  if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
+  if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
+  if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
+  if (reasons.length) return { ok: false, reasons };
+  const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };
+  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(review));
+  const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
+  if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`] };
+  record(run, out.html_url, out.state);
+  return { ok: true, url: out.html_url, state: out.state };
+}
+
+const readJSONText = (t) => { try { return JSON.parse(t); } catch { return undefined; } };
+
+function defaultRecord(run, url, state) {
+  spawnSync('node', [path.join(here, 'state.mjs'), run, 'posted', `url=${url}`, `state=${state}`], { stdio: 'inherit' });
+}
+
+function main(argv) {
+  const [run, verb, head] = argv;
+  if (!run || !['stage', 'send'].includes(verb)) {
+    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head>');
+    return 2;
+  }
+  const r = verb === 'stage' ? stage(run) : send(run, head);
+  if (!r.ok) {
+    for (const why of r.reasons) console.error(`refused: ${why}`);
+    return 1;
+  }
+  if (verb === 'stage') {
+    fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), `${JSON.stringify(r.payload, null, 2)}\n`);
+    const p = r.payload;
+    console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
+    console.log('---');
+    console.log(p.body);
+    for (const c of p.comments) console.log(`--- ${c.path}:${c.start_line ? `${c.start_line}-` : ''}${c.line}\n${c.body}`);
+    return 0;
+  }
+  console.log(`posted ${r.state}: ${r.url}`);
+  return 0;
+}
+
+const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));
