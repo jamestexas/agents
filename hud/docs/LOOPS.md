@@ -76,7 +76,8 @@ A loop is content, so it lives in the tree beside everything else:
 | `caps.per_item_per_day` | optional: fresh generations one item may start per day; a retry of a failed act does not count | no limit |
 | `caps.concurrent` | acts running at once | 2 |
 | `caps.attempts` | tries per generation before the item is deadlettered | 2 |
-| `lanes` | priority order: an item ranks in the first lane it matches | none |
+| `lanes` | priority order: an item ranks in the first lane it matches. A lane's `vars` override the loop's for its items | none |
+| `vars` | template values for the act, as strings (`{"mode": "--default"}`); a lane may override them | none |
 | `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |
 | `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
@@ -86,10 +87,13 @@ A loop is content, so it lives in the tree beside everything else:
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
 
-Placeholders like `{url}` are filled from the item's own string and number
-fields, plus `{session}` (a fresh UUID per act), `{lane}`, `{root}` and
-`{machinery}` (this directory, for the bundled adapters). A placeholder with no
-value refuses the act rather than running a half-built command.
+Placeholders like `{url}` are filled from, last one winning: the item's own
+string and number fields, the loop's `vars`, its lane's `vars`, and then
+`{session}` (a fresh UUID per act), `{lane}`, `{root}` and `{machinery}` (this
+directory, for the bundled adapters). A placeholder with no value refuses the
+act rather than running a half-built command. So one lane can run its acts
+differently, `{"vars": {"mode": "--deep"}}` against a loop-wide
+`{"vars": {"mode": "--default"}}` and an act of `[..., "/review {url} {mode}"]`.
 
 ### Items
 

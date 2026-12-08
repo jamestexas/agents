@@ -82,6 +82,7 @@ export function validateDef(raw, name) {
   if (caps.per_item_per_day !== null && (!Number.isInteger(caps.per_item_per_day) || caps.per_item_per_day < 1)) {
     errors.push("caps.per_item_per_day must be a whole number of at least 1, or left out for no limit");
   }
+  if (d.vars !== undefined && !(isObject(d.vars) && Object.values(d.vars).every((v) => typeof v === "string"))) errors.push("vars must map names to strings");
   const other = d.other ?? "act";
   if (!["act", "hold"].includes(other)) errors.push(`other must be "act" or "hold", not ${JSON.stringify(d.other)}`);
   const quiet = d.quiet === undefined ? 0 : parseDuration(d.quiet);
@@ -114,8 +115,9 @@ export function validateDef(raw, name) {
     for (const k of ["paths", "tickets", "repos", "authors", "groups"]) {
       if (match[k] !== undefined && !strList(match[k])) errors.push(`lanes[${i}].match.${k} must be a list of strings`);
     }
+    if (l.vars !== undefined && !(isObject(l.vars) && Object.values(l.vars).every((v) => typeof v === "string"))) errors.push(`lanes[${i}].vars must map names to strings`);
     if (l.name === OTHER) errors.push(`lanes[${i}] cannot be named "${OTHER}": that is where items matching no lane go`);
-    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [], authors: match.authors ?? [], groups: match.groups ?? [] } });
+    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [], authors: match.authors ?? [], groups: match.groups ?? [] }, vars: l.vars ?? {} });
   }
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
@@ -137,6 +139,7 @@ export function validateDef(raw, name) {
       every,
       quiet,
       other,
+      vars: isObject(d.vars) ? d.vars : {},
       hours,
       caps,
       lanes,
@@ -569,7 +572,10 @@ function reap(root, def, state) {
 
 function dispatchOne(root, def, state, { item, lane }, onExit) {
   const session = crypto.randomUUID();
-  const vars = varsFor(item, { session, lane, root });
+  // Template values, last wins: the item's own fields, the loop's vars, the
+  // lane's vars, then the act's session, lane and root.
+  const laneVars = def.lanes.find((l) => l.name === lane)?.vars ?? {};
+  const vars = varsFor(item, { ...def.vars, ...laneVars, session, lane, root });
   const argv = def.act.cmd.map((a) => fill(a, vars));
   const env = { ...process.env, HUD_ROOT: root };
   for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
