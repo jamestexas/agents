@@ -196,6 +196,12 @@ if [ "$MODE" = pr ]; then
     probe core pr-context --needs gh -- "$PR_CONTEXT" --pr "$REPO#$PR" --similar 3
     if [ "$(status_of core/pr-context)" = RAN ]; then cp "$OUTDIR/probes/core/pr-context.out" "$OUTDIR/pr/context.json"; fi
     probe core pr-checks  --needs gh -- gh pr checks "$PR" --repo "$REPO" --json name,state,link,workflow
+    # Each check run's own summary, one JSON object per line. Some CI reports
+    # many checks inside one run's summary (a table of sub-checks, the failed
+    # instance, the error), which pr-checks never shows: without this a
+    # sub-check that passed reads as "no result at this head".
+    probe core check-summaries --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
+        --jq '.check_runs[] | select((.output.summary // "") != "") | {name, status, conclusion, summary: (.output.summary[0:20000])}'
 else
     [ -n "$BASE" ] && [ -n "$HEAD" ] || die "--path needs --base and --head"
     BASE_LABEL="$BASE"
