@@ -198,6 +198,29 @@ the loop, not the acts it started. An act in flight runs to the end; the next
 start finds its process alive, waits for it, and settles it from its done
 mark. So restarting to pick up a change never throws away work in flight.
 
+## Asking for one item by hand
+
+```sh
+hud loop request reviews owner/repo#123
+```
+
+A request goes through the loop's own path instead of a run started beside
+it: the same quiet period, holds, caps, act, done mark and events. The loop
+finds the item with its `request` command, a one-item version of `discover`
+that names `{ref}`:
+
+```json
+"request": ["node", "{machinery}/loops/github-prs.mjs", "--pr", "{ref}", "--ci"]
+```
+
+A requested item is planned ahead of the rest, and is acted on outside
+hours and outside every lane (`other: hold` does not hold it), since a
+person asked. It still waits out a recent push (`quiet`) and anything
+discover holds it for (checks running, say). The running loop wakes within
+seconds of a request instead of at its next interval. A request is settled
+once its item is dispatched, done, skipped or no longer found, and lapses
+after a day.
+
 ## State and events
 
 Beside the definition, in the tree, so they sync with it:

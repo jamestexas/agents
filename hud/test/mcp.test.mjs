@@ -77,3 +77,16 @@ test("JSON-RPC: initialize, tools/list, tools/call, unknown method, notification
   assert.equal(handle({ jsonrpc: "2.0", id: 4, method: "nope" }).error.code, -32601);
   assert.equal(handle({ jsonrpc: "2.0", method: "notifications/initialized" }), null);
 });
+
+test("review_request queues the PR on the one loop that takes requests, and refuses otherwise", () => {
+  const root = tree();
+  const def = (request) => JSON.stringify({ schema: "hud.loop/1", title: "t", every: "20m", caps: { per_day: 1, concurrent: 1, attempts: 1 }, lanes: [], discover: ["true"], ...(request ? { request } : {}), act: { cmd: ["true"] }, done: { file: "x" } });
+  fs.mkdirSync(path.join(root, "loops"));
+  fs.writeFileSync(path.join(root, "loops/plain.json"), def(null));
+  assert.match(call("review_request", { pr: "o/r#7" }, { root }).text, /no single loop takes requests/);
+  fs.writeFileSync(path.join(root, "loops/reviews.json"), def(["node", "x.mjs", "--pr", "{ref}"]));
+  const r = call("review_request", { pr: "o/r#7" }, { root });
+  assert.equal(r.isError, false, r.text);
+  assert.match(fs.readFileSync(path.join(root, "loops/reviews/requests.jsonl"), "utf8"), /"ref":"o\/r#7"/);
+  assert.match(call("review_request", { pr: "o/r#7", loop: "plain" }, { root }).text, /does not take requests/);
+});

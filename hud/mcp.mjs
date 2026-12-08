@@ -9,6 +9,11 @@
 //   review_post    { pr: "owner/repo#N", head: "<full sha>" }
 //       posts what review_preview staged, only for that head and only if the
 //       PR is still open at it (post.mjs send)
+//   review_request { pr: "owner/repo#N", loop?: "<name>" }
+//       asks a loop to review the PR, through the loop's own checks (quiet,
+//       CI, caps, done marks) rather than a run started outside it
+//       (`hud loop request`); with no loop named, the one loop that takes
+//       requests
 //
 // Nothing here writes a review body or chooses a verdict: both come from the
 // review's run in the HUD (work/post.md, state.json), so a caller steered by
@@ -22,6 +27,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { addRequest, listLoops, loadDef } from './loop.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const SCRIPTS = path.resolve(here, '..', 'skills', 'review', 'scripts');
@@ -66,11 +72,29 @@ export const TOOLS = [
     description: 'Post the review that review_preview staged for this pull request, only if the PR is still open at the given head. Pass the full head sha shown by review_preview.',
     inputSchema: { type: 'object', properties: { pr: { type: 'string' }, head: { type: 'string', description: 'full 40-character head sha' } }, required: ['pr', 'head'] },
   },
+  {
+    name: 'review_request',
+    description: "Ask a review loop to review this pull request now, through the loop's own path: it waits out recent pushes and running checks, respects the loop's caps, and skips a head already reviewed. Returns at once; the review lands in the HUD.",
+    inputSchema: { type: 'object', properties: { pr: { type: 'string' }, loop: { type: 'string', description: 'loop name; default: the one loop that takes requests' } }, required: ['pr'] },
+  },
 ];
+
+/** The loop a request goes to: the named one, or the only loop with a `request` command. */
+export function requestLoop(root, name) {
+  const takes = listLoops(root).filter((n) => loadDef(root, n).def?.request);
+  if (name) return takes.includes(name) ? name : null;
+  return takes.length === 1 ? takes[0] : null;
+}
 
 /** Runs one tool call; returns { text, isError }. Pure apart from the scripts it runs. */
 export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh } = {}) {
   if (!REF.test(args?.pr ?? '')) return { text: 'pr must look like owner/repo#N', isError: true };
+  if (name === 'review_request') {
+    const loop = requestLoop(root, args.loop);
+    if (!loop) return { text: args.loop ? `loop ${args.loop} does not take requests (no "request" command)` : 'no single loop takes requests; name one', isError: true };
+    addRequest(root, loop, args.pr);
+    return { text: `requested ${args.pr} on ${loop}. It goes through the loop's own checks; follow it with \`hud loop status ${loop}\`.`, isError: false };
+  }
   const found = findRun(root, args.pr);
   if (!found) return { text: `no review of ${args.pr} in ${root}; run /review first`, isError: true };
   const env = { ...process.env, HUD_ROOT: root };

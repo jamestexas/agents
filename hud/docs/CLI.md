@@ -554,6 +554,9 @@ a session a person supervises:
   returns exactly what would be posted, or why it may not be.
 - `review_post {pr, head}` posts what was staged, only if the PR is still
   open at `head`.
+- `review_request {pr, loop?}` asks a review loop to review the PR now, the
+  same as `hud loop request`: through the loop's own checks, not a run
+  started beside it.
 
 Neither tool writes a body or picks a verdict. Both come from the review's
 run in the tree, so a caller can only publish a review that already exists,
