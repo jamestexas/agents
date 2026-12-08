@@ -229,7 +229,10 @@ skipped items.
 ### `loops/github-prs.mjs`
 
 Open pull requests from GitHub searches (`--query`) or named one by one
-(`--pr`, found while it is open), through `gh`.
+(`--pr`, found while it is open), through `gh`. A search is read page by page,
+20 at a time so GitHub does not time out, up to 300 results per query; a page
+GitHub answers with a 502, 503 or 504 is retried twice. So an older pull
+request that sorts past the first page is still found.
 
 ```
 node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]

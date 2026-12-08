@@ -46,10 +46,23 @@ const PR_FIELDS = `
       comments(last: 50) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }`;
 
-const QUERY = `query($q: String!) {
+/**
+ * Results per page. Each result carries its files, reviews, comments and
+ * thread comments, so a page of 50 makes GitHub time out (504) on a busy
+ * search; 20 answers in a few seconds.
+ */
+const PAGE = 20;
+
+const QUERY = `query($q: String!, $after: String) {
   viewer { login }
-  search(query: $q, type: ISSUE, first: 50) { nodes { ... on PullRequest { ${PR_FIELDS} } } }
+  search(query: $q, type: ISSUE, first: ${PAGE}, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest { ${PR_FIELDS} } }
+  }
 }`;
+
+/** Search results read per query, at most: pages of 50 until there are no more or this many. */
+export const MAX_RESULTS = 300;
 
 const ONE = `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
@@ -163,13 +176,56 @@ export function merge(results, opts) {
   return [...byId.values()];
 }
 
+/** One GraphQL call, retried twice on GitHub's own 502/503/504, a few seconds apart. */
+async function graphql(args, tries = 3) {
+  for (let i = 1; ; i++) {
+    try {
+      return await graphqlOnce(args);
+    } catch (e) {
+      if (i >= tries || !/HTTP 50[234]/.test(e.message)) throw e;
+      await new Promise((r) => setTimeout(r, 3000 * i));
+    }
+  }
+}
+
+function graphqlOnce(args) {
+  return new Promise((resolve, reject) => {
+    execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
+      try {
+        resolve(JSON.parse(stdout).data);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
+/**
+ * Every page of a search, up to MAX_RESULTS: a search answers a page at a time,
+ * and an older pull request that sorts past the first page is still waiting.
+ */
+export async function searchAll(q, { page = (after) => graphql(["api", "graphql", "-f", `query=${QUERY}`, "-f", `q=${q}`, ...(after ? ["-f", `after=${after}`] : [])]) } = {}) {
+  let viewer = null;
+  const nodes = [];
+  let after = null;
+  do {
+    const data = await page(after);
+    viewer = data?.viewer ?? viewer;
+    nodes.push(...(data?.search?.nodes ?? []));
+    const info = data?.search?.pageInfo;
+    after = info?.hasNextPage ? info.endCursor : null;
+  } while (after && nodes.length < MAX_RESULTS);
+  return { viewer, search: { nodes } };
+}
+
 /** One search, or one named pull request, as { viewer, search: { nodes } }. */
 function gh({ q, pr }) {
   let args;
   if (pr) {
     const [, owner, name, number] = PR_REF.exec(pr);
     args = ["api", "graphql", "-f", `query=${ONE}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
-  } else args = ["api", "graphql", "-f", `query=${QUERY}`, "-f", `q=${q}`];
+  } else return searchAll(q);
   return new Promise((resolve, reject) => {
     execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
