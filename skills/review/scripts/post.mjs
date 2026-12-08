@@ -21,13 +21,16 @@
 //   - there is no posting policy, or the PR's author is discuss-only in it;
 //   - work/post.md is missing or empty.
 // The event is the run's verdict, capped at COMMENT when freshness saw a
-// failed check. Each posted finding becomes an inline comment on its first
+// failed check, unless the policy says `failed_checks: cap_if_automerge` and
+// auto-merge is off on the PR: then nothing merges on the approval alone, the
+// approval stands, and the body names the failing checks. Each posted finding becomes an inline comment on its first
 // line when that line is in the diff, and a bullet in the body otherwise:
 // GitHub refuses a review whose comment sits off the diff.
 //
 // send refuses unless the staged payload is for <head>, the live PR is open
 // at <head>, the run is not posted yet, and the PR is not the operator's own
-// (stage only, by policy). The head is an argument on purpose: whoever asks
+// (stage only, by policy), and, for an approval staged over failing checks,
+// unless auto-merge is still off. The head is an argument on purpose: whoever asks
 // to post names the commit they read, and nothing else gets posted.
 //
 // The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
@@ -37,6 +40,10 @@
 //   prefix: "🤖 "                # start of every posted body and comment
 //   discuss_only: [someone*]     # authors never posted to (globs)
 //   own: stage                   # the operator's own PRs: stage, never send
+//   failed_checks: cap           # cap: a failed check caps APPROVE at COMMENT
+//                                # cap_if_automerge: only while auto-merge is
+//                                # on (or unknown); otherwise approve and name
+//                                # the failing checks in the body
 //   ---
 import fs from 'node:fs';
 import os from 'node:os';
@@ -52,7 +59,7 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage' };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap' };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
@@ -63,7 +70,9 @@ export function parsePolicy(text) {
     if (key === 'discuss_only') policy.discuss_only = raw.replace(/^\[|\]$/g, '').split(',').map(unquote).filter(Boolean);
     else if (key === 'prefix') policy.prefix = unquote(raw);
     else if (key === 'own') policy.own = unquote(raw);
+    else if (key === 'failed_checks') policy.failed_checks = unquote(raw);
   }
+  if (!FAILED_CHECKS.includes(policy.failed_checks)) policy.failed_checks = 'cap';
   return policy;
 }
 
@@ -89,6 +98,7 @@ export function diffLines(patch) {
   return out;
 }
 
+const FAILED_CHECKS = ['cap', 'cap_if_automerge'];
 const withPrefix = (prefix, s) => (prefix && !s.startsWith(prefix) ? `${prefix}${s}` : s);
 const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUEST_CHANGES' };
 
@@ -96,7 +106,7 @@ const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUE
  * The payload for a run, or the reasons it may not be posted.
  * @returns {{ok: true, payload: object} | {ok: false, reasons: string[]}}
  */
-export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck } = {}) {
+export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck, autoMerge = defaultAutoMerge } = {}) {
   const reasons = [];
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
@@ -125,7 +135,13 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
   if (!verdict && s.verdict !== 'PRELIMINARY') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
   if (reasons.length) return { ok: false, reasons };
 
-  const event = fresh.verdict_cap === 'COMMENT' && verdict === 'APPROVE' ? 'COMMENT' : verdict;
+  const failing = Array.isArray(fresh.checks?.failing) ? fresh.checks.failing : [];
+  const failedCap = fresh.verdict_cap === 'COMMENT' && verdict === 'APPROVE';
+  // Asked only when it decides something. Unknown counts as on: the cap is
+  // the safe side, and send asks again before posting.
+  const auto = failedCap && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr) : undefined;
+  const overFailing = failedCap && auto === false;
+  const event = failedCap && !overFailing ? 'COMMENT' : verdict;
   const lines = diffLines(readText(path.join(run, 'evidence', 'git', 'diff.patch')));
   const texts = readJSON(path.join(run, 'work', 'post.comments.json')) ?? {};
   const findings = readJSON(path.join(run, 'work', 'findings.json'));
@@ -141,15 +157,28 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       offDiff.push(`- **${f.tag}** (\`${f.file_line ?? '?'}\`): ${f.title}`);
     }
   }
-  const fullBody = withPrefix(policy.prefix, [body, ...(offDiff.length ? ['', ...offDiff] : [])].join('\n'));
+  const unnamed = overFailing ? failing.filter((c) => !body.includes(c)) : [];
+  const checksLine = unnamed.length
+    ? [`Approving with ${failing.length === 1 ? 'a check' : 'checks'} failing at this commit: ${failing.map((c) => `\`${c}\``).join(', ')}. Auto-merge is off, so this approval does not merge it.`]
+    : [];
+  const fullBody = withPrefix(policy.prefix, [body, ...(offDiff.length ? ['', ...offDiff] : []), ...(checksLine.length ? ['', ...checksLine] : [])].join('\n'));
   return {
     ok: true,
     payload: {
       repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
-      event, capped: event !== verdict ? `${verdict} capped at COMMENT: a check failed` : null,
+      event, capped: event !== verdict ? `${verdict} capped at COMMENT: a check failed${auto === null ? ' (auto-merge state unknown)' : auto ? ' and auto-merge is on' : ''}` : null,
+      approved_over_failing: overFailing ? failing : null,
+      auto_merge: auto ?? null,
       body: fullBody, comments,
     },
   };
+}
+
+/** true when auto-merge is set on the PR, false when it is not, null when unknown. */
+function defaultAutoMerge(repo, pr) {
+  const r = gh(['pr', 'view', String(pr), '-R', repo, '--json', 'autoMergeRequest']);
+  const v = r.status === 0 ? readJSONText(r.stdout) : undefined;
+  return v ? Boolean(v.autoMergeRequest) : null;
 }
 
 function defaultCheck(run) {
@@ -171,11 +200,12 @@ export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
   if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
   if (payload.stage_only) reasons.push('the operator\'s own PR: staged, not posted');
   if (reasons.length) return { ok: false, reasons };
-  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid']);
+  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest']);
   const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
+  if (payload.approved_over_failing && now.autoMergeRequest !== null) reasons.push('auto-merge is on now (or unreadable), and this approval was staged over failing checks; stage again');
   if (reasons.length) return { ok: false, reasons };
   const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(review));
@@ -205,7 +235,8 @@ function main(argv) {
   if (verb === 'stage') {
     fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), `${JSON.stringify(r.payload, null, 2)}\n`);
     const p = r.payload;
-    console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
+    const over = p.approved_over_failing ? ` (failing checks, auto-merge off: ${p.approved_over_failing.join(', ')})` : '';
+    console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}${over}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
     console.log('---');
     console.log(p.body);
     for (const c of p.comments) console.log(`--- ${c.path}:${c.start_line ? `${c.start_line}-` : ''}${c.line}\n${c.body}`);

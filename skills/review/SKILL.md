@@ -740,7 +740,10 @@ writes `work/freshness.json`:
   other axis would notice.
 - **head**: the head moved, so it exits 1. Refuse to post; re-review.
 - **checks**: a check that failed caps the verdict at COMMENT. Post COMMENT
-  instead of APPROVE, and name the check in the body. Before calling a
+  instead of APPROVE, and name the check in the body. A policy with
+  `failed_checks: cap_if_automerge` caps only while auto-merge is on (or its
+  state is unknown); with it off, `post.mjs` keeps the approval and names the
+  failing checks itself if the body does not. Before calling a
   failure caused by the change, read its failure output if a site probe or
   tool can fetch it. When it can't, say the cause is unknown instead of
   guessing in a posted body. Checks still running, or a checks probe that
@@ -773,15 +776,17 @@ node $SKILL/scripts/post.mjs <run> send <head>    # posts it, records it
 `--fast` look, was already posted, fails `check.mjs`, has no
 `work/freshness.json` or one that says the PR closed or the head moved, has
 no policy file, or the author is discuss-only in it. It caps APPROVE at
-COMMENT when freshness saw a failed check, prefixes the body and every
+COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
+while auto-merge is on or unknown), prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
 ones) inline when its lines are in the diff and in the body otherwise, and
 writes `work/post.payload.json`. Show the operator what it printed. `send`
 posts that payload only if it was staged for `<head>` and the live PR is
 still open at `<head>`, never for the operator's own PR (staged only, by
-policy), and records the URL with `state.mjs <run> posted`. The checkable
+policy) or for an approval staged over failing checks once auto-merge has
+come on, and records the URL with `state.mjs <run> posted`. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
-`discuss_only`, `own`; see the header of `scripts/post.mjs`).
+`discuss_only`, `own`, `failed_checks`; see the header of `scripts/post.mjs`).
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one

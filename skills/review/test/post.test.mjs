@@ -49,8 +49,10 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage' });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage' });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap' });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap' });
+  assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
+  assert.equal(parsePolicy('---\nfailed_checks: ignore\n---\n').failed_checks, 'cap', 'an unknown value falls back to the cap');
   assert.equal(parsePolicy(undefined), null);
 });
 
@@ -81,6 +83,43 @@ test('stage: a failed check caps APPROVE at COMMENT and says so', () => {
   assert.match(p.capped, /APPROVE capped at COMMENT/);
 });
 
+const IF_AUTO = POLICY.replace('own: stage', 'own: stage\nfailed_checks: cap_if_automerge');
+const failingFresh = (failing = ['ci / e2e']) => ({ verdict_cap: 'COMMENT', checks: { status: 'RAN', failing, pending: [] } });
+
+test('stage: the default policy caps even with auto-merge off, and never asks', () => {
+  const { run, root } = runDir({ fresh: failingFresh() });
+  const p = stage(run, { root, runCheck: ok, autoMerge: () => { throw new Error('not asked under cap'); } }).payload;
+  assert.equal(p.event, 'COMMENT');
+  assert.equal(p.approved_over_failing, null);
+});
+
+test('stage: cap_if_automerge approves with auto-merge off and names the failing checks', () => {
+  const { run, root } = runDir({ fresh: failingFresh(['ci / e2e', 'lint']), policy: IF_AUTO });
+  const p = stage(run, { root, runCheck: ok, autoMerge: () => false }).payload;
+  assert.equal(p.event, 'APPROVE');
+  assert.equal(p.capped, null);
+  assert.deepEqual(p.approved_over_failing, ['ci / e2e', 'lint']);
+  assert.equal(p.auto_merge, false);
+  assert.match(p.body, /checks failing at this commit: `ci \/ e2e`, `lint`\. Auto-merge is off/);
+});
+
+test('stage: cap_if_automerge adds no line when the body already names every failing check', () => {
+  const { run, root } = runDir({ fresh: failingFresh(), policy: IF_AUTO, body: 'TL;DR: fine. ci / e2e fails on a flake.' });
+  const p = stage(run, { root, runCheck: ok, autoMerge: () => false }).payload;
+  assert.equal(p.event, 'APPROVE');
+  assert.doesNotMatch(p.body, /Auto-merge is off/);
+});
+
+test('stage: cap_if_automerge still caps when auto-merge is on or unknown', () => {
+  for (const [auto, why] of [[true, /auto-merge is on/], [null, /auto-merge state unknown/]]) {
+    const { run, root } = runDir({ fresh: failingFresh(), policy: IF_AUTO });
+    const p = stage(run, { root, runCheck: ok, autoMerge: () => auto }).payload;
+    assert.equal(p.event, 'COMMENT');
+    assert.match(p.capped, why);
+    assert.equal(p.approved_over_failing, null);
+  }
+});
+
 test('stage: refuses, naming every reason', () => {
   const cases = [
     [{ state: { verdict: 'PRELIMINARY', mode: 'fast' } }, /PRELIMINARY/],
@@ -109,17 +148,17 @@ test('stage: the operator\'s own PR is staged but marked stage-only', () => {
 
 // ---- send
 
-function staged(over = {}) {
+function staged(over = {}, autoMerge = () => false) {
   const { run, root } = runDir(over);
-  const r = stage(run, { root, runCheck: ok });
+  const r = stage(run, { root, runCheck: ok, autoMerge });
   fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
   return run;
 }
-const fakeGh = ({ state = 'OPEN', head = HEAD, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head }), stderr: '' };
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest }), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
   fn.calls = calls;
@@ -157,4 +196,13 @@ test('send: a refused review is reported and not recorded', () => {
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /GitHub refused the review: HTTP 422/);
   assert.equal(recorded.length, 0);
+});
+
+test('send: an approval staged over failing checks is refused if auto-merge came on since', () => {
+  const over = { fresh: failingFresh(), policy: IF_AUTO };
+  const on = send(staged(over), HEAD, { runGh: fakeGh({ autoMergeRequest: { enabledAt: 'now' } }) });
+  assert.equal(on.ok, false);
+  assert.match(on.reasons.join(), /auto-merge is on now.*stage again/);
+  const off = send(staged(over), HEAD, { runGh: fakeGh(), record: () => {} });
+  assert.equal(off.ok, true, JSON.stringify(off.reasons));
 });
