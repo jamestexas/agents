@@ -9,7 +9,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { BACKOFF_BASE, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
-import { MAX_RESULTS, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
+import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
 // A Wednesday, 10:00 local.
@@ -579,4 +579,51 @@ test("results from several queries merge by id and keep the heaviest weight", ()
   assert.throws(() => parseArgs(["--weight", "1"]), /comes after/);
   assert.deepEqual(parseArgs(["--pr", "o/r#9", "--weight", "1"]).queries, [{ pr: "o/r#9", weight: 1 }]);
   assert.throws(() => parseArgs(["--pr", "o/r/9"]), /owner\/repo#N/);
+});
+
+// ---- github-prs --ci: a head that is not green waits, and the hold lifts once it is.
+
+const run = (name, status, conclusion) => ({ __typename: "CheckRun", name, status, conclusion });
+const ctx = (context, state) => ({ __typename: "StatusContext", context, state });
+
+test("ciHold: failing checks first, then running ones; review-gated checks never count", () => {
+  assert.equal(ciHold([run("go-test", "COMPLETED", "SUCCESS"), ctx("lint", "SUCCESS")]), null);
+  assert.match(ciHold([run("go-test", "COMPLETED", "FAILURE"), run("e2e", "IN_PROGRESS", null)]), /^checks failing: go-test; reviewed once green$/);
+  assert.equal(ciHold([run("go-test", "QUEUED", null), ctx("lint", "PENDING")]), "2 checks still running; reviewed once green");
+  assert.equal(ciHold([run("codeowners-gate", "IN_PROGRESS", null), run("approved", "COMPLETED", "FAILURE"), run("go-test", "COMPLETED", "NEUTRAL")]), null, "they wait on the review itself");
+  assert.match(ciHold([1, 2, 3, 4, 5].map((n) => run(`c${n}`, "COMPLETED", "FAILURE"))), /c1, c2, c3 and 2 more/);
+  assert.equal(ciHold([run("custom-gate", "IN_PROGRESS", null)], /custom-gate/), null, "--review-gated sets the names");
+});
+
+test("holdForCi: only actionable items that are not green are asked about, and only with --ci", async () => {
+  const asked = [];
+  const checks = async (item) => {
+    asked.push(item.id);
+    return item.id === "red" ? [run("go-test", "COMPLETED", "FAILURE")] : [run("codeowners-gate", "IN_PROGRESS", null)];
+  };
+  const items = () => [
+    { id: "green", checks: "SUCCESS" },
+    { id: "none", checks: null },
+    { id: "red", checks: "FAILURE" },
+    { id: "gated", checks: "PENDING" },
+    { id: "skipped", checks: "FAILURE", skip: "draft" },
+    { id: "held", checks: "FAILURE", hold: "waiting on you" },
+  ];
+  const out = await holdForCi(items(), { ci: true, reviewGated: /codeowners/ }, checks);
+  assert.deepEqual(asked, ["red", "gated"]);
+  assert.match(out.find((i) => i.id === "red").hold, /checks failing: go-test/);
+  assert.equal(out.find((i) => i.id === "gated").hold, undefined, "only the review gate is pending");
+  assert.equal(out.find((i) => i.id === "held").hold, "waiting on you", "an earlier hold keeps its reason");
+  asked.length = 0;
+  await holdForCi(items(), { ci: false }, checks);
+  assert.deepEqual(asked, [], "without --ci nothing is asked");
+});
+
+test("github-prs: --ci and --review-gated parse; an item carries its rollup state", () => {
+  const { opts } = parseArgs(["--query", "q", "--ci", "--review-gated", "gatekeeper"]);
+  assert.equal(opts.ci, true);
+  assert.ok(opts.reviewGated.test("GateKeeper"));
+  assert.equal(parseArgs(["--query", "q"]).opts.ci, false);
+  const pr = { url: "u", number: 1, repository: { nameWithOwner: "o/r" }, headRefOid: "h", commits: { nodes: [{ commit: { committedDate: "d", statusCheckRollup: { state: "FAILURE" } } }] } };
+  assert.equal(toItem(pr, "me", 0, {}).checks, "FAILURE");
 });
