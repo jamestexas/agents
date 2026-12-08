@@ -17,7 +17,10 @@ discover ──► items ──► plan ──► dispatch ──► act ──�
                         └───────────── next pass ◄────────────────┘
 ```
 
-1. **Reap.** Settle any act whose process is gone, from its done mark.
+1. **Reap.** Settle any act whose process is gone, from its done mark. A pid
+   counts only on the machine and boot that recorded it, and only within the
+   act's timeout: a state restored onto a new machine, or read after a reboot,
+   settles its acts rather than waiting on whatever process now has their pid.
 2. **Discover.** Run the `discover` command; it prints the candidate items.
 3. **Plan.** Rank and filter, without side effects (`--dry-run` stops here).
 4. **Dispatch.** Start `act` for each item the plan picked.

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, emptyState, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -352,6 +352,32 @@ test("a pass saves what it settled before discovering, so a slow or failed disco
   const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
   assert.equal(s.items.gone.status, "failed", "the dead act was settled and saved");
   assert.equal(s.items.gone.reason, "the act's process is gone");
+});
+
+test("reap trusts a pid only on the machine and boot that recorded it, and only within the act's timeout", (t) => {
+  const root = loopTree(t);
+  const { def } = validateDef({ ...RAW, act: { ...RAW.act, timeout: "60m" } }, "example");
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  const started = (mins) => new Date(now - mins * 60_000).toISOString();
+  const state = emptyState("example");
+  state.items = {
+    here: { generation: "g", status: "running", pid: 10, machine: "m1", started: started(5), attempts: 0 },
+    restored: { generation: "g", status: "running", pid: 10, machine: "m0", started: started(5), attempts: 0 },
+    overdue: { generation: "g", status: "running", pid: 10, machine: "m1", started: started(61), attempts: 0 },
+    legacy: { generation: "g", status: "running", pid: 10, started: started(5), attempts: 0 },
+    gone: { generation: "g", status: "running", pid: 11, machine: "m1", started: started(5), attempts: 0 },
+  };
+  // Every pid but 11 answers, as a reused pid would.
+  reap(root, def, state, { now, machine: "m1", isAlive: (pid) => pid !== 11 });
+  assert.equal(state.items.here.status, "running", "this machine's live act is waited on");
+  assert.equal(state.items.legacy.status, "running", "a record from before machines were kept keeps the old rule");
+  assert.equal(state.items.restored.status, "failed");
+  assert.equal(state.items.restored.reason, "the act ran on another machine or before a reboot");
+  assert.equal(state.items.restored.machine, undefined, "settling clears the machine with the pid");
+  assert.equal(state.items.overdue.status, "failed");
+  assert.equal(state.items.overdue.reason, "the act outlived its 60m timeout");
+  assert.equal(state.items.gone.reason, "the act's process is gone");
+  assert.ok(machineId().startsWith(os.hostname()));
 });
 
 test("the loop's vars fill the act, and a lane's vars override them for its items", async (t) => {
