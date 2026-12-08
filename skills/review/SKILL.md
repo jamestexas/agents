@@ -820,7 +820,10 @@ join, after both, sees the two together.
    it runs) that can be observed at the commit is run and recorded with
    `scripts/observe.sh` or, for Go, `scripts/go-overlay-test.sh`. The
    recordings land in `work/observe/<id>.{json,out,err}`. A behavior claim
-   that can't be observed here carries an `unobservable` reason. Two readers
+   no run could observe carries an `unobservable` reason; one a run could
+   observe but this machine can't (a missing database, runtime or binary)
+   carries `unavailable`, and its row is listed under **Unverified** in the
+   summary (`check.mjs` gate 3c). Two readers
    can read the same code two ways; a recorded run is the same both times.
    `check.mjs` refuses a RAN claim with no recording behind it, and a
    Blocking finding resting on a behavior claim that was only read. Triage

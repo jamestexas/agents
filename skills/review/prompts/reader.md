@@ -94,10 +94,17 @@ two ways, but a recorded run settles it.
   with `class` `RAN`. A claim resting on several recordings lists them as a
   JSON array (`"source":["work/observe/a.json","work/observe/b.json"]`);
   the gate checks each. Ids are `{{READER}}-<short name>` and are write-once.
-- When a behavior claim cannot be observed here (it needs prod, a service
-  this machine can't reach, or data that isn't in the repo), keep it `READ`
-  and add `"unobservable": "<why>"`. A behavior claim that is read without
-  that field counts against any Blocking finding built on it.
+- When a behavior claim cannot be observed by any run of the review (it
+  needs prod, or data that isn't in the repo), keep it `READ` and add
+  `"unobservable": "<why>"`.
+- When a run could observe it but this machine lacks what the run needs (a
+  database, a container runtime, a binary, a service), that is not
+  unobservable. Keep it `READ` and add `"unavailable": "<what is missing>"`.
+  The row it settles is then unverified: the summary lists it as such and
+  never among what checked out. Reasoning about code is not a substitute
+  for a run that was possible somewhere.
+- A behavior claim that is read with neither field, or with `unavailable`,
+  counts against any Blocking finding built on it.
 
 Rules: do not widen scope to a question nobody assigned. Do not guess; an
 `Unresolved` is a correct answer. No network: do not run `gh`, `curl`, or

@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -626,4 +626,21 @@ test("github-prs: --ci and --review-gated parse; an item carries its rollup stat
   assert.equal(parseArgs(["--query", "q"]).opts.ci, false);
   const pr = { url: "u", number: 1, repository: { nameWithOwner: "o/r" }, headRefOid: "h", commits: { nodes: [{ commit: { committedDate: "d", statusCheckRollup: { state: "FAILURE" } } }] } };
   assert.equal(toItem(pr, "me", 0, {}).checks, "FAILURE");
+});
+
+test("lane vars: every lane an item matches contributes; the owning lane wins, then the earlier lane", () => {
+  const { def } = validateDef({
+    ...RAW,
+    lanes: [
+      { name: "team", match: { authors: ["ann"] } },
+      { name: "area", vars: { mode: "--deep", budget: "30" }, match: { paths: ["svc/core/"] } },
+      { name: "slow", vars: { mode: "--light" }, match: { paths: ["svc/"] } },
+    ],
+  }, "example");
+  const item = { id: "o/r#1", author: "ann", paths: ["svc/core/a.go"] };
+  assert.deepEqual(lanesMatching(item, def.lanes), ["team", "area", "slow"]);
+  assert.equal(laneOf(item, def.lanes), "team");
+  assert.deepEqual(laneVarsFor(item, "team", def.lanes), { mode: "--deep", budget: "30" }, "the earlier matching lane beats a later one");
+  assert.deepEqual(laneVarsFor(item, "slow", { ...def }.lanes), { mode: "--light", budget: "30" }, "the owning lane wins its own keys");
+  assert.deepEqual(laneVarsFor({ id: "o/r#2", author: "ann", paths: ["docs/x.md"] }, "team", def.lanes), {}, "no other lane matched");
 });
