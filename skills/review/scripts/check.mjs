@@ -19,6 +19,10 @@
 //   3b. audience: from postable.mjs — no Blocking finding is reviewer-only,
 //                and the verdict line does not turn on a ledger row that only
 //                reviewer-only or already-raised findings rest on
+//   3c. unverified: every ledger row resting on a `kind: behavior` claim that
+//                was not run here (read, or `unavailable`: a tool or service
+//                this machine lacks) is named as `row N` under **Unverified**
+//                in summary.md, so a summary never presents it as checked
 //   4. outputs:  only for a run with events.jsonl — every phase the run
 //                entered recorded an output (state.mjs output) or was skipped
 //   5. observe:  only for a run whose claims use observations — every RAN
@@ -173,6 +177,40 @@ gate('blocking', (fail, pass) => {
   }
   if (!bad) pass(`${blocking.length} finding(s), evidence-backed`);
 });
+
+// 3c. unverified: a behavior claim that was not run is a gap in what the
+// review knows, whatever the reason. `unobservable` covers what no run could
+// show (it needs prod, or data that is not in the repo); a tool or service
+// missing on this machine is `unavailable` instead, and an `unobservable`
+// that only says the machine lacked something counts as `unavailable` too.
+// Every ledger row resting on such a claim, with no RAN behavior claim
+// beside it, must be listed as `row N` under **Unverified** in summary.md:
+// the summary may not present it among the things that checked out.
+const NOT_HERE = /\b(no|missing|not installed|unavailable|not available|isn't available|skipp(ed|ing))\b/i;
+const notRunHere = (c) => c.kind === 'behavior' && c.class !== 'RAN' && (Boolean(c.unavailable) || !c.unobservable || NOT_HERE.test(String(c.unobservable)));
+{
+  const raw = read('claims.jsonl');
+  const claimsList = raw === null ? [] : raw.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  const byRow = new Map();
+  for (const c of claimsList.filter((c) => c.kind === 'behavior')) {
+    const n = Number(c.row);
+    if (!Number.isInteger(n)) continue;
+    if (!byRow.has(n)) byRow.set(n, []);
+    byRow.get(n).push(c);
+  }
+  const gaps = [...byRow.entries()].filter(([, cs]) => !cs.some((c) => c.class === 'RAN') && cs.some(notRunHere)).map(([n]) => n).sort((a, b) => a - b);
+  if (gaps.length) {
+    gate('unverified', (fail, pass) => {
+      const summary = read('summary.md') ?? '';
+      const section = summary.split(/\*\*Unverified\*\*/)[1]?.split(/\n\*\*[A-Z][^*]*\*\*/)[0] ?? null;
+      if (section === null) return fail(`summary.md has no **Unverified** section, but row${gaps.length > 1 ? 's' : ''} ${gaps.join(', ')} rest${gaps.length > 1 ? '' : 's'} on behavior not run here`);
+      const named = new Set([...section.matchAll(/\brows?\s+([\d,\s and]+)/gi)].flatMap((m) => m[1].match(/\d+/g) ?? []).map(Number));
+      const missing = gaps.filter((n) => !named.has(n));
+      if (missing.length) return fail(`**Unverified** does not name row ${missing.join(', ')}, which rest${missing.length > 1 ? '' : 's'} on behavior not run here`);
+      pass(`${gaps.length} row(s) listed as unverified`);
+    });
+  }
+}
 
 // 3b. audience: findings held back from the post (reviewer-only, or already
 // raised in an existing thread; postable.mjs decides which) never decide the

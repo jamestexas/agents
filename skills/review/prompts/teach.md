@@ -40,6 +40,13 @@ Write three files:
   did) and the route to approval: the fix, or the answer that would settle
   it. A reader should know from the TL;DR alone how close the PR is and
   what one change gets it there.
+  When any ledger row rests on a behavior claim that was not run here
+  (`unavailable`, or read with no `unobservable` reason), add
+  `**Unverified**` after the verdict line: one bullet per such row, `row N:
+  <what it claims> — <what would settle it>` (for example "a `_MySQL` test
+  run against MySQL 8.0"). These rows never appear among the things the
+  TL;DR says checked out; when one is load-bearing, the TL;DR names it as
+  unverified. `check.mjs` refuses a summary that leaves one out.
   `**What to do next**` covers only the posted findings. After it, when
   `postable.json` holds any, add `**For you only**` (the reviewer-only
   findings, as an FYI for the operator's planning) and `**Already raised**`

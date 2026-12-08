@@ -544,6 +544,31 @@ prints the plan and changes nothing; `hud loop run <name>` is what the
 item by lane with its state and why. Details, including the bundled GitHub
 pull-request discover command: [LOOPS.md](LOOPS.md).
 
+## Posting a review from a session
+
+`hud mcp` is a small MCP server (stdio, no dependencies) with two tools for
+a session a person supervises:
+
+- `review_preview {pr}` rechecks the live pull request against the HUD's
+  review of it, stages that review with the review skill's `post.mjs`, and
+  returns exactly what would be posted, or why it may not be.
+- `review_post {pr, head}` posts what was staged, only if the PR is still
+  open at `head`.
+
+Neither tool writes a body or picks a verdict. Both come from the review's
+run in the tree, so a caller can only publish a review that already exists,
+for the commit it was written about.
+
+```sh
+claude mcp add hud -- hud mcp
+```
+
+Add it where you answer the permission prompts yourself, and leave
+`review_post` on "ask": that prompt is your sign-off on each post. Never give
+it to an unattended loop's runs. A loop whose act passes
+`--strict-mcp-config --mcp-config '{"mcpServers":{}}'` loads no MCP servers
+at all.
+
 ## One project in one place
 
 ```sh

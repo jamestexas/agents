@@ -2414,6 +2414,7 @@ case "$command" in
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
     loop) exec node "$MACHINERY_DIR/loop.mjs" "$@" ;;
+    mcp) exec node "$MACHINERY_DIR/mcp.mjs" "$@" ;;
     project) exec node "$MACHINERY_DIR/project.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;
     test) exec node --test "$MACHINERY_DIR/test/*.test.mjs" "$@" ;;

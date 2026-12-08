@@ -98,6 +98,13 @@ act rather than running a half-built command. So one lane can run its acts
 differently, `{"vars": {"mode": "--deep"}}` against a loop-wide
 `{"vars": {"mode": "--default"}}` and an act of `[..., "/review {url} {mode}"]`.
 
+Every lane an item matches contributes its `vars`, not only the lane that
+owns the item. A lane that says how to treat an area (deeper reviews for
+some paths) still applies when an earlier lane (who wrote it) wins the item.
+On a conflict the owning lane wins, then the earlier lane. Keep such a lane's
+`match` to the paths that need the different treatment: it now applies to
+every item that touches them.
+
 ### Items
 
 Only `id` and `generation` are required. The engine also reads:

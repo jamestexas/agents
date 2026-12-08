@@ -196,18 +196,38 @@ const under = (file, prefix) => {
  */
 export function laneOf(item, lanes) {
   if (typeof item.lane === "string" && lanes.some((l) => l.name === item.lane)) return item.lane;
+  return lanesMatching(item, lanes)[0] ?? OTHER;
+}
+
+/** Every lane whose match the item meets, in the definition's order. */
+export function lanesMatching(item, lanes) {
   const paths = strList(item.paths) ? item.paths : [];
   const tickets = strList(item.tickets) ? item.tickets : [];
   const groups = strList(item.groups) ? item.groups : [];
   const ticketHit = (pat) => tickets.some((t) => (pat.endsWith("*") ? t.startsWith(pat.slice(0, -1)) : t === pat));
-  for (const l of lanes) {
-    if (typeof item.repo === "string" && l.match.repos.includes(item.repo)) return l.name;
-    if (l.match.paths.some((p) => paths.some((f) => under(f, p)))) return l.name;
-    if (l.match.tickets.some(ticketHit)) return l.name;
-    if (typeof item.author === "string" && l.match.authors.includes(item.author)) return l.name;
-    if (l.match.groups.some((g) => groups.includes(g))) return l.name;
-  }
-  return OTHER;
+  return lanes
+    .filter(
+      (l) =>
+        (typeof item.repo === "string" && l.match.repos.includes(item.repo)) ||
+        l.match.paths.some((p) => paths.some((f) => under(f, p))) ||
+        l.match.tickets.some(ticketHit) ||
+        (typeof item.author === "string" && l.match.authors.includes(item.author)) ||
+        l.match.groups.some((g) => groups.includes(g)),
+    )
+    .map((l) => l.name);
+}
+
+/**
+ * The vars an item's act gets from lanes: every lane it matches contributes,
+ * not only the one that owns it, so a lane that says how to treat certain
+ * paths (a deeper review for one area) still applies when an earlier lane
+ * (who wrote it) wins the item. On a conflict the owning lane wins, then the
+ * earlier lane.
+ */
+export function laneVarsFor(item, lane, lanes) {
+  const byName = new Map(lanes.map((l) => [l.name, l]));
+  const others = lanesMatching(item, lanes).filter((n) => n !== lane).reverse();
+  return Object.assign({}, ...others.map((n) => byName.get(n)?.vars ?? {}), byName.get(lane)?.vars ?? {});
 }
 
 /** Fills `{key}` from vars. Throws on a key with no value, so a half-built command never runs. */
@@ -598,7 +618,7 @@ function dispatchOne(root, def, state, { item, lane }, onExit) {
   const session = crypto.randomUUID();
   // Template values, last wins: the item's own fields, the loop's vars, the
   // lane's vars, then the act's session, lane and root.
-  const laneVars = def.lanes.find((l) => l.name === lane)?.vars ?? {};
+  const laneVars = laneVarsFor(item, lane, def.lanes);
   const vars = varsFor(item, { ...def.vars, ...laneVars, session, lane, root });
   const argv = def.act.cmd.map((a) => fill(a, vars));
   const env = { ...process.env, HUD_ROOT: root };
