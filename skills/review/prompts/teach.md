@@ -25,14 +25,19 @@ Write three files:
   posted Question whose answer could become Blocking for THIS PR (say which
   row). Otherwise APPROVE, with the posted Non-blocking items and Questions as
   comments. Name the ledger row the verdict turned on either way.
-  One cap applies after the rule, and only a check that failed triggers it:
-  if `probes/core/pr-checks.out` shows a check that failed, an APPROVE
-  becomes COMMENT and the verdict line names the check. Checks still running,
-  a check in an unknown state, or an UNAVAILABLE checks probe do not cap:
-  GitHub's required checks gate the merge, so the approval presumes they
-  pass. List them in the verdict line instead. A check that waits on a review
-  (a codeowners or approval gate) doesn't count either way: it waits for the
-  approval itself. Phase 7 re-checks this against the live PR before posting.
+  Checks do not change the verdict: decide it on the code. A check that
+  failed because of this change is a finding (the ledger row that asked
+  whether the change causes it), and it decides the verdict as a finding
+  does. When `probes/core/pr-checks.out` shows a check that failed, the
+  verdict line still names it, with that row's answer (caused by this
+  change, not caused, or unresolved). Whether an approval is posted over a
+  failed check is not this phase's call: `post.mjs` decides it against the
+  live PR under the policy's `failed_checks` rule (only a check that failed
+  can cap the post there). Checks still running, a check in an unknown
+  state, or an UNAVAILABLE checks probe do not cap at all: GitHub's required
+  checks gate the merge, so the approval presumes they pass. List them in the
+  verdict line too. A check that waits on a review (a codeowners or approval
+  gate) doesn't count either way: it waits for the approval itself.
   When the verdict is not APPROVE, the TL;DR takes the "mostly good, but"
   shape: first what held (the load-bearing rows that settled clean, in a
   clause, not a list), then each item that stands between the PR and an

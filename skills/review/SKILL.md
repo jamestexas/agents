@@ -751,8 +751,10 @@ writes `work/freshness.json`:
   the artifact. A merged PR keeps its head and its green checks, so no
   other axis would notice.
 - **head**: the head moved, so it exits 1. Refuse to post; re-review.
-- **checks**: a check that failed caps the verdict at COMMENT. Post COMMENT
-  instead of APPROVE, and name the check in the body. A policy with
+- **checks**: a check that failed caps the post at COMMENT. The run's verdict
+  is decided on the code alone (phase 6 never caps it), so this is the one
+  place the cap applies: post COMMENT instead of APPROVE, and name the check
+  in the body. A policy with
   `failed_checks: cap_if_automerge` caps only while auto-merge is on (or its
   state is unknown); with it off, `post.mjs` keeps the approval and names the
   failing checks itself if the body does not. Before calling a

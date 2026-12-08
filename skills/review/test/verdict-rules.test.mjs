@@ -11,11 +11,17 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const prompt = (f) => fs.readFileSync(path.join(here, '..', 'prompts', f), 'utf8');
 const skill = fs.readFileSync(path.join(here, '..', 'SKILL.md'), 'utf8');
 
-test('teach: only a failing check caps the verdict; running checks are listed', () => {
+test('teach: checks never change the verdict; a failed check is named, and the post-time cap is post.mjs\'s', () => {
   const t = prompt('teach.md');
-  assert.doesNotMatch(t, /failing or still pending/);
+  assert.doesNotMatch(t, /an APPROVE\s+becomes COMMENT/);
+  assert.match(t, /Checks do not change the verdict: decide it on the code/);
+  assert.match(t, /`post\.mjs` decides it[\s\S]*?`failed_checks`/);
   assert.match(t, /still\s+running[\s\S]*?\bdo(es)?\s+not\s+cap/i);
   assert.match(t, /only\s+a\s+check\s+that\s+failed/i);
+});
+
+test('SKILL.md: the check cap is applied at post time only', () => {
+  assert.match(skill, /phase 6 never caps it/);
 });
 
 test('teach: reviewer-only and already-raised findings do not decide the verdict', () => {
