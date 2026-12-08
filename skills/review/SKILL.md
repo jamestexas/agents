@@ -558,6 +558,18 @@ finding's `file_line` range; triage marks the rest with `raised_in`. Held-back
 findings never decide the verdict, and check.mjs's `audience` gate fails a
 verdict line that turns on one.
 
+Triage also says in data what the review covered, for anything that reads
+runs rather than notes (a HUD view, stats across reviews, a posting layer):
+a `dimension` on each finding, `work/dimensions.json` (each of the eight
+dimensions in `skills/pr-review/DIMENSIONS.md` with its result, `FINDING`,
+`CLEAR`, `N/A` or `NOT ASSESSED`, and one line of evidence) and
+`work/shape.json` (`fix`, `migration`, `refactor`, `tooling-or-config`,
+`feature`, `infra`, `docs-only` or `test-only`). The sets live in
+`scripts/taxonomy.mjs`; check.mjs's `taxonomy` gate holds the values to them.
+`finish` copies the shape into `state.json`, with `size` (files, additions,
+deletions) from the diff. Under `--light` and `--fast` none are written, and
+absent means unknown.
+
 ## Phase 6 — Teach and render (one sub-agent, then scripts)
 
 `state.mjs <run> phase teach`. Dispatch `prompts/teach.md` with
@@ -780,13 +792,16 @@ COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
 while auto-merge is on or unknown), prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
 ones) inline when its lines are in the diff and in the body otherwise, and
-writes `work/post.payload.json`. Show the operator what it printed. `send`
+writes `work/post.payload.json`. With `render` set in the policy, `stage`
+pipes the payload to that command and posts what it prints as the body; the
+event, the inline comments and every check stay `post.mjs`'s, and a failed
+render keeps the plain body. Show the operator what it printed. `send`
 posts that payload only if it was staged for `<head>` and the live PR is
 still open at `<head>`, never for the operator's own PR (staged only, by
 policy) or for an approval staged over failing checks once auto-merge has
 come on, and records the URL with `state.mjs <run> posted`. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
-`discuss_only`, `own`, `failed_checks`; see the header of `scripts/post.mjs`).
+`discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one

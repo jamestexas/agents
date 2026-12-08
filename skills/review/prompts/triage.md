@@ -32,7 +32,11 @@ rows by that cell. A candidate's ledger row goes in the Evidence / reason
 cell.
 Then write `{{WORK}}/findings.json`: the confirmed set in blast-radius order,
 `[{"tag":"Blocking|Non-blocking|Question|Observation","title":"","file_line":"","blast":"","rows":[..],"claims":[..]}]`,
-plus two optional keys:
+plus three optional keys:
+- `"dimension"`: the one dimension the finding belongs to, from
+  `skills/pr-review/DIMENSIONS.md`: `correctness`, `security`, `performance`,
+  `code quality`, `testing`, `edge cases`, `breaking changes` or
+  `documentation`. Leave it out when none fits; absent means unknown.
 - `"audience":"reviewer"` on a finding about sequencing with a sibling PR:
   the merge order two PRs need, or the same lines edited two ways. That is
   for the operator to know, not for the author to be told: authors handle
@@ -61,3 +65,14 @@ does (`kind: behavior`) when its behavior claims were read but not run
 what would observe it. Reading isn't a substitute for a run that was
 possible.
 Reply with one line: `done: N in, N out, K confirmed`.
+
+Last, write two small files that say in data what the review covered:
+- `{{WORK}}/dimensions.json`: one entry per dimension above, in that order,
+  `[{"dimension":"correctness","result":"FINDING|CLEAR|N/A|NOT ASSESSED","evidence":"<one line>"}]`.
+  `FINDING` when a confirmed finding carries that dimension; `CLEAR` with
+  what was looked at (a ledger row, a probe); `N/A` with why it cannot apply
+  to this diff; `NOT ASSESSED` with what blocked it. A `CLEAR` you cannot
+  give evidence for is `NOT ASSESSED`.
+- `{{WORK}}/shape.json`: `{"shape":"<one of fix, migration, refactor,
+  tooling-or-config, feature, infra, docs-only, test-only>"}`, the kind of
+  change the diff is as a whole, judged from what it does, not its title.

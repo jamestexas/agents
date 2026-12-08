@@ -103,6 +103,12 @@ two ways, but a recorded run settles it.
   The row it settles is then unverified: the summary lists it as such and
   never among what checked out. Reasoning about code is not a substitute
   for a run that was possible somewhere.
+- A check's result is not always its own entry in `probes/core/pr-checks.out`:
+  some CI reports many checks inside one run's summary. Before writing that a
+  check has no result at this head, or that a run "could not be seen", search
+  `probes/core/check-summaries.out` for its name. A sub-check listed there as
+  passed or failed is that check's result, and a run it settles is not
+  `unavailable`.
 - A behavior claim that is read with neither field, or with `unavailable`,
   counts against any Blocking finding built on it.
 

@@ -91,7 +91,9 @@ Rules:
 8. If `probes/core/pr-checks.out` shows a check that failed (not one still
    pending), write one row asking whether this change causes the failure;
    the settler is that check's log or failure probe if a pack declares one,
-   else the probe file plus the diff, which may settle `Unresolved`.
+   else `probes/core/check-summaries.out` (a run's own summary often names
+   the failed step, instance or error) plus the diff, which may settle
+   `Unresolved`.
 9. If `probes/core/sibling-prs.out` lists a sibling PR (a `## #M` section,
    not the `none:` line), write one row per sibling asking whether its edits
    to the shared files are consistent with this change: the same lines

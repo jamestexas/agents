@@ -49,8 +49,8 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap' });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap' });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null });
   assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
   assert.equal(parsePolicy('---\nfailed_checks: ignore\n---\n').failed_checks, 'cap', 'an unknown value falls back to the cap');
   assert.equal(parsePolicy(undefined), null);
@@ -205,4 +205,46 @@ test('send: an approval staged over failing checks is refused if auto-merge came
   assert.match(on.reasons.join(), /auto-merge is on now.*stage again/);
   const off = send(staged(over), HEAD, { runGh: fakeGh(), record: () => {} });
   assert.equal(off.ok, true, JSON.stringify(off.reasons));
+});
+
+// ---- render
+
+const RENDER = POLICY.replace('own: stage', 'own: stage\nrender: theme --x');
+
+test('stage: render replaces the body; prefix still applied; event and comments untouched', () => {
+  const { run, root } = runDir({ policy: RENDER, findings: [finding()] });
+  let seen;
+  const p = stage(run, { root, runCheck: ok, runRender: (cmd, input) => { seen = { cmd, input: JSON.parse(input) }; return { status: 0, stdout: 'Themed: fine.\n' }; } }).payload;
+  assert.equal(seen.cmd, 'theme --x');
+  assert.equal(seen.input.event, 'APPROVE');
+  assert.match(seen.input.body, /^\[bot\] TL;DR: fine\./);
+  assert.equal(seen.input.comments.length, 1);
+  assert.equal(p.body, '[bot] Themed: fine.');
+  assert.equal(p.event, 'APPROVE');
+  assert.equal(p.comments.length, 1);
+  assert.equal(p.render.status, 'rendered');
+});
+
+test('stage: a failed, empty or timed-out render keeps the plain body and says so', () => {
+  for (const [r, why] of [[{ status: 1, stdout: 'x' }, /exit 1/], [{ status: 0, stdout: '  \n' }, /empty output/], [{ status: null, stdout: '', timedOut: true }, /timed out/]]) {
+    const { run, root } = runDir({ policy: RENDER });
+    const p = stage(run, { root, runCheck: ok, runRender: () => r }).payload;
+    assert.match(p.body, /^\[bot\] TL;DR: fine\./);
+    assert.match(p.render.status, why);
+  }
+});
+
+test('stage: what a render drops that the post must say is added back', () => {
+  const { run, root } = runDir({ policy: RENDER.replace('own: stage', 'own: stage\nfailed_checks: cap_if_automerge'), fresh: failingFresh(), findings: [finding({ title: 'off the diff', file_line: 'svc/a.go:40' })] });
+  const p = stage(run, { root, runCheck: ok, autoMerge: () => false, runRender: () => ({ status: 0, stdout: 'Themed.' }) }).payload;
+  assert.match(p.body, /^\[bot\] Themed\./);
+  assert.match(p.body, /off the diff/);
+  assert.match(p.body, /`ci \/ e2e`\. Auto-merge is off/);
+  assert.equal(p.render.restored, 2);
+});
+
+test('stage: with no render set, nothing is run', () => {
+  const { run, root } = runDir();
+  const p = stage(run, { root, runCheck: ok, runRender: () => { throw new Error('not asked'); } }).payload;
+  assert.equal(p.render, null);
 });
