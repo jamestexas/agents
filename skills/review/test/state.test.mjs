@@ -126,6 +126,24 @@ test('finish re-runs check.mjs, reads the verdict and counts findings', () => {
   assert.equal(s.note, 'projects/example/notes/PR-1-swap.md', 'absolute note under HUD_ROOT is stored relative');
 });
 
+test('finish records the shape triage wrote and the diff size; an unknown shape is left out', () => {
+  const dir = copyGood();
+  fs.mkdirSync(path.join(dir, 'evidence', 'git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'evidence', 'git', 'diff.patch'), 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n keep\n');
+  fs.writeFileSync(path.join(dir, 'work', 'shape.json'), '{"shape":"fix"}');
+  run(dir, ['init']);
+  walk(dir);
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md']);
+  assert.equal(read(dir).shape, 'fix');
+  assert.deepEqual(read(dir).size, { files: 1, additions: 2, deletions: 1 });
+  const other = copyGood();
+  fs.writeFileSync(path.join(other, 'work', 'shape.json'), '{"shape":"bugfix"}');
+  run(other, ['init']);
+  walk(other);
+  run(other, ['finish', 'note=projects/p/notes/PR-1.md']);
+  assert.equal(read(other).shape, undefined);
+});
+
 test('finish accepts verdict=PRELIMINARY from a --fast run; the fast line is not a gate', () => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'fast-run'), dir, { recursive: true });

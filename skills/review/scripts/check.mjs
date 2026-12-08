@@ -28,6 +28,10 @@
 //   5. observe:  only for a run whose claims use observations — every RAN
 //                claim citing work/observe/ has its recording (observe.sh),
 //                and every RAN behavior claim cites a recording or a probe
+//   6. taxonomy: only when a finding carries a dimension or triage wrote
+//                dimensions.json or shape.json — each value is from its
+//                closed set (taxonomy.mjs), every dimension is swept once
+//                with an evidence line, and none a finding carries is CLEAR
 //
 // A last line, `fast: PRELIMINARY — not postable`, is printed and the exit
 // is 1 whenever state.json says mode "fast" or summary.md's verdict is
@@ -39,6 +43,7 @@ import path from 'node:path';
 import { splitCells } from './cells.mjs';
 import { fold } from './runstate.mjs';
 import { classifyRun, counts, openBlockers } from './postable.mjs';
+import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
 
 const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
@@ -289,6 +294,40 @@ if (allClaims.some((c) => observes(c) || c.kind)) {
     }
     if (!bad) pass(`${recorded} recording(s) behind RAN claims`);
   });
+}
+
+// taxonomy: the closed-set fields a reader switches on hold a value from
+// their set. Absent is unknown and passes; a misspelled value would read as
+// a category nobody handles. dimensions.json, when written, names each
+// dimension once, and a dimension a finding carries is not swept CLEAR or N/A.
+{
+  const findingsList = tryJSON(read('findings.json') ?? 'null');
+  const dims = tryJSON(read('dimensions.json') ?? 'null');
+  const shape = tryJSON(read('shape.json') ?? 'null');
+  const tagged = Array.isArray(findingsList) ? findingsList.filter((f) => f?.dimension !== undefined) : [];
+  if (tagged.length || dims != null || shape != null) {
+    gate('taxonomy', (fail, pass) => {
+      let bad = false;
+      for (const f of tagged) if (!DIMENSIONS.includes(f.dimension)) { bad = true; fail(`"${f.title}" has dimension "${f.dimension}", not one of ${DIMENSIONS.join(', ')}`); }
+      if (shape != null && !SHAPES.includes(shape.shape)) { bad = true; fail(`shape.json has shape "${shape?.shape}", not one of ${SHAPES.join(', ')}`); }
+      if (dims != null) {
+        if (!Array.isArray(dims)) { bad = true; fail('dimensions.json is not an array'); }
+        else {
+          const seen = dims.map((d) => d?.dimension);
+          const missing = DIMENSIONS.filter((d) => !seen.includes(d));
+          const extra = seen.filter((d, i) => !DIMENSIONS.includes(d) || seen.indexOf(d) !== i);
+          if (missing.length) { bad = true; fail(`dimensions.json does not sweep ${missing.join(', ')}`); }
+          if (extra.length) { bad = true; fail(`dimensions.json has unknown or repeated ${extra.join(', ')}`); }
+          for (const d of dims) {
+            if (!SWEEP_RESULTS.includes(d?.result)) { bad = true; fail(`dimensions.json ${d?.dimension}: result "${d?.result}" is not one of ${SWEEP_RESULTS.join(', ')}`); }
+            else if (!String(d.evidence ?? '').trim()) { bad = true; fail(`dimensions.json ${d.dimension}: ${d.result} with no evidence line`); }
+            if ((d?.result === 'CLEAR' || d?.result === 'N/A') && tagged.some((f) => f.dimension === d.dimension)) { bad = true; fail(`dimensions.json calls ${d.dimension} ${d.result}, but a finding carries it`); }
+          }
+        }
+      }
+      if (!bad) pass(`${tagged.length} finding dimension(s)${dims != null ? ', 8 dimensions swept' : ''}${shape != null ? `, shape ${shape.shape}` : ''}`);
+    });
+  }
 }
 
 // Not a gate on the artifact's arithmetic but on what kind of run produced

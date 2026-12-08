@@ -29,7 +29,8 @@
 //   finish note=<rel> [gates=-] [worktree=keep]
 //          ended=now, phase "rendered", verdict from work/summary.md (APPROVE,
 //          REQUEST_CHANGES, COMMENT, or PRELIMINARY for a --fast run), finding
-//          counts from work/findings.json, gates from check.mjs output: read
+//          counts from work/findings.json, shape from work/shape.json and
+//          size (files, additions, deletions) from evidence/git/diff.patch, gates from check.mjs output: read
 //          from stdin when gates=- (pipe `check.mjs <run> | state.mjs ...`),
 //          otherwise check.mjs is re-run here. Explicit rather than "stdin if
 //          not a TTY", so a harness with an open-but-silent stdin cannot hang.
@@ -69,6 +70,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } from './runstate.mjs';
 import { removeRunWorktree } from './worktree.mjs';
+import { SHAPES, diffStat } from './taxonomy.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
 const usage = () => { console.error('usage: state.mjs <run> init [--pending pr=<owner/repo#N>]|phase <name>|output <phase>|early|finish|posted|abandon|fail [k=v ...]'); process.exit(2); };
@@ -383,6 +385,8 @@ const ops = {
       ...(args.note !== undefined ? { note: relNote(args.note) } : {}),
       verdict: v ? v[1] : null,
       findings: countFindings(jsonIf(work('findings.json'))),
+      ...(SHAPES.includes(jsonIf(work('shape.json'))?.shape) ? { shape: jsonIf(work('shape.json')).shape } : {}),
+      ...(fs.existsSync(ev('git/diff.patch')) ? { size: diffStat(readIf(ev('git/diff.patch'))) } : {}),
       gates: parseGates(args.gates === '-' ? fs.readFileSync(0, 'utf8') : runCheck()),
       ...(context ? { review_state: reviewState(context, s.viewer ?? null, s.head ?? null) } : {}),
     };

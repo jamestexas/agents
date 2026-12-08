@@ -69,7 +69,7 @@ const apply = {
   finish(s, d, at) {
     closeOpen(s, at);
     s.ended = at; s.phase = 'rendered';
-    for (const k of ['note', 'verdict', 'findings', 'gates']) if (d[k] !== undefined) s[k] = d[k];
+    for (const k of ['note', 'verdict', 'findings', 'gates', 'shape', 'size']) if (d[k] !== undefined) s[k] = d[k];
     if (d.review_state) s.review_state = d.review_state;
   },
   posted(s, d, at) { closeOpen(s, at); s.phase = 'posted'; s.posted = { url: d.url, state: d.state, at }; },

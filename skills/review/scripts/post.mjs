@@ -44,7 +44,18 @@
 //                                # cap_if_automerge: only while auto-merge is
 //                                # on (or unknown); otherwise approve and name
 //                                # the failing checks in the body
+//   render: node ~/bin/theme.mjs # optional: rewrites the body (below)
 //   ---
+//
+// render, when set, is a shell command stage runs with the payload as JSON
+// on stdin ({run, repo, pr, head, author, event, body, comments,
+// approved_over_failing}); what it prints replaces the body. A non-zero
+// exit, empty output or a timeout keeps the plain body, and the payload says
+// which. It changes the body only: the event, the inline comments and every
+// check above stand, and the rendered body is checked again: it gets the
+// prefix, and an off-diff finding or a failing check the approval must name
+// that it dropped is added back. stage prints the rendered payload, and send
+// posts exactly that, so the CLI and the MCP tools post the same thing.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -59,7 +70,7 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap' };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
@@ -71,6 +82,7 @@ export function parsePolicy(text) {
     else if (key === 'prefix') policy.prefix = unquote(raw);
     else if (key === 'own') policy.own = unquote(raw);
     else if (key === 'failed_checks') policy.failed_checks = unquote(raw);
+    else if (key === 'render') policy.render = unquote(raw) || null;
   }
   if (!FAILED_CHECKS.includes(policy.failed_checks)) policy.failed_checks = 'cap';
   return policy;
@@ -106,7 +118,7 @@ const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUE
  * The payload for a run, or the reasons it may not be posted.
  * @returns {{ok: true, payload: object} | {ok: false, reasons: string[]}}
  */
-export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck, autoMerge = defaultAutoMerge } = {}) {
+export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck, autoMerge = defaultAutoMerge, runRender = defaultRender } = {}) {
   const reasons = [];
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
@@ -158,16 +170,33 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
     }
   }
   const unnamed = overFailing ? failing.filter((c) => !body.includes(c)) : [];
-  const checksLine = unnamed.length
-    ? [`Approving with ${failing.length === 1 ? 'a check' : 'checks'} failing at this commit: ${failing.map((c) => `\`${c}\``).join(', ')}. Auto-merge is off, so this approval does not merge it.`]
-    : [];
-  const fullBody = withPrefix(policy.prefix, [body, ...(offDiff.length ? ['', ...offDiff] : []), ...(checksLine.length ? ['', ...checksLine] : [])].join('\n'));
+  const checksSentence = `Approving with ${failing.length === 1 ? 'a check' : 'checks'} failing at this commit: ${failing.map((c) => `\`${c}\``).join(', ')}. Auto-merge is off, so this approval does not merge it.`;
+  const checksLine = unnamed.length ? [checksSentence] : [];
+  const plainBody = [body, ...(offDiff.length ? ['', ...offDiff] : []), ...(checksLine.length ? ['', ...checksLine] : [])].join('\n');
+  let finalBody = plainBody;
+  let render = null;
+  if (policy.render) {
+    const input = { run, repo: s.repo, pr: Number(s.pr), head: s.head, author, event, body: withPrefix(policy.prefix, plainBody), comments, approved_over_failing: overFailing ? failing : null };
+    const r = runRender(policy.render, JSON.stringify(input));
+    const out = r.status === 0 ? String(r.stdout ?? '').trim() : '';
+    if (out) {
+      // What the render dropped that the post must still say goes back in.
+      const dropped = posted.filter((f) => offDiff.some((l) => l.includes(f.title)) && !out.includes(f.title)).map((f) => offDiff.find((l) => l.includes(f.title)));
+      const unnamedNow = overFailing ? failing.filter((c) => !out.includes(c)) : [];
+      finalBody = [out, ...(dropped.length ? ['', ...dropped] : []), ...(unnamedNow.length ? ['', checksSentence] : [])].join('\n');
+      render = { command: policy.render, status: 'rendered', restored: dropped.length + (unnamedNow.length ? 1 : 0) };
+    } else {
+      render = { command: policy.render, status: `fell back to the plain body: ${r.timedOut ? 'timed out' : r.status !== 0 ? `exit ${r.status}` : 'empty output'}` };
+    }
+  }
+  const fullBody = withPrefix(policy.prefix, finalBody);
   return {
     ok: true,
     payload: {
       repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
       event, capped: event !== verdict ? `${verdict} capped at COMMENT: a check failed${auto === null ? ' (auto-merge state unknown)' : auto ? ' and auto-merge is on' : ''}` : null,
       approved_over_failing: overFailing ? failing : null,
+      render,
       auto_merge: auto ?? null,
       body: fullBody, comments,
     },
@@ -179,6 +208,12 @@ function defaultAutoMerge(repo, pr) {
   const r = gh(['pr', 'view', String(pr), '-R', repo, '--json', 'autoMergeRequest']);
   const v = r.status === 0 ? readJSONText(r.stdout) : undefined;
   return v ? Boolean(v.autoMergeRequest) : null;
+}
+
+const RENDER_TIMEOUT_MS = 30_000;
+function defaultRender(command, input) {
+  const r = spawnSync('sh', ['-c', command], { encoding: 'utf8', input, timeout: RENDER_TIMEOUT_MS });
+  return { status: r.status, stdout: r.stdout ?? '', timedOut: r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM' };
 }
 
 function defaultCheck(run) {
@@ -236,6 +271,7 @@ function main(argv) {
     fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), `${JSON.stringify(r.payload, null, 2)}\n`);
     const p = r.payload;
     const over = p.approved_over_failing ? ` (failing checks, auto-merge off: ${p.approved_over_failing.join(', ')})` : '';
+    if (p.render) console.log(`render: ${p.render.status}${p.render.restored ? ` (${p.render.restored} dropped item(s) added back)` : ''}`);
     console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}${over}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
     console.log('---');
     console.log(p.body);
