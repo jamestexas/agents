@@ -122,6 +122,9 @@ export function validateDef(raw, name) {
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
   if (d.request !== undefined && (!strList(d.request) || !d.request.some((a) => a.includes("{ref}")))) errors.push("request must be a command naming {ref}, like discover's for one item");
+  const notify = d.notify === undefined ? null : isObject(d.notify) ? d.notify : {};
+  if (notify && (!strList(notify.cmd) || notify.cmd.length === 0)) errors.push("notify.cmd must be a command: a non-empty list of strings");
+  if (notify && (!strList(notify.hold_kinds) || notify.hold_kinds.length === 0)) errors.push("notify.hold_kinds must list the hold kinds to notify on, like [\"you\"]");
   const act = isObject(d.act) ? d.act : {};
   if (!strList(act.cmd) || act.cmd.length === 0) errors.push("act.cmd must be a command: a non-empty list of strings");
   const timeout = parseDuration(act.timeout ?? "60m");
@@ -146,6 +149,7 @@ export function validateDef(raw, name) {
       lanes,
       discover: d.discover,
       request: strList(d.request) ? d.request : null,
+      notify: notify && strList(notify.cmd) && strList(notify.hold_kinds) ? { cmd: notify.cmd, hold_kinds: notify.hold_kinds } : null,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
       done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
     },
@@ -296,12 +300,19 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       seen_at: now.toISOString(),
     });
     // Attention is news about an item that is not new work: a reply, a
-    // label. It is announced when it changes and never dispatches anything.
+    // label. A hold is news too: the item wants a person. Each is announced
+    // when it changes, on its own, so replies never mask a hold, and neither
+    // dispatches anything.
     const hold = typeof item.hold === "string" && item.hold ? item.hold : null;
-    const attention = typeof item.attention === "string" && item.attention ? item.attention : hold;
+    const holdKind = hold && typeof item.hold_kind === "string" && item.hold_kind ? item.hold_kind : null;
+    const attention = typeof item.attention === "string" && item.attention ? item.attention : null;
     if (attention !== (rec.attention ?? null)) {
-      if (attention) notices.push({ id: item.id, lane, text: attention, url: rec.url, title: rec.title });
+      if (attention) notices.push({ id: item.id, lane, kind: "attention", text: attention, url: rec.url, title: rec.title });
       rec.attention = attention;
+    }
+    if (hold !== (rec.hold ?? null)) {
+      if (hold) notices.push({ id: item.id, lane, kind: "hold", hold_kind: holdKind, text: hold, url: rec.url, title: rec.title });
+      rec.hold = hold;
     }
     const moved = rec.generation !== item.generation;
     if (rec.status === "running") {
@@ -791,10 +802,32 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     if (p.dispatch.some((d) => d.item.id === id) || ["done", "skipped", "deadletter"].includes(status)) settledRefs.add(ref);
   }
   dropRequests(root, name, settledRefs, now);
-  for (const n of p.notices) appendEvent(root, name, { event: "attention", ...n });
+  for (const n of p.notices) {
+    appendEvent(root, name, { event: n.kind === "hold" ? "hold" : "attention", ...n });
+    if (n.kind === "hold" && def.notify?.hold_kinds.includes(n.hold_kind)) runNotify(root, name, def, n);
+  }
   appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open });
   writeState(root, name, p.state);
   return { def, ...p };
+}
+
+/**
+ * Tells a person about a new hold that waits on them: runs notify.cmd, filled
+ * with the notice's id, url, title, text and hold_kind. Fire and forget: a
+ * failure is an event, never a failed pass.
+ */
+function runNotify(root, name, def, n) {
+  let argv;
+  try {
+    argv = def.notify.cmd.map((a) => fill(a, { machinery: MACHINERY, root, id: n.id, url: n.url ?? "", title: n.title ?? "", text: n.text, hold_kind: n.hold_kind ?? "" }));
+  } catch (e) {
+    appendEvent(root, name, { event: "error", reason: `notify ${n.id}: ${e.message}` });
+    return;
+  }
+  const [cmd, ...args] = argv;
+  execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, timeout: MIN }, (err, _out, stderr) => {
+    if (err) appendEvent(root, name, { event: "error", reason: `notify ${n.id}: ${String(stderr).trim().split("\n").pop() || err.message}` });
+  });
 }
 
 /** Pass after pass until killed. Children outlive a pass; the process waits for none of them. */
