@@ -193,6 +193,53 @@ test("attention is announced once when it changes, and dispatches nothing by its
   assert.deepEqual(p.dispatch, []);
 });
 
+test("a hold is announced on its own, with its kind, even when the item also has attention", () => {
+  const d = def();
+  let p = plan(d, null, [item("a", { attention: "3 replies", hold: "sam approved; still waiting on you", hold_kind: "you" })], NOW);
+  assert.deepEqual(p.notices.map((n) => [n.kind, n.text, n.hold_kind ?? null]), [["attention", "3 replies", null], ["hold", "sam approved; still waiting on you", "you"]], "replies no longer mask the hold");
+  p = plan(d, p.state, [item("a", { attention: "4 replies", hold: "sam approved; still waiting on you", hold_kind: "you" })], NOW);
+  assert.deepEqual(p.notices.map((n) => n.kind), ["attention"], "an unchanged hold is not announced again");
+  p = plan(d, p.state, [item("a", { attention: "4 replies" })], NOW);
+  assert.deepEqual(p.notices, [], "a hold lifting is not news");
+  p = plan(d, p.state, [item("a", { attention: "4 replies", hold: "sam approved; still waiting on you", hold_kind: "you" })], NOW);
+  assert.deepEqual(p.notices.map((n) => n.kind), ["hold"], "a hold that comes back is");
+});
+
+test("notify runs once per new hold of a kind it names, with the item's vars", async (t) => {
+  const out = path.join(os.tmpdir(), `hud-notify-${process.pid}-${Date.now()}.txt`);
+  t.after(() => fs.rmSync(out, { force: true }));
+  const root = loopTree(t, { notify: { cmd: ["sh", "-c", 'printf "%s|%s|%s\\n" "$0" "$1" "$2" >> ' + out, "{id}", "{hold_kind}", "{text}"], hold_kinds: ["you"] } });
+  const found = [
+    item("o/r#1", { hold: "sam approved; still waiting on you", hold_kind: "you" }),
+    item("o/r#2", { hold: "2 checks still running", hold_kind: "ci" }),
+  ];
+  await tick(root, "example", { discover: async () => found });
+  await tick(root, "example", { discover: async () => found });
+  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|you|sam approved; still waiting on you\n", "only the kind it names, and only once");
+});
+
+test("notify fires for a hold on the operator's team as well as on the operator, when both kinds are named", async (t) => {
+  const out = path.join(os.tmpdir(), `hud-notify-team-${process.pid}-${Date.now()}.txt`);
+  t.after(() => fs.rmSync(out, { force: true }));
+  const root = loopTree(t, { notify: { cmd: ["sh", "-c", 'printf "%s|%s\\n" "$0" "$1" >> ' + out, "{id}", "{hold_kind}"], hold_kinds: ["you", "team"] } });
+  const found = [
+    item("o/r#1", { hold: "sam approved at this head; still waiting on you", hold_kind: "you" }),
+    item("o/r#2", { hold: "sam approved at this head; still waiting on org/owners", hold_kind: "team" }),
+    item("o/r#3", { hold: "2 checks still running", hold_kind: "ci" }),
+  ];
+  await tick(root, "example", { discover: async () => found });
+  for (let i = 0; i < 50 && (!fs.existsSync(out) || fs.readFileSync(out, "utf8").split("\n").length < 3); i++) await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(fs.readFileSync(out, "utf8").trim().split("\n").sort(), ["o/r#1|you", "o/r#2|team"]);
+});
+
+test("notify must name a command and the hold kinds it is for", () => {
+  assert.ok(validateDef({ ...RAW, notify: { cmd: [] } }, "example").errors.some((e) => e.startsWith("notify")));
+  assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"], hold_kinds: "you" } }, "example").errors.some((e) => e.startsWith("notify")));
+  assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x", "{id}"], hold_kinds: ["you"] } }, "example").errors, []);
+});
+
 test("an optional per_item_per_day caps how many generations one item starts a day; a retry is not a start", () => {
   const d = def({ caps: { per_day: 20, per_item_per_day: 1, concurrent: 5, attempts: 3 } });
   let p = plan(d, null, [item("a")], NOW);
@@ -511,6 +558,8 @@ test("reviewed at this head by someone else: held while it still waits on you or
   const t = { ...opts, teams: ["org/owners"] };
   assert.equal(toItem(pr({ reviews: approved, reviewRequests: team }), "me", 0, t).hold, "sam approved at this head; still waiting on org/owners");
   assert.equal(toItem(pr({ reviews: approved, reviewRequests: me }), "me", 0, t).hold, "sam approved at this head; still waiting on you");
+  assert.equal(toItem(pr({ reviews: approved, reviewRequests: me }), "me", 0, t).hold_kind, "you");
+  assert.equal(toItem(pr({ reviews: approved, reviewRequests: team }), "me", 0, t).hold_kind, "team");
   const other = toItem(pr({ reviews: approved, reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: "org/else" } }] } }), "me", 0, t);
   assert.equal(other.hold, undefined, "a team you did not name is not you");
   assert.equal(other.skip, "reviewed at this head by sam");
@@ -612,6 +661,7 @@ test("holdForCi: only actionable items that are not green are asked about, and o
   const out = await holdForCi(items(), { ci: true, reviewGated: /codeowners/ }, checks);
   assert.deepEqual(asked, ["red", "gated"]);
   assert.match(out.find((i) => i.id === "red").hold, /checks failing: go-test/);
+  assert.equal(out.find((i) => i.id === "red").hold_kind, "ci");
   assert.equal(out.find((i) => i.id === "gated").hold, undefined, "only the review gate is pending");
   assert.equal(out.find((i) => i.id === "held").hold, "waiting on you", "an earlier hold keeps its reason");
   asked.length = 0;

@@ -88,6 +88,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have | none |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
+| `notify.cmd`, `notify.hold_kinds` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`). Filled with `{id}`, `{url}`, `{title}`, `{text}` and `{hold_kind}`. Fire and forget: a failure is an `error` event | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
 
 Placeholders like `{url}` are filled from, last one winning: the item's own
@@ -118,8 +119,9 @@ Only `id` and `generation` are required. The engine also reads:
 | `waiting_since` | rank within a weight: longest waiting first |
 | `changed_at` | when the generation last changed, for `quiet` |
 | `skip` | a reason not to act; recorded, so the loop can say why |
-| `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced once, never dispatched; when discover stops saying it, the item is ordinary work again |
-| `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched |
+| `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced as a `hold` event when it starts or changes, never dispatched; when discover stops saying it, the item is ordinary work again |
+| `hold_kind` | what the hold waits on, for `notify` to match: the bundled pull-request command says `you`, `team` or `ci` |
+| `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched. Announced apart from a hold, so news never masks one |
 
 Any other field is available to the templates.
 
@@ -230,7 +232,7 @@ Beside the definition, in the tree, so they sync with it:
   for 14 days after its item stops being discovered, so an item that drops out
   and comes back unchanged is not acted on twice.
 - `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
-  `failed`, `deadletter`, `attention`, `error` and `tick`.
+  `failed`, `deadletter`, `attention`, `hold`, `error` and `tick`.
 
 An act's output goes to `.generated/loops/<name>/`, which is not content.
 

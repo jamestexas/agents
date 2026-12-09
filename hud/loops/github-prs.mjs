@@ -206,6 +206,7 @@ export function toItem(pr, me, weight, opts) {
       // call (often a quick approval), not another full review.
       const verb = by.state === "APPROVED" ? "approved" : "requested changes";
       item.hold = `${by.author.login} ${verb} at this head; still waiting on ${waiting.login ? "you" : waiting.combinedSlug}`;
+      item.hold_kind = waiting.login ? "you" : "team";
     } else if (by && opts.skipReviewedAtHead) item.skip = `reviewed at this head by ${by.author.login}`;
   }
   return item;
@@ -308,7 +309,7 @@ export async function holdForCi(items, opts, checks = headChecks) {
   for (const item of items) {
     if (item.skip || item.hold || !item.checks || item.checks === "SUCCESS") continue;
     const why = ciHold(await checks(item), opts.reviewGated);
-    if (why) item.hold = why;
+    if (why) Object.assign(item, { hold: why, hold_kind: "ci" });
   }
   return items;
 }
