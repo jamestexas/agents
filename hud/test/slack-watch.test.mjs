@@ -1,0 +1,217 @@
+// loops/slack-watch.mjs: the watch that runs outside any session. Discover
+// runs a headless detector and turns what it reports into loop items; act
+// handles one item. Claude, the hud CLI, gh and notify are all injected, so
+// nothing here touches Slack, GitHub or a model.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { act, detectorArgv, discover, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
+import { validateDef } from "../loop.mjs";
+
+const CONFIG = {
+  self: "U_ME",
+  loop: "reviews",
+  searches: [
+    { id: "requests", keywords: ["example.com/o/r/pull"], in: ["C_ONE", "C_TWO"] },
+    { id: "dms", keywords: ["example.com/o/r/pull"], channel_types: "im,mpim" },
+  ],
+  commands: { channel: "D_SELF", prefix: ["cc:", "cc "] },
+  thread_days: 7,
+  detector: { model: "haiku", budget_usd: "0.10" },
+  notify: ["notify-me", "{text}"],
+};
+
+const root = (t) => {
+  const r = fs.mkdtempSync(path.join(os.tmpdir(), "hud-watch-"));
+  t.after(() => fs.rmSync(r, { recursive: true, force: true }));
+  return r;
+};
+
+test("parseHits reads HIT and CURSOR lines and ignores anything else", () => {
+  const out = [
+    "Here is the report:",
+    "HIT source=requests channel=C_ONE ts=100.1 thread=- from=U_A class=request text=:pr: https://example.com/o/r/pull/7 - a thing",
+    "HIT source=thread channel=C_ONE ts=101.2 thread=90.0 from=U_B class=reply-fixed text=pushed a fix, can you re-check?",
+    "CURSOR source=requests ts=100.1",
+    "CURSOR source=thread:C_ONE:90.0 ts=101.2",
+  ].join("\n");
+  const { hits, cursors } = parseHits(out);
+  assert.equal(hits.length, 2);
+  assert.deepEqual(hits[0], { source: "requests", channel: "C_ONE", ts: "100.1", thread: null, from: "U_A", class: "request", text: ":pr: https://example.com/o/r/pull/7 - a thing" });
+  assert.equal(hits[1].thread, "90.0");
+  assert.deepEqual(cursors, { requests: "100.1", "thread:C_ONE:90.0": "101.2" });
+});
+
+test("refsIn finds owner/repo#N and pull URLs, once each", () => {
+  assert.deepEqual(refsIn("see <https://github.com/o/r/pull/7|o/r#7> and o/s#3 and https://github.com/o/r/pull/7"), ["o/r#7", "o/s#3"]);
+});
+
+test("toItems: a top-level post with a PR is a request; a thread reply or a PR already watched is not", () => {
+  const threads = [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }];
+  const hits = [
+    { source: "requests", channel: "C_ONE", ts: "100.1", thread: null, from: "U_A", class: "request", text: "https://github.com/o/r/pull/7" },
+    { source: "requests", channel: "C_TWO", ts: "100.2", thread: "80.0", from: "U_A", class: "request", text: "that one: https://github.com/o/r/pull/8" },
+    { source: "requests", channel: "C_TWO", ts: "100.3", thread: null, from: "U_A", class: "request", text: "again https://github.com/o/r/pull/5" },
+    { source: "requests", channel: "C_TWO", ts: "100.4", thread: null, from: "U_ME", class: "request", text: "mine https://github.com/o/r/pull/9" },
+  ];
+  const items = toItems(hits, threads, CONFIG);
+  assert.deepEqual(items.map((i) => [i.kind, i.refs]), [["request", "o/r#7"]]);
+  assert.equal(items[0].id, "slack:C_ONE:100.1");
+  assert.equal(items[0].generation, "100.1");
+});
+
+test("toItems: a reply in a watched thread by someone else is a reply item; your own is not", () => {
+  const threads = [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }];
+  const hits = [
+    { source: "thread:C_ONE:90.0", channel: "C_ONE", ts: "101.2", thread: "90.0", from: "U_B", class: "reply-question", text: "why this way?" },
+    { source: "thread:C_ONE:90.0", channel: "C_ONE", ts: "101.3", thread: "90.0", from: "U_ME", class: "reply-other", text: "because" },
+  ];
+  const items = toItems(hits, threads, CONFIG);
+  assert.deepEqual(items.map((i) => [i.kind, i.class, i.refs]), [["reply", "reply-question", "o/r#5"]]);
+});
+
+test("toItems: a command is yours, in the command channel, with a prefix", () => {
+  const hits = [
+    { source: "commands", channel: "D_SELF", ts: "102.0", thread: null, from: "U_ME", class: "command", text: "cc: status" },
+    { source: "commands", channel: "D_SELF", ts: "102.1", thread: null, from: "U_X", class: "command", text: "cc: pause" },
+    { source: "commands", channel: "D_SELF", ts: "102.2", thread: null, from: "U_ME", class: "command", text: "a note to self" },
+  ];
+  assert.deepEqual(toItems(hits, [], CONFIG).map((i) => [i.kind, i.text]), [["command", "cc: status"]]);
+});
+
+test("detectorArgv: a headless, read-only, budgeted run with every source and watched thread in the prompt", () => {
+  const argv = detectorArgv(CONFIG, { requests: "99.0" }, [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }]);
+  assert.equal(argv[0], "claude");
+  assert.ok(argv.includes("-p"));
+  assert.equal(argv[argv.indexOf("--model") + 1], "haiku");
+  assert.equal(argv[argv.indexOf("--max-budget-usd") + 1], "0.10");
+  const tools = argv[argv.indexOf("--allowedTools") + 1];
+  assert.match(tools, /slack_read_channel/);
+  assert.match(tools, /slack_search_public_and_private/);
+  assert.doesNotMatch(tools, /add_reaction|send_message/, "the detector only reads");
+  const prompt = argv.at(-1);
+  assert.match(prompt, /"id":"requests"/);
+  assert.match(prompt, /"since":"99.0"/);
+  assert.match(prompt, /"channel":"C_ONE","ts":"90.0"/);
+  assert.match(prompt, /D_SELF/);
+});
+
+test("discover: items from the detector, cursors saved only after a good run, and an idle pass is an empty list", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const good = async () => ({ status: 0, stdout: "HIT source=requests channel=C_ONE ts=100.1 thread=- from=U_A class=request text=https://github.com/o/r/pull/7\nCURSOR source=requests ts=100.1\n" });
+  const items = await discover({ root: r, config: cfg, name: "w", runClaude: good });
+  assert.deepEqual(items.map((i) => i.id), ["slack:C_ONE:100.1"]);
+  const state = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8"));
+  assert.equal(state.requests, "100.1");
+  const bad = async () => ({ status: 1, stdout: "", stderr: "boom" });
+  await assert.rejects(discover({ root: r, config: cfg, name: "w", runClaude: bad }), /detector failed: boom/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8")).requests, "100.1", "a failed run moves no cursor");
+  const idle = async () => ({ status: 0, stdout: "CURSOR source=requests ts=100.1\n" });
+  assert.deepEqual(await discover({ root: r, config: cfg, name: "w", runClaude: idle }), []);
+});
+
+test("discover drops a watched thread past its window", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const dir = path.join(r, "watch", "w", "threads");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "C_ONE-90.0.json"), JSON.stringify({ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"], until: "2000-01-01T00:00:00Z" }));
+  let prompt = "";
+  await discover({ root: r, config: cfg, name: "w", runClaude: async (argv) => ((prompt = argv.at(-1)), { status: 0, stdout: "" }) });
+  assert.equal(fs.existsSync(path.join(dir, "C_ONE-90.0.json")), false);
+  assert.doesNotMatch(prompt, /"ts":"90.0"/);
+});
+
+const calls = () => {
+  const log = [];
+  return {
+    log,
+    runHud: async (args) => (log.push(["hud", ...args]), { status: 0, stdout: "requested\n" }),
+    runClaude: async (argv) => (log.push(["claude", argv.at(-1)]), { status: 0, stdout: "OK\n" }),
+    runNotify: async (argv) => (log.push(["notify", ...argv]), { status: 0 }),
+    prState: async (ref) => (ref === "o/r#6" ? "MERGED" : "OPEN"),
+  };
+};
+const actOn = (r, cfg, item, c) => act({ root: r, config: cfg, name: "w", item, now: new Date("2026-06-01T00:00:00Z"), ...c });
+
+test("act on a request: queues each open PR, reacts, watches the thread, and leaves a done mark", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const c = calls();
+  await actOn(r, cfg, { kind: "request", key: "C_ONE-100.1", channel: "C_ONE", ts: "100.1", refs: "o/r#7 o/r#6", text: "x" }, c);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#7"]], "a merged PR is not queued");
+  const react = c.log.find((l) => l[0] === "claude");
+  assert.match(react[1], /add_reaction/);
+  assert.match(react[1], /C_ONE/);
+  assert.match(react[1], /100\.1/);
+  const thread = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "threads", "C_ONE-100.1.json"), "utf8"));
+  assert.deepEqual(thread.refs, ["o/r#7", "o/r#6"]);
+  assert.equal(thread.until, "2026-06-08T00:00:00.000Z");
+  assert.ok(fs.existsSync(path.join(r, "watch", "w", "done", "C_ONE-100.1.json")));
+});
+
+test("act on a reply: a fix re-queues, a question reaches the operator, a thanks or merged PRs end the watch", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const threads = path.join(r, "watch", "w", "threads");
+  fs.mkdirSync(threads, { recursive: true });
+  const watch = (refs) => fs.writeFileSync(path.join(threads, "C_ONE-90.0.json"), JSON.stringify({ channel: "C_ONE", ts: "90.0", refs, until: "2026-06-08T00:00:00Z" }));
+  const reply = (cls, text = "t") => ({ kind: "reply", key: `C_ONE-${cls}`, channel: "C_ONE", ts: "101.0", thread: "90.0", class: cls, refs: "o/r#5", text });
+
+  watch(["o/r#5"]);
+  let c = calls();
+  await actOn(r, cfg, reply("reply-fixed"), c);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#5"]]);
+
+  c = calls();
+  await actOn(r, cfg, reply("reply-question", "why this way?"), c);
+  const n = c.log.find((l) => l[0] === "notify");
+  assert.match(n.at(-1), /o\/r#5/);
+  assert.match(n.at(-1), /why this way\?/);
+  assert.ok(fs.existsSync(path.join(threads, "C_ONE-90.0.json")), "a question keeps the watch");
+
+  c = calls();
+  await actOn(r, cfg, reply("reply-done"), c);
+  assert.equal(fs.existsSync(path.join(threads, "C_ONE-90.0.json")), false, "a thanks ends it");
+
+  watch(["o/r#6"]);
+  c = calls();
+  await actOn(r, cfg, reply("reply-other"), c);
+  assert.equal(fs.existsSync(path.join(threads, "C_ONE-90.0.json")), false, "every PR merged or closed ends it");
+});
+
+test("act on a command hands it to the operator's notify, verbatim", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const c = calls();
+  await actOn(r, cfg, { kind: "command", key: "D_SELF-102.0", channel: "D_SELF", ts: "102.0", text: "cc: status" }, c);
+  assert.deepEqual(c.log.filter((l) => l[0] === "notify"), [["notify", "notify-me", "command from Slack (D_SELF 102.0): cc: status"]]);
+  assert.equal(c.log.some((l) => l[0] === "hud"), false);
+});
+
+test("every item field an act names has a value, since the loop refuses an empty placeholder", () => {
+  const threads = [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }];
+  const hits = [
+    { source: "requests", channel: "C_ONE", ts: "100.1", thread: null, from: "U_A", class: "request", text: "https://github.com/o/r/pull/7" },
+    { source: "thread:C_ONE:90.0", channel: "C_ONE", ts: "101.2", thread: "90.0", from: "U_B", class: "reply-fixed", text: "" },
+    { source: "commands", channel: "D_SELF", ts: "102.0", thread: null, from: "U_ME", class: "command", text: "cc: status" },
+  ];
+  for (const it of toItems(hits, threads, CONFIG)) {
+    for (const k of ["kind", "key", "channel", "ts", "thread", "class", "refs", "text"]) assert.ok(it[k] !== undefined && it[k] !== null && it[k] !== "", `${it.kind}.${k} is empty`);
+  }
+});
+
+test("the loop definition LOOPS.md gives for the watch is valid", () => {
+  const doc = fs.readFileSync(new URL("../docs/LOOPS.md", import.meta.url), "utf8");
+  const at = doc.indexOf("### `loops/slack-watch.mjs`");
+  const block = doc.slice(at).match(/```json\n([\s\S]*?)```/)[1];
+  assert.deepEqual(validateDef(JSON.parse(block), "watch").errors, []);
+});
