@@ -525,6 +525,11 @@ test("a requested pull request is not held or skipped because someone else revie
   const held = toItem(pr({ reviews: approved, reviewRequests: me }), "me", 0, asked);
   assert.equal(held.hold, undefined, "a request is the operator asking: no hold");
   assert.equal(held.skip, undefined);
+  const team = { nodes: [{ requestedReviewer: { combinedSlug: "org/owners" } }] };
+  const teamHeld = toItem(pr({ reviews: approved, reviewRequests: team }), "me", 0, { ...asked, teams: ["org/owners"] });
+  assert.equal(teamHeld.hold, undefined, "nor when it waits on one of the operator's teams");
+  assert.equal(teamHeld.skip, undefined);
+  assert.equal(toItem(pr({ reviews: approved, reviewRequests: team }), "me", 0, { ...opts, teams: ["org/owners"] }).hold, "sam approved at this head; still waiting on org/owners", "unrequested, the team hold still applies");
   assert.equal(toItem(pr({ reviews: approved }), "me", 0, asked).skip, undefined, "and never a skip that would settle the request silently");
   assert.equal(toItem(pr({ isDraft: true }), "me", 0, asked).skip, "draft", "other skips still apply");
   assert.equal(parseArgs(["--pr", "o/r#1", "--requested"]).opts.requested, true);
