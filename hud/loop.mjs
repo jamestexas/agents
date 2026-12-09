@@ -575,10 +575,10 @@ export function parseItems(stdout) {
   return text.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 }
 
-function runDiscover(root, def, argv = def.discover, extra = {}) {
+function runDiscover(root, def, argv = def.discover, extra = {}, env = {}) {
   const [cmd, ...args] = argv.map((a) => fill(a, { machinery: MACHINERY, root, ...extra }));
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root, ...env }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
       try {
         resolve(parseItems(stdout));
@@ -736,7 +736,9 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   // own one-item command, then planned like any other (quiet, holds, caps,
   // done marks), ahead of the rest, outside hours, and even outside every
   // lane. Each is settled once its item is dispatched, done, skipped or gone.
-  const one = discoverOne ?? ((ref) => runDiscover(root, def, def.request, { ref }));
+  // HUD_LOOP_REQUEST=1 tells the command the item was asked for, so it can
+  // drop the rules that only exist to spare reviews nobody asked for.
+  const one = discoverOne ?? ((ref) => runDiscover(root, def, def.request, { ref }, { HUD_LOOP_REQUEST: "1" }));
   const requests = def.request ? readRequests(root, name, now) : [];
   const requestedIds = new Map();
   const settledRefs = new Set();
