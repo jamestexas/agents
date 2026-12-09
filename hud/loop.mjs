@@ -56,11 +56,11 @@ export const BACKOFF_MAX = 4 * 60 * MIN;
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const strList = (v) => Array.isArray(v) && v.every((s) => typeof s === "string");
 
-/** "20m", "45s", "2h" in milliseconds; null for anything else. */
+/** "20m", "45s", "2h", "7d" in milliseconds; null for anything else. */
 export function parseDuration(v) {
-  const m = /^(\d+)(s|m|h)$/.exec(String(v ?? ""));
+  const m = /^(\d+)(s|m|h|d)$/.exec(String(v ?? ""));
   if (!m || Number(m[1]) === 0) return null;
-  return Number(m[1]) * { s: 1000, m: MIN, h: 60 * MIN }[m[2]];
+  return Number(m[1]) * { s: 1000, m: MIN, h: 60 * MIN, d: DAY_MS }[m[2]];
 }
 
 /**
@@ -128,6 +128,15 @@ export function validateDef(raw, name) {
   if (notify && (!kindsOk(notify.hold_kinds) || !kindsOk(notify.attention_kinds) || (notify.hold_kinds === undefined && notify.attention_kinds === undefined))) {
     errors.push("notify must list the hold_kinds and/or attention_kinds to notify on, like hold_kinds: [\"you\"]");
   }
+  let oldest = null;
+  if (d.oldest !== undefined) {
+    const o = isObject(d.oldest) ? d.oldest : {};
+    if (!Number.isInteger(o.per_day) || o.per_day < 1) errors.push("oldest.per_day must be a whole number of at least 1");
+    const minAge = o.min_age === undefined ? 0 : parseDuration(o.min_age);
+    if (minAge === null) errors.push('oldest.min_age must look like "7d" or "36h"');
+    if (o.holds !== undefined && !strList(o.holds)) errors.push("oldest.holds must list hold kinds, like [\"team\"]");
+    oldest = { per_day: o.per_day, min_age: minAge ?? 0, holds: strList(o.holds) ? o.holds : [] };
+  }
   const act = isObject(d.act) ? d.act : {};
   if (!strList(act.cmd) || act.cmd.length === 0) errors.push("act.cmd must be a command: a non-empty list of strings");
   const timeout = parseDuration(act.timeout ?? "60m");
@@ -149,6 +158,7 @@ export function validateDef(raw, name) {
       vars: isObject(d.vars) ? d.vars : {},
       hours,
       caps,
+      oldest,
       lanes,
       discover: d.discover,
       request: strList(d.request) ? d.request : null,
@@ -286,7 +296,20 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   if (state.day !== day) {
     state.day = day;
     state.dispatched_today = 0;
+    if (def.oldest) state.oldest_today = 0;
   }
+  if (def.oldest) state.oldest_today ??= 0;
+  // Old enough for an oldest slot: by when the item was opened, which says
+  // how long the work has existed. waiting_since is the fallback; it restarts
+  // each time the operator reviews, so it understates a long-stuck item.
+  const ageOf = (item) => {
+    const at = Date.parse(item.created_at ?? item.waiting_since ?? "");
+    return Number.isNaN(at) ? null : t - at;
+  };
+  const oldEnough = (item) => {
+    const age = ageOf(item);
+    return Boolean(def.oldest) && age !== null && age >= def.oldest.min_age;
+  };
   const seen = new Set();
   const notices = [];
   const eligible = [];
@@ -336,7 +359,11 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       skipped.push({ id: item.id, lane, reason: item.skip });
       continue;
     }
-    if (hold) {
+    // An oldest slot may go through the hold kinds it names (a pull request
+    // someone else approved that now waits on the operator's team): such an
+    // item is a candidate for an oldest slot only, and held if it gets none.
+    const through = Boolean(hold) && oldEnough(item) && def.oldest.holds.includes(holdKind);
+    if (hold && !through) {
       // Held: it wants a person, not the act. Visible, announced, never dispatched.
       Object.assign(rec, { status: "held", reason: hold });
       skipped.push({ id: item.id, lane, reason: `held: ${hold}` });
@@ -383,7 +410,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       }
     }
     rec.status = "queued";
-    eligible.push({ item, lane, rec });
+    eligible.push({ item, lane, rec, hold: through ? hold : null });
   }
   // Forget what is no longer discovered, unless it is running; keep a done
   // generation for REMEMBER_DAYS so an item that drops out of discovery and
@@ -401,11 +428,27 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       String(a.item.waiting_since ?? a.rec.seen_at).localeCompare(String(b.item.waiting_since ?? b.rec.seen_at)) ||
       a.item.id.localeCompare(b.item.id),
   );
+  // Requests first; then the day's oldest slots, oldest first; then the rest
+  // in the order above. An item that only an oldest slot could take (through
+  // a hold) and gets none is held as discover said.
+  const requested = eligible.filter((e) => e.item.requested === true);
+  const picks = def.oldest
+    ? eligible
+        .filter((e) => e.item.requested !== true && oldEnough(e.item))
+        .sort((a, b) => ageOf(b.item) - ageOf(a.item) || a.item.id.localeCompare(b.item.id))
+        .slice(0, Math.max(0, def.oldest.per_day - state.oldest_today))
+    : [];
+  for (const e of picks) e.oldest = true;
+  const ordered = [...requested, ...picks, ...eligible.filter((e) => e.item.requested !== true && !e.oldest && !e.hold)];
+  for (const e of eligible.filter((x) => x.hold && !x.oldest)) {
+    Object.assign(e.rec, { status: "held", reason: e.hold });
+    skipped.push({ id: e.item.id, lane: e.lane, reason: `held: ${e.hold}` });
+  }
   const running = Object.values(state.items).filter((r) => r.status === "running").length;
   let slots = Math.min(def.caps.concurrent - running, def.caps.per_day - state.dispatched_today);
   const open = inHours(def, now);
   const dispatch = [];
-  for (const e of eligible) {
+  for (const e of ordered) {
     let reason = null;
     if (!open && e.item.requested !== true) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
@@ -413,7 +456,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
     } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
     if (reason) {
-      skipped.push({ id: e.item.id, lane: e.lane, reason });
+      if (e.hold) Object.assign(e.rec, { status: "held", reason: e.hold });
+      skipped.push({ id: e.item.id, lane: e.lane, reason: e.hold ? `held: ${e.hold}` : reason });
       continue;
     }
     slots--;
@@ -424,7 +468,9 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       e.rec.started_today = e.rec.started_day === day ? (e.rec.started_today ?? 0) + 1 : 1;
       e.rec.started_day = day;
     }
-    dispatch.push({ item: e.item, lane: e.lane });
+    e.rec.picked = e.oldest ? "oldest" : null;
+    if (e.oldest) state.oldest_today++;
+    dispatch.push({ item: e.item, lane: e.lane, ...(e.oldest ? { oldest: true } : {}) });
   }
   return { state, dispatch, skipped, notices, open };
 }
@@ -682,7 +728,7 @@ export function reap(root, def, state, { now = Date.now(), machine = machineId()
   }
 }
 
-function dispatchOne(root, def, state, { item, lane }, onExit) {
+function dispatchOne(root, def, state, { item, lane, oldest = false }, onExit) {
   const session = crypto.randomUUID();
   // Template values, last wins: the item's own fields, the loop's vars, the
   // lane's vars, then the act's session, lane and root.
@@ -709,7 +755,7 @@ function dispatchOne(root, def, state, { item, lane }, onExit) {
     log: path.relative(root, log),
     vars: Object.fromEntries(Object.entries(vars).filter(([k]) => !["machinery", "root"].includes(k))),
   });
-  appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, generation: item.generation, session, url: rec.url, title: rec.title });
+  appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, ...(oldest ? { oldest: true } : {}), generation: item.generation, session, url: rec.url, title: rec.title });
   children.set(item.id, child);
   const timer = setTimeout(() => {
     child.timedOut = true;
@@ -924,6 +970,7 @@ function rowsOf(tree, name) {
         started: r.started ?? null,
         finished: r.finished ?? null,
         next_at: r.next_at ?? null,
+        picked: r.picked ?? null,
         dispatched_today: s.dispatched_today ?? 0,
         last_tick: s.last_tick?.at ?? null,
       });
@@ -937,7 +984,7 @@ function statusText(root, name, store = null) {
   const s = readState(root, name);
   const out = [`# ${name}${store ? ` (on ${store})` : ""}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
-  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.oldest ? `${s.oldest_today ?? 0}/${def.oldest.per_day} oldest slots, ` : ""}${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
@@ -946,7 +993,7 @@ function statusText(root, name, store = null) {
     const inLane = items.filter(([, r]) => (r.lane ?? OTHER) === lane);
     if (!inLane.length) continue;
     out.push("", `## ${lane} (${inLane.length})`);
-    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
+    for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.picked === "oldest" && r.status === "running" ? "  [oldest slot]" : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
   }
   return out.join("\n");
 }
@@ -980,7 +1027,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       const p = await tick(root, need(), { dryRun: flags.has("--dry-run") });
       const w = (s) => process.stdout.write(s + "\n");
       w(`${flags.has("--dry-run") ? "would dispatch" : "dispatched"} ${p.dispatch.length}${p.open ? "" : " (outside hours)"}:`);
-      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.item.title ? `  ${d.item.title}` : ""}`);
+      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.oldest ? "  [oldest slot]" : ""}${d.item.title ? `  ${d.item.title}` : ""}`);
       for (const n of p.notices) w(`  attention ${n.id}: ${n.text}`);
       w(`waiting ${p.skipped.length}:`);
       for (const s of p.skipped) w(`  ${s.lane.padEnd(14)} ${s.id}  — ${s.reason}`);

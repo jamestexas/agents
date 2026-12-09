@@ -186,6 +186,7 @@ export function toItem(pr, me, weight, opts) {
     paths: (pr.files?.nodes ?? []).map((f) => f.path),
     tickets: [...new Set(text.match(TICKET) ?? [])],
     weight,
+    created_at: pr.createdAt ?? null,
     waiting_since: lastMine ?? pr.createdAt,
     changed_at: pr.commits?.nodes?.[0]?.commit?.committedDate ?? null,
     checks: pr.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null,
