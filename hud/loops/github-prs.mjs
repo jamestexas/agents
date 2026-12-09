@@ -194,7 +194,20 @@ export function toItem(pr, me, weight, opts) {
       .map(([g]) => g),
   };
   const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
+  // Your latest review asked for changes, at a head the PR has since moved
+  // past: your block is what stands between the PR and its merge, and the
+  // work is checking whether the blockers are fixed. Its own state: it is
+  // dispatched (the review decides between a narrow prior-only check and a
+  // full re-review), never held or skipped because someone else reviewed the
+  // new head, and announced so the operator hears of it.
+  const latestMine = reviews.filter((r) => r.author?.login === me && r.state !== "PENDING").sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt))).at(-1);
+  const blockingStale = latestMine?.state === "CHANGES_REQUESTED" && latestMine.commit?.oid && latestMine.commit.oid !== pr.headRefOid;
   if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;
+  if (blockingStale) {
+    item.blocking_stale = true;
+    item.attention_kind = "blocking";
+    item.attention = `your changes-requested review stands at ${latestMine.commit.oid.slice(0, 7)}; the head is now ${String(pr.headRefOid).slice(0, 7)}${replies ? `, ${replies} ${replies === 1 ? "reply" : "replies"} since` : ""}`;
+  }
   if (pr.isDraft) item.skip = "draft";
   else if (author === me) item.skip = "your own pull request";
   else if (mineAtHead) item.skip = "you reviewed this head";
@@ -207,9 +220,10 @@ export function toItem(pr, me, weight, opts) {
     // Still waiting on you: a pending request to you, or to a team you named.
     const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
     const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
-    // A request is the operator asking for this review, so neither rule
-    // below applies: both exist to spare a review nobody asked for.
-    if (opts.requested) {
+    // A request is the operator asking for this review, and a block of
+    // yours at an older head is yours to lift, so neither rule below
+    // applies: both exist to spare a review nobody asked for.
+    if (opts.requested || blockingStale) {
       // reviewed by someone else at this head: noted, never held or skipped
     } else if (by && waiting) {
       // Someone else reviewed this head and it still waits on you: a person's
