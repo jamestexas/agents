@@ -323,8 +323,16 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
   Cursors move only after a good detector run.
 - **act** handles one item:
   - `request`: a top-level post naming a PR nobody has asked for yet. Each
-    open PR is queued on the review loop with `hud loop request`, the message
-    gets 👀, and its thread is watched for `thread_days` (default 7). A reply
+    open PR that is yours is queued on the review loop with `hud loop
+    request`, the message gets 👀, and its thread is watched for
+    `thread_days` (default 7). A PR is yours when it requests your GitHub
+    login (`github`, or `gh api user` when unset) or one of `teams` (matched
+    with or without the org), or when you have reviewed it before, since a
+    review clears the request. A shared channel carries other teams' PRs
+    too; those are left alone, and so is a PR that can't be read. A direct
+    message to you (an IM channel) is exempt: asking you is the request.
+    When nothing in a post is yours there is no queue, no 👀 and no thread,
+    and the done mark lists each skipped PR with its reason. A reply
     carrying a link, or a second post of the same PR, is not a request.
   - `reply`: someone else's reply in a watched thread. A fix or a re-request
     queues each open PR again; a question or pushback reaches the operator
@@ -366,6 +374,8 @@ and the config:
     { "id": "dms", "keywords": ["github.com/<org>/<repo>/pull"], "channel_types": "im,mpim" }
   ],
   "commands": { "channel": "<your self-DM id>", "prefix": ["cc:", "cc "] },
+  "github": "<your GitHub login>",
+  "teams": ["<org>/<team slug>"],
   "thread_days": 7,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
   "notify": ["<a command that reaches you>", "{text}"]

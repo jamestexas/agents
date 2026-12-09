@@ -12,8 +12,10 @@
 //       session and no chat.
 //   slack-watch.mjs act --config <file> --name <loop> --kind <k> --key <k> ...
 //       handles one item:
-//         request  queue each open PR on the review loop (`hud loop request`),
-//                  react 👀 to the message, watch its thread
+//         request  queue each open PR that requests you or one of your
+//                  teams (or that you reviewed before; any PR in a DM to
+//                  you) on the review loop (`hud loop request`), react 👀 to
+//                  the message, watch its thread; nothing yours, no act
 //         reply    a reply by someone else in a watched thread: a fix or a
 //                  re-request queues each open PR again; a question reaches
 //                  the operator through notify; a thanks, or every PR merged
@@ -181,6 +183,43 @@ const defaultPrState = async (ref) => {
   return r.status === 0 ? r.stdout.trim() : null;
 };
 
+const defaultPrInfo = async (ref) => {
+  const m = ref.match(/^(.+)#(\d+)$/);
+  if (!m) return null;
+  const r = await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state,reviewRequests,latestReviews"]);
+  if (r.status !== 0) return null;
+  try {
+    const v = JSON.parse(r.stdout);
+    return {
+      state: v.state,
+      // A team comes back as org/slug or a bare slug; a person as a login.
+      requested: (v.reviewRequests ?? []).map((q) => q.login ?? q.slug ?? q.name).filter(Boolean),
+      reviewed: (v.latestReviews ?? []).map((q) => q.author?.login).filter(Boolean),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const defaultGithubLogin = async () => {
+  const r = await exec(["gh", "api", "user", "--jq", ".login"]);
+  return r.status === 0 ? r.stdout.trim() || null : null;
+};
+
+const teamKey = (t) => String(t).toLowerCase().split("/").pop();
+
+/**
+ * Whether a pull request is the operator's to review: it requests them or one
+ * of their teams, or they have reviewed it before (a review clears the
+ * request, so a re-review would otherwise look like someone else's).
+ */
+export function forOperator(info, { login, teams }) {
+  const want = new Set((teams ?? []).map(teamKey));
+  const me = login ? String(login).toLowerCase() : null;
+  if (me && (info.reviewed ?? []).some((l) => String(l).toLowerCase() === me)) return true;
+  return (info.requested ?? []).some((q) => (me && String(q).toLowerCase() === me) || want.has(teamKey(q)));
+}
+
 /** Handles one item; leaves done/<key>.json. */
 export async function act({
   root,
@@ -192,6 +231,8 @@ export async function act({
   runClaude = (argv) => exec(argv, { cwd: root }),
   runNotify = (argv) => exec(argv, { cwd: root }),
   prState = defaultPrState,
+  prInfo = defaultPrInfo,
+  githubLogin = defaultGithubLogin,
 }) {
   const cfg = typeof config === "string" ? readJSON(config) : config;
   if (!cfg) throw new Error(`no watch config at ${config}`);
@@ -215,13 +256,32 @@ export async function act({
     await runNotify(cfg.notify.map((a) => a.replaceAll("{text}", text)));
   };
 
+  let skipped = null;
   if (item.kind === "request") {
-    await queue(await open());
-    const prompt = `Call ${REACT_TOOL} once with channel_id "${item.channel}", message_ts "${item.ts}", emoji "eyes". Output only OK or the error.`;
-    await runClaude(["claude", "-p", "--model", cfg.detector?.model ?? "haiku", "--max-budget-usd", "0.05", "--allowedTools", REACT_TOOL, "--", prompt]);
-    fs.mkdirSync(threadsDir, { recursive: true });
-    const until = new Date(now.getTime() + (cfg.thread_days ?? 7) * DAY).toISOString();
-    fs.writeFileSync(threadFile(item.channel, item.ts), `${JSON.stringify({ channel: item.channel, ts: item.ts, refs, until }, null, 2)}\n`);
+    // Queue only what is the operator's: a channel shared with other teams
+    // carries their PRs too. A direct message (an IM channel) asking the
+    // operator is the request, whoever the PR requests. A PR that can't be
+    // read is not queued: the operator's budget is worth more than a guess.
+    const direct = String(item.channel).startsWith("D");
+    const login = cfg.github ?? (direct ? null : await githubLogin());
+    const take = [];
+    skipped = [];
+    for (const r of refs) {
+      const info = await prInfo(r);
+      if (!info) skipped.push({ ref: r, reason: "could not read the pull request" });
+      else if (info.state !== "OPEN") skipped.push({ ref: r, reason: `the pull request is ${String(info.state).toLowerCase()}` });
+      else if (!direct && !forOperator(info, { login, teams: cfg.teams })) skipped.push({ ref: r, reason: "not requested from you or your teams" });
+      else take.push(r);
+    }
+    // Nothing the operator's: no queue, no reaction, no thread to watch.
+    if (take.length) {
+      await queue(take);
+      const prompt = `Call ${REACT_TOOL} once with channel_id "${item.channel}", message_ts "${item.ts}", emoji "eyes". Output only OK or the error.`;
+      await runClaude(["claude", "-p", "--model", cfg.detector?.model ?? "haiku", "--max-budget-usd", "0.05", "--allowedTools", REACT_TOOL, "--", prompt]);
+      fs.mkdirSync(threadsDir, { recursive: true });
+      const until = new Date(now.getTime() + (cfg.thread_days ?? 7) * DAY).toISOString();
+      fs.writeFileSync(threadFile(item.channel, item.ts), `${JSON.stringify({ channel: item.channel, ts: item.ts, refs: take, until }, null, 2)}\n`);
+    }
   } else if (item.kind === "reply") {
     const tf = threadFile(item.channel, item.thread);
     const live = await open();
@@ -235,7 +295,8 @@ export async function act({
   }
   const done = dirOf(root, name, "done");
   fs.mkdirSync(done, { recursive: true });
-  fs.writeFileSync(path.join(done, `${safe(item.key)}.json`), `${JSON.stringify({ key: item.key, kind: item.kind, done: true }, null, 2)}\n`);
+  const mark = { key: item.key, kind: item.kind, done: true, ...(skipped?.length ? { skipped } : {}) };
+  fs.writeFileSync(path.join(done, `${safe(item.key)}.json`), `${JSON.stringify(mark, null, 2)}\n`);
 }
 
 function parseFlags(argv) {
