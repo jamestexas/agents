@@ -19,7 +19,10 @@
 //   - check.mjs fails;
 //   - work/freshness.json is missing, or says the PR closed or the head moved;
 //   - there is no posting policy, or the PR's author is discuss-only in it;
-//   - work/post.md is missing or empty.
+//   - work/post.md is missing or empty;
+//   - a person (not a bot) reviewed or opened a thread since the run read the
+//     PR, and work/post.md does not name them: the operator okayed the review
+//     they saw, so what came in after goes back to them and into the body.
 // The event is the run's verdict, capped at COMMENT when freshness saw a
 // failed check, unless the policy says `failed_checks: cap_if_automerge` and
 // auto-merge is off on the PR: then nothing merges on the approval alone, the
@@ -30,7 +33,8 @@
 // send refuses unless the staged payload is for <head>, the live PR is open
 // at <head>, the run is not posted yet, and the PR is not the operator's own
 // (stage only, by policy), and, for an approval staged over failing checks,
-// unless auto-merge is still off. The head is an argument on purpose: whoever asks
+// unless auto-merge is still off, and unless no person has reviewed since
+// it was staged. The head is an argument on purpose: whoever asks
 // to post names the commit they read, and nothing else gets posted.
 //
 // The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
@@ -62,6 +66,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { classify, lineRange } from './postable.mjs';
+import { isBot, isBotLogin } from './bots.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
@@ -143,6 +148,19 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
   const body = readText(path.join(run, 'work', 'post.md'))?.trim();
   if (!body) reasons.push('no work/post.md: the body is written before staging');
 
+  // What another person reviewed or asked since the run read the PR. The
+  // operator okayed the review they saw, so the body must show this was
+  // weighed: it names each such reviewer. Plain PR comments and bots do not
+  // count; they rarely change a verdict and would make every post a roll call.
+  const newActivity = (fresh?.activity ?? []).filter((a) => (a.kind === 'review' || a.kind === 'thread') && !isBot(a));
+  if (body) {
+    const by = new Map();
+    for (const a of newActivity) by.set(a.author, (by.get(a.author) ?? 0) + 1);
+    for (const [who, n] of by) {
+      if (!body.includes(who)) reasons.push(`${who} posted ${n} item(s) since the review, and work/post.md does not name them; show them to the operator, then weigh them in the body`);
+    }
+  }
+
   const verdict = EVENTS[s.verdict];
   if (!verdict && s.verdict !== 'PRELIMINARY') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
   if (reasons.length) return { ok: false, reasons };
@@ -198,6 +216,9 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       approved_over_failing: overFailing ? failing : null,
       render,
       auto_merge: auto ?? null,
+      new_activity: newActivity,
+      staged_at: new Date().toISOString(),
+      viewer: s.viewer ?? null,
       body: fullBody, comments,
     },
   };
@@ -235,12 +256,20 @@ export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
   if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
   if (payload.stage_only) reasons.push('the operator\'s own PR: staged, not posted');
   if (reasons.length) return { ok: false, reasons };
-  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest']);
+  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest,reviews']);
   const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
   if (payload.approved_over_failing && now.autoMergeRequest !== null) reasons.push('auto-merge is on now (or unreadable), and this approval was staged over failing checks; stage again');
+  // A review that landed after staging was seen by no one who okayed this post.
+  if (payload.staged_at) {
+    const viewer = payload.viewer ?? s.viewer;
+    const late = new Set((Array.isArray(now.reviews) ? now.reviews : [])
+      .filter((r) => r?.submittedAt > payload.staged_at && r.author?.login !== viewer && !isBotLogin(r.author?.login))
+      .map((r) => r.author.login));
+    for (const who of late) reasons.push(`${who} reviewed after this was staged; stage again and weigh it`);
+  }
   if (reasons.length) return { ok: false, reasons };
   const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(review));

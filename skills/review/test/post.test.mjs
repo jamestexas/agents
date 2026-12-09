@@ -154,11 +154,11 @@ function staged(over = {}, autoMerge = () => false) {
   fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
   return run;
 }
-const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest }), stderr: '' };
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews }), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
   fn.calls = calls;
@@ -247,4 +247,48 @@ test('stage: with no render set, nothing is run', () => {
   const { run, root } = runDir();
   const p = stage(run, { root, runCheck: ok, runRender: () => { throw new Error('not asked'); } }).payload;
   assert.equal(p.render, null);
+});
+
+// ---- activity another reviewer posted after the review
+
+const newReview = (over = {}) => ({ kind: 'review', author: 'peer', at: '2026-01-02T00:00:00Z', where: null, text: 'Verdict: no blockers.', ...over });
+
+test('stage: a body that does not name a reviewer who posted since the review is refused', () => {
+  const { run, root } = runDir({ fresh: { activity: [newReview(), newReview({ kind: 'thread', where: 'svc/a.go:11', text: 'Question: why?' })] } });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /peer posted 2 item\(s\) since the review.*work\/post\.md does not name them/);
+});
+
+test('stage: naming the new reviewer passes and the payload lists what came in', () => {
+  const { run, root } = runDir({ body: 'TL;DR: fine. peer\'s question on svc/a.go is open; nothing here blocks on it.', fresh: { activity: [newReview()] } });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.deepEqual(r.payload.new_activity.map((a) => [a.kind, a.author]), [['review', 'peer']]);
+  assert.match(r.payload.staged_at, /^\d{4}-\d\d-\d\dT/);
+});
+
+test('stage: bot activity and plain PR comments need no naming', () => {
+  const { run, root } = runDir({ fresh: { activity: [newReview({ author: 'scanner[bot]' }), newReview({ author: 'x', bot: true }), newReview({ kind: 'comment', author: 'tracker' })] } });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.deepEqual(r.payload.new_activity, []);
+});
+
+test('send: a human review submitted after staging is refused until it is staged again', () => {
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews: [{ author: { login: 'peer' }, submittedAt: later }] }) });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /peer reviewed after this was staged; stage again and weigh it/);
+});
+
+test('send: earlier reviews, the operator\'s own and bots\' do not block', () => {
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const reviews = [
+    { author: { login: 'peer' }, submittedAt: '2000-01-01T00:00:00Z' },
+    { author: { login: 'me' }, submittedAt: later },
+    { author: { login: 'scanner[bot]' }, submittedAt: later },
+  ];
+  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
 });

@@ -132,3 +132,13 @@ test('the CLI exits 1 when the head moved, and writes freshness.json either way'
   assert.equal(JSON.parse(fs.readFileSync(path.join(run, 'work', 'freshness.json'), 'utf8')).verdict_cap, 'COMMENT');
   fs.rmSync(tmp, { recursive: true, force: true });
 });
+
+test('activity carries whether its author is a bot, from is_bot or the login', () => {
+  const recheckContext = { reviews: { items: [
+    { kind: 'review', author: 'scanner[bot]', at: '2026-01-01T11:00:00Z', body: 'x' },
+    { kind: 'review', author: 'flagged', is_bot: true, at: '2026-01-01T11:00:00Z', body: 'x' },
+    { kind: 'review', author: 'person', at: '2026-01-01T11:00:00Z', body: 'x' },
+  ] } };
+  const r = assess(base({ recheckContext }));
+  assert.deepEqual(r.activity.map((a) => [a.author, a.bot]), [['scanner[bot]', true], ['flagged', true], ['person', false]]);
+});
