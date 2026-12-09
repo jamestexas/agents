@@ -367,11 +367,20 @@ else
 fi
 node "$HERE/packs-match.mjs" "${PACK_FILES[@]}" < "$OUTDIR/git/files" > "$OUTDIR/packs.json"
 
-jq -c '.matched[]' "$OUTDIR/packs.json" | while read -r pack; do
+# Packs run concurrently, REVIEW_PACK_JOBS at a time (default 4); a pack's
+# own probes stay in order, since a later one may read an earlier one's
+# output. Each pack writes its manifest rows to its own file, so no two
+# writers share the manifest, and the rows are merged in packs.json order
+# afterwards: the manifest, and so manifest.sha256, come out exactly as a
+# one-at-a-time run would write them. Batches rather than `wait -n`, which
+# macOS's bash 3.2 lacks.
+run_pack() {  # <index> <pack json>
+    local idx="$1" pack="$2" name pt pname cmd
+    MANIFEST="$OUTDIR/.packs/$idx.json"; jq -n '{probes: []}' > "$MANIFEST"
     name="$(jq -r .name <<<"$pack")"
-    needs=(); while read -r b; do [ -n "$b" ] && needs+=(--needs "$b"); done < <(jq -r '.needs[]?' <<<"$pack")
+    local needs=(); while read -r b; do [ -n "$b" ] && needs+=(--needs "$b"); done < <(jq -r '.needs[]?' <<<"$pack")
     # a pack may raise (or lower) the per-probe time limit: `timeout: <seconds>`
-    ptimeout=(); pt="$(jq -r '.timeout // empty' <<<"$pack")"; [ -n "$pt" ] && ptimeout=(--timeout "$pt")
+    local ptimeout=(); pt="$(jq -r '.timeout // empty' <<<"$pack")"; [ -n "$pt" ] && ptimeout=(--timeout "$pt")
     # @json keeps a block-scalar command on one line; a pack may carry only a question
     jq -r '(.probes // {}) | to_entries[] | "\(.key)\t\(.value|@json)"' <<<"$pack" | while IFS=$'\t' read -r pname cmd; do
         cmd="$(jq -r . <<<"$cmd")"
@@ -384,7 +393,26 @@ jq -c '.matched[]' "$OUTDIR/packs.json" | while read -r pack; do
             --env "SKILL_DIR=$SKILL_DIR" \
             -- bash -c "$cmd" < /dev/null
     done
+}
+rm -rf "$OUTDIR/.packs"; mkdir -p "$OUTDIR/.packs"
+PACK_JOBS="${REVIEW_PACK_JOBS:-4}"
+[[ "$PACK_JOBS" =~ ^[1-9][0-9]*$ ]] || die "REVIEW_PACK_JOBS must be a positive integer, got '$PACK_JOBS'"
+PACKS=(); while IFS= read -r pack; do PACKS+=("$pack"); done < <(jq -c '.matched[]' "$OUTDIR/packs.json")
+i=0
+while [ "$i" -lt "${#PACKS[@]}" ]; do
+    j=0
+    while [ "$j" -lt "$PACK_JOBS" ] && [ "$i" -lt "${#PACKS[@]}" ]; do
+        ( run_pack "$i" "${PACKS[$i]}" ) &
+        i=$((i + 1)); j=$((j + 1))
+    done
+    wait
 done
+rows=(); for ((k = 0; k < ${#PACKS[@]}; k++)); do rows+=("$OUTDIR/.packs/$k.json"); done
+if [ "${#rows[@]}" -gt 0 ]; then
+    tmp="$(mktemp "$MANIFEST.XXXXXX")"
+    jq -s '.[0] + {probes: (.[0].probes + ([.[1:][].probes] | add // []))}' "$MANIFEST" "${rows[@]}" > "$tmp" && mv "$tmp" "$MANIFEST"
+fi
+rm -rf "$OUTDIR/.packs"
 
 # manifest hash: the replay check compares this across runs, so timestamps
 # are left out and keys are sorted
