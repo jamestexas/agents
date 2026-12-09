@@ -14,7 +14,8 @@
 // judgement of it.
 //
 // stage refuses, naming every reason, when:
-//   - the run has not rendered, or was a --fast first look (PRELIMINARY);
+//   - the run has not rendered, or was a --fast first look (PRELIMINARY), or
+//     a prior-only check (notify-only by design);
 //   - the run was already posted;
 //   - check.mjs fails;
 //   - work/freshness.json is missing, or says the PR closed or the head moved;
@@ -128,6 +129,7 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
   if (s.verdict === 'PRELIMINARY' || s.mode === 'fast') reasons.push('a --fast first look (PRELIMINARY) is never posted');
+  if (s.mode === 'prior-only') reasons.push('a prior-only check is notify-only: it is shown to the operator, never posted; approve by hand or run a full re-review');
   if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
   if (!runCheck(run)) reasons.push('check.mjs fails; fix the run before posting');
 

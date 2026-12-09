@@ -567,7 +567,7 @@ const PR_LISTS = {
   files: "nodes{path additions deletions changeType}",
   labels: "nodes{name}",
   closingIssuesReferences: "nodes{number repository{name owner{login}}}",
-  reviews: "nodes{author{login __typename} state submittedAt url body}",
+  reviews: "nodes{author{login __typename} state submittedAt url body commit{oid}}",
   comments: "nodes{author{login __typename} createdAt url body}",
 };
 
@@ -696,7 +696,7 @@ export async function prContext({ repo, number, similar }, client) {
       ...(meta.reviews ?? []).map((r) => ({
         kind: "review", author: login(r), is_bot: authoredByBot(r),
         state: r.state ?? "COMMENTED", at: r.submittedAt ?? null,
-        url: r.url ?? null, body: r.body ?? "",
+        url: r.url ?? null, body: r.body ?? "", commit: r.commit?.oid ?? null,
       })),
       ...(meta.comments ?? []).map((c) => ({
         kind: "comment", author: login(c), is_bot: authoredByBot(c),

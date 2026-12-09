@@ -298,6 +298,20 @@ or the folder has a legacy artifact (`structural-review.md`,
 by script like everything else in phase 1, never recalled from this
 conversation.
 
+**Same head: no new run.** Before anything else, check whether the run
+already in `<run>` covers the live head:
+
+```bash
+HEAD=$(gh pr view <N> -R <owner/repo> --json headRefOid --jq .headRefOid)
+node $SKILL/scripts/prior-context.mjs <run> reuse "$HEAD" && exit   # prints `reuse: <verdict> at <head> ...`
+```
+
+When it prints `reuse:`, hand that run back as the result (its verdict,
+`review.md`, whether it was posted) and say no new review ran because the
+head has not moved. New threads or reviews since are weighed at post time,
+by `post.mjs`'s activity gate, not by reviewing the same code again.
+`--deep` or an explicit request for a fresh review overrides this.
+
 **Phase 1 order.** Each step needs the one before it:
 
 ```bash
@@ -305,7 +319,31 @@ node $SKILL/scripts/state.mjs <run> init --pending --new pr=<owner/repo#N> mode=
 SINCE=$(node $SKILL/scripts/prior-context.mjs <run> head)                                # the head that run saw, or empty
 bash $SKILL/scripts/review-evidence.sh --pr <owner/repo#N> --repo-dir <clone> ${SINCE:+--since "$SINCE"} --out <run>
 PRIOR=$(node $SKILL/scripts/prior-context.mjs <run> write [--engage])                    # evidence/prior/ + the whole {{THREADS}} list
+PLAN=$(node $SKILL/scripts/prior-context.mjs <run> plan)                                 # `prior-only: why` or `full: why`
 ```
+
+**Prior-only.** When `$PLAN` starts `prior-only:`, the operator's posted
+blocking review stands at an older head and someone else has approved this
+one, so the question is "are my blockers fixed?", not a fresh review. Record
+it with `state.mjs <run> init mode=prior-only`, then:
+- the ledger is the `{{THREADS}}` rows (every prior finding, unresolved
+  thread and later review) plus questions on the hunks that fix each
+  finding, and nothing else: no dimension sweep, no new questions on code
+  the fixes don't touch;
+- refute checks each row that claims **fixed** against the whole delta, not
+  just the cited file, since a large rework can move the code;
+- the verdict is APPROVE only when every earlier Blocking finding is
+  **fixed** (`check.mjs`'s `prior-only` gate). An **answered** blocker
+  means the author disagreed, which is the operator's call, so it is
+  COMMENT, as is an **open** one;
+- anything that looks new goes in the hand-over as "noticed, not reviewed",
+  never as a finding;
+- the run is notify-only: `post.mjs` refuses it. The hand-over tells the
+  operator whether each blocker holds, and they approve by hand or ask for a
+  full re-review.
+
+Any other `$PLAN` (`full: why`) is an ordinary re-review; say the reason in
+the hand-over.
 
 `--since` adds `probes/core/since-last-review.out`, the commits since that
 head and the files they changed. After a rebase and force-push it holds a

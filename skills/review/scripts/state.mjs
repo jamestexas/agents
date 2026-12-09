@@ -480,7 +480,7 @@ function parseGates(text) {
   // fails silently, and a run that fails one reads as clean in the HUD.
   // `fast:` is the mode line, not a gate.
   for (const line of String(text).split('\n')) {
-    const m = line.match(/^([a-z]+):\s*(.*)$/);
+    const m = line.match(/^([a-z][a-z-]*):\s*(.*)$/);
     if (!m || m[1] === 'fast') continue;
     if (!m) continue;
     const ok = /— ok\s*$/.test(m[2]);

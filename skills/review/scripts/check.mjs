@@ -340,6 +340,36 @@ if (allClaims.some((c) => observes(c) || c.kind)) {
   }
 }
 
+// prior-only: a narrow re-review that asks only whether the earlier
+// blockers hold. It may approve only when every earlier Blocking finding is
+// fixed: an "answered" blocker means the author disagreed, which is the
+// operator's call, and "open" means it still blocks. Every earlier blocker
+// must have a row in summary.md's "Since the last review" table
+// (| finding | tag | status | settled by |), so none is dropped silently.
+const priorState = tryJSON(fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : '') ?? {};
+if (priorState.mode === 'prior-only') {
+  gate('prior-only', (fail, pass) => {
+    const priorFindings = tryJSON(fs.existsSync(path.join(run, 'evidence', 'prior', 'findings.json')) ? fs.readFileSync(path.join(run, 'evidence', 'prior', 'findings.json'), 'utf8') : '') ?? [];
+    const blockers = priorFindings.filter((f) => f.tag === 'Blocking');
+    const text = read('summary.md') ?? '';
+    const at = text.search(/since the last review/i);
+    const rows = at < 0 ? [] : text.slice(at).split('\n').slice(1)
+      .filter((l) => /^\s*\|/.test(l) && !/^\s*\|\s*-/.test(l))
+      .map((l) => cells(l)).filter((c) => c.length >= 3 && !/^finding$/i.test(c[0].trim()));
+    const verdictLine = text.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const approving = /\bAPPROVE\b/.test(verdictLine);
+    let bad = false;
+    for (const b of blockers) {
+      const title = String(b.title ?? '').split('\n')[0];
+      const row = rows.find((c) => c[0].includes(title) || title.includes(c[0].trim()));
+      if (!row) { bad = true; fail(`"${title}" (${b.file_line ?? '?'}) has no row in the Since the last review table`); continue; }
+      const status = (row[2] ?? '').trim().toLowerCase().match(/\b(fixed|answered|open)\b/)?.[1] ?? 'unstated';
+      if (approving && status !== 'fixed') { bad = true; fail(`"${title}" is ${status}; a prior-only run approves only when every earlier blocker is fixed, so the verdict is COMMENT`); }
+    }
+    if (!bad) pass(`${blockers.length} Blocking finding(s) ${approving ? 'fixed' : 'listed'}`);
+  });
+}
+
 // Not a gate on the artifact's arithmetic but on what kind of run produced
 // it; reported last so the three gate lines keep their positions.
 const stateText = fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : null;

@@ -115,3 +115,81 @@ test('write: a re-review lists open threads, threads resolved since, and newer r
     + '- thread b.go:2 (resolved since the last review) — moved it\n'
     + '- review by new (APPROVED) — lgtm\n');
 });
+
+// ---- reuse: the same head as an ended run is not reviewed again
+
+const runArgs = (dir, ...a) => spawnSync(process.execPath, [script, dir, ...a], { encoding: 'utf8' });
+const withState = (raw, over) => fs.writeFileSync(path.join(raw, 'state.json'), JSON.stringify({ repo: 'o/r', pr: 1, head: 'h1', phase: 'rendered', ended: '2026-11-24T00:00:00Z', verdict: 'APPROVE', mode: 'default', posted: null, ...over }));
+
+test('reuse: an ended, rendered run at the live head is reused, with its verdict', () => {
+  const { raw } = prFolder();
+  withState(raw, {});
+  const r = runArgs(raw, 'reuse', 'h1');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^reuse: APPROVE at h1/);
+});
+
+test('reuse: refused for another head, an unfinished, abandoned, fast or preliminary run, or no run', () => {
+  const cases = [[{}, 'h2'], [{ ended: null }, 'h1'], [{ phase: 'abandoned' }, 'h1'], [{ mode: 'fast' }, 'h1'], [{ verdict: 'PRELIMINARY' }, 'h1']];
+  for (const [over, head] of cases) {
+    const { raw } = prFolder();
+    withState(raw, over);
+    const r = runArgs(raw, 'reuse', head);
+    assert.equal(r.status, 1, `${JSON.stringify(over)} ${head}: ${r.stdout}`);
+    assert.match(r.stdout, /^no reuse: /);
+  }
+  const { raw } = prFolder();
+  assert.equal(runArgs(raw, 'reuse', 'h1').status, 1);
+});
+
+// ---- plan: prior-only or a full re-review
+
+const blocking = { tag: 'Blocking', title: 'leaks the count', file_line: 'a.go:10' };
+const POSTED = { url: 'https://example/pull/1#pullrequestreview-9', state: 'CHANGES_REQUESTED' };
+// A re-review's run dir once evidence has run: the last run archived, its
+// posted review on GitHub at the old head, someone else's approval at the new.
+const planFixture = ({ findings = [blocking], posted = POSTED, reviews, since = '## commits since the last review (old..new)\nabc fix\n', sinceStatus = 'RAN' } = {}) => {
+  const { raw } = prFolder();
+  archive(raw, { findings, post: '🤖 blocked\n', head: 'old0000', posted });
+  withState(raw, { head: 'new1111', ended: null, phase: 'pending', viewer: 'me' });
+  const ev = path.join(raw, 'evidence');
+  fs.mkdirSync(path.join(ev, 'pr'), { recursive: true });
+  fs.mkdirSync(path.join(ev, 'probes', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(ev, 'target.json'), JSON.stringify({ head: 'new1111' }));
+  fs.writeFileSync(path.join(ev, 'probes', 'core', 'since-last-review.out'), since);
+  fs.writeFileSync(path.join(ev, 'manifest.json'), JSON.stringify({ probes: [{ name: 'core/since-last-review', status: sinceStatus }] }));
+  fs.writeFileSync(path.join(ev, 'pr', 'context.json'), JSON.stringify({ pr: { author: 'dev' }, reviews: { items: reviews ?? [
+    { kind: 'review', author: 'me', state: 'CHANGES_REQUESTED', at: '2026-11-24T01:00:00Z', url: POSTED.url, commit: 'old0000', body: 'blocked', is_bot: false },
+    { kind: 'review', author: 'peer', state: 'APPROVED', at: '2026-11-25T01:00:00Z', url: 'https://example/r2', commit: 'new1111', body: '', is_bot: false },
+  ] }, threads: { items: [] } }));
+  return raw;
+};
+const plan = (raw) => runArgs(raw, 'plan').stdout.trim();
+
+test('plan: prior-only when the posted blocking review stands at an older head and someone else approved this one', () => {
+  assert.match(plan(planFixture()), /^prior-only: /);
+});
+
+test('plan: a full re-review whenever any condition fails, saying which', () => {
+  const later = (r) => [{ kind: 'review', author: 'me', state: 'COMMENTED', at: '2026-11-26T00:00:00Z', url: 'https://example/r3', commit: 'new1111', body: 'x', is_bot: false }, ...r];
+  const base = planFixture();
+  const ctx = JSON.parse(fs.readFileSync(path.join(base, 'evidence', 'pr', 'context.json'), 'utf8')).reviews.items;
+  const cases = [
+    [{ posted: null }, /not posted/],
+    [{ findings: [{ ...blocking, tag: 'Question' }] }, /no Blocking finding/],
+    [{ reviews: later(ctx) }, /latest review .* is not the one this run posted/],
+    [{ reviews: [{ ...ctx[0], commit: 'zzz9999' }, ctx[1]] }, /was made at zzz9999, not/],
+    [{ reviews: [ctx[0], { ...ctx[1], commit: 'old0000' }] }, /nobody else approved/],
+    [{ reviews: [ctx[0], { ...ctx[1], author: 'dev' }] }, /nobody else approved/],
+    [{ reviews: [ctx[0], { ...ctx[1], is_bot: true }] }, /nobody else approved/],
+    [{ sinceStatus: 'UNAVAILABLE' }, /since-last-review is UNAVAILABLE/],
+    [{ since: '## history rewritten: x\n' }, /history was rewritten/],
+    [{ since: 'none: the head has not moved since the last review\n' }, /head has not moved/],
+    [{ since: `## commits\n${'x\n'.repeat(3000)}` }, /truncated/],
+  ];
+  for (const [over, want] of cases) {
+    const got = plan(planFixture(over));
+    assert.match(got, /^full: /, `${JSON.stringify(over).slice(0, 80)} -> ${got}`);
+    assert.match(got, want, got);
+  }
+});
