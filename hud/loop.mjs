@@ -366,7 +366,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // Quiet: a generation acts once it has stopped moving, so a burst of
     // changes is one act on the last of them. The item's own changed_at says
     // when it last changed; without one, when this loop first saw it.
-    if (def.quiet) {
+    // A request skips it: the person asking is saying the change is done.
+    if (def.quiet && item.requested !== true) {
       const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at ?? "") || t;
       const left = changed + def.quiet - t;
       if (left > 0) {
@@ -744,9 +745,10 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     throw e;
   }
   // Requests: items a person asked for by hand, found through the loop's
-  // own one-item command, then planned like any other (quiet, holds, caps,
-  // done marks), ahead of the rest, outside hours, and even outside every
-  // lane. Each is settled once its item is dispatched, done, skipped or gone.
+  // own one-item command, then planned like any other (holds, caps, done
+  // marks), ahead of the rest, outside hours, outside every lane, and without
+  // waiting out `quiet`. Each is settled once its item is done, skipped,
+  // deadlettered or gone; a dispatch alone does not settle it.
   // HUD_LOOP_REQUEST=1 tells the command the item was asked for, so it can
   // drop the rules that only exist to spare reviews nobody asked for.
   const one = discoverOne ?? ((ref) => runDiscover(root, def, def.request, { ref }, { HUD_LOOP_REQUEST: "1" }));
@@ -799,7 +801,10 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   }
   for (const [id, ref] of requestedIds) {
     const status = p.state.items[id]?.status;
-    if (p.dispatch.some((d) => d.item.id === id) || ["done", "skipped", "deadletter"].includes(status)) settledRefs.add(ref);
+    // Settled on done, not on dispatch: a run that ends without its done mark
+    // (the head moved mid-run, say) leaves the request standing, so the next
+    // generation is still asked for.
+    if (["done", "skipped", "deadletter"].includes(status)) settledRefs.add(ref);
   }
   dropRequests(root, name, settledRefs, now);
   for (const n of p.notices) {
@@ -983,7 +988,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
       if (!def.request) throw new Error(`loop ${name} has no "request" command, so it cannot take an item by hand`);
       addRequest(root, name, ref);
-      process.stdout.write(`requested ${ref} on ${name}; the running loop picks it up within seconds, through its usual checks\n`);
+      process.stdout.write(`requested ${ref} on ${name}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
       return 0;
     }
     case "status": {

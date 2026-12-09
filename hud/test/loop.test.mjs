@@ -729,15 +729,28 @@ test("a request is found through the one-item command and planned first, even ou
   assert.ok(p.skipped.some((s) => s.id === "o/first#1" && s.reason === "outside hours"), "the rest still keep hours");
 });
 
-test("a request keeps the loop's checks: a settling item waits, and the request stays until it is acted on", async (t) => {
+test("a request does not wait out the quiet window: the person asking says the push is done", async (t) => {
   const root = loopTree(t, { quiet: "15m", request: ["echo", "{ref}"] });
   addRequest(root, "example", "o/r#9", new Date("2026-01-05T11:59:00Z"));
   const now = new Date("2026-01-05T12:00:00Z");
   const fresh = item("o/r#9", { changed_at: "2026-01-05T11:58:00Z" });
-  const p = await tick(root, "example", { now, discover: async () => [], discoverOne: async () => [fresh] });
-  assert.equal(p.dispatch.length, 0);
-  assert.match(p.skipped.find((s) => s.id === "o/r#9").reason, /settling/);
-  assert.deepEqual(readRequests(root, "example", now).map((r) => r.ref), ["o/r#9"], "still pending");
+  const p = await tick(root, "example", { dryRun: true, now, discover: async () => [fresh], discoverOne: async () => [fresh] });
+  assert.deepEqual(p.dispatch.map((d) => d.item.id), ["o/r#9"]);
+  const q = await tick(root, "example", { dryRun: true, now, discover: async () => [{ ...fresh, id: "o/r#10" }] });
+  assert.match(q.skipped.find((s) => s.id === "o/r#10").reason, /settling/, "an item nobody asked for still waits");
+});
+
+test("a request stays pending while its item runs and settles when it is done, so a push mid-run does not spend it", async (t) => {
+  const root = loopTree(t, { request: ["echo", "{ref}"], done: { file: "out/{id}.json" } });
+  const now = new Date("2026-01-05T12:00:00Z");
+  addRequest(root, "example", "o/r#9", now);
+  const asked = item("o/r#9");
+  await tick(root, "example", { now, discover: async () => [], discoverOne: async () => [asked] });
+  assert.deepEqual(readRequests(root, "example", now).map((r) => r.ref), ["o/r#9"], "dispatched is not done");
+  const later = new Date(now.getTime() + 60_000);
+  const pushed = item("o/r#9", { generation: "g2" });
+  await tick(root, "example", { now: later, discover: async () => [], discoverOne: async () => [pushed] });
+  assert.deepEqual(readRequests(root, "example", later).map((r) => r.ref), ["o/r#9"], "a new head keeps the request, so the new generation is still asked for");
 });
 
 test("a request is settled when its item is done or gone; a lapsed one is dropped", async (t) => {

@@ -207,7 +207,7 @@ hud loop request reviews owner/repo#123
 ```
 
 A request goes through the loop's own path instead of a run started beside
-it: the same quiet period, holds, caps, act, done mark and events. The loop
+it: the same holds, caps, act, done mark and events. The loop
 finds the item with its `request` command, a one-item version of `discover`
 that names `{ref}`:
 
@@ -216,12 +216,14 @@ that names `{ref}`:
 ```
 
 A requested item is planned ahead of the rest, and is acted on outside
-hours and outside every lane (`other: hold` does not hold it), since a
-person asked. It still waits out a recent push (`quiet`) and anything
-discover holds it for (checks running, say). The running loop wakes within
-seconds of a request instead of at its next interval. A request is settled
-once its item is dispatched, done, skipped or no longer found, and lapses
-after a day.
+hours, outside every lane (`other: hold` does not hold it) and without
+waiting out `quiet`, since a person asked and so says the change is done. It
+still waits for anything discover holds it for (checks running, say). The
+running loop wakes within seconds of a request instead of at its next
+interval. A request is settled once its item is done, skipped, deadlettered
+or no longer found, not when it is dispatched: a run that ends without its
+done mark, because the head moved mid-run for instance, leaves the request
+standing for the next generation. A request lapses after a day.
 
 ## State and events
 

@@ -10,8 +10,8 @@
 //       posts what review_preview staged, only for that head and only if the
 //       PR is still open at it (post.mjs send)
 //   review_request { pr: "owner/repo#N", loop?: "<name>" }
-//       asks a loop to review the PR, through the loop's own checks (quiet,
-//       CI, caps, done marks) rather than a run started outside it
+//       asks a loop to review the PR, through the loop's own checks (CI,
+//       caps, done marks) rather than a run started outside it
 //       (`hud loop request`); with no loop named, the one loop that takes
 //       requests
 //
@@ -74,7 +74,7 @@ export const TOOLS = [
   },
   {
     name: 'review_request',
-    description: "Ask a review loop to review this pull request now, through the loop's own path: it waits out recent pushes and running checks, respects the loop's caps, and skips a head already reviewed. Returns at once; the review lands in the HUD.",
+    description: "Ask a review loop to review this pull request now, through the loop's own path: it waits for running checks, respects the loop's caps, skips a head already reviewed, and stands until that review is done. Returns at once; the review lands in the HUD.",
     inputSchema: { type: 'object', properties: { pr: { type: 'string' }, loop: { type: 'string', description: 'loop name; default: the one loop that takes requests' } }, required: ['pr'] },
   },
 ];
