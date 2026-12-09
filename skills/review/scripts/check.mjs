@@ -226,6 +226,17 @@ const notRunHere = (c) => c.kind === 'behavior' && c.class !== 'RAN' && (Boolean
 // it may name that finding's row.
 // Silent when nothing is held back, so a run without such findings reads as
 // it always did.
+// The ledger rows a verdict line names: each "row N", and each number chained
+// to one by a comma, slash, "and" or "or" ("rows 1, 3 and 4", "row 1 / row 14").
+// Digits elsewhere on the line, in a sha or a check name, are not rows.
+function verdictRows(line) {
+  const out = [];
+  for (const m of String(line).matchAll(/\brows?\s+(\d+(?:\s*(?:,|\/|&|\band\b|\bor\b)\s*(?:rows?\s+)?\d+)*)\b/gi)) {
+    for (const d of m[1].matchAll(/\d+/g)) out.push(Number(d[0]));
+  }
+  return out;
+}
+
 const classified = classifyRun(run);
 if (classified?.some((f) => f.disposition !== 'post')) {
   gate('audience', (fail, pass) => {
@@ -238,8 +249,7 @@ if (classified?.some((f) => f.disposition !== 'post')) {
     if (/\bAPPROVE\b/.test(verdictLine)) {
       for (const f of open) { bad = true; fail(`the verdict approves over "${f.title}", a Blocking finding still open in ${f.raised?.url ?? 'an existing thread'}; cap it at COMMENT and point at the thread`); }
     }
-    const afterRow = verdictLine.match(/\brows?\b(.*)$/i)?.[1] ?? '';
-    const named = [...afterRow.matchAll(/\d+/g)].map((m) => Number(m[0]));
+    const named = verdictRows(verdictLine);
     for (const n of named) {
       const resting = classified.filter((f) => (f.rows || []).map(Number).includes(n));
       if (resting.some((f) => open.includes(f))) continue;

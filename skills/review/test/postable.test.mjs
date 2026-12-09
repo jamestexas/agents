@@ -187,3 +187,18 @@ test('render: an open blocker in the already-raised section says it keeps the PR
   assert.equal(spawnSync('node', [render, dir, '--out', out], { encoding: 'utf8' }).status, 0);
   assert.match(fs.readFileSync(out, 'utf8'), /the list misses a file.*Still open, so it keeps this PR from approval\./);
 });
+
+test('check: only "row N" tokens on the verdict line name rows, not digits in a sha or a check name', () => {
+  const dir = runWith({ findings: [okFinding, sibling], verdictLine: '**Verdict** — APPROVE. Turned on row 1, checked at head c17d419 (check e2e-2 green).', threads: [] });
+  const r = spawnSync('node', [check, dir], { encoding: 'utf8' });
+  assert.doesNotMatch(r.stdout, /ledger row (17|419|2)\b/);
+  assert.match(r.stdout, /audience: 1 to post, 1 reviewer-only, 0 already raised — ok/);
+});
+
+test('check: a list of rows names each one', () => {
+  const dir = runWith({ findings: [okFinding, sibling], verdictLine: '**Verdict** — COMMENT. Turned on rows 1 and 2.', threads: [] });
+  const r = spawnSync('node', [check, dir], { encoding: 'utf8' });
+  assert.match(r.stdout, /verdict turns on ledger row 2\b/);
+  const slash = runWith({ findings: [okFinding, sibling], verdictLine: '**Verdict** — COMMENT. Turned on row 1 / row 2.', threads: [] });
+  assert.match(spawnSync('node', [check, slash], { encoding: 'utf8' }).stdout, /verdict turns on ledger row 2\b/);
+});

@@ -30,6 +30,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isBot } from './bots.mjs';
 
 const FAILING = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 const PASSING = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
@@ -62,11 +63,11 @@ export function assess({ origTarget, origContext, recheckTarget, recheckContext,
   const notViewer = (a) => !viewer || a !== viewer;
   const activity = [];
   for (const r of recheckContext?.reviews?.items ?? []) {
-    if (newer(r.at) && notViewer(r.author)) activity.push({ kind: r.kind ?? 'review', author: r.author, at: r.at, where: null, text: firstLine(r.body) });
+    if (newer(r.at) && notViewer(r.author)) activity.push({ kind: r.kind ?? 'review', author: r.author, bot: isBot(r), at: r.at, where: null, text: firstLine(r.body) });
   }
   for (const t of recheckContext?.threads?.items ?? []) {
     for (const c of t.comments ?? []) {
-      if (newer(c.at) && notViewer(c.author)) activity.push({ kind: 'thread', author: c.author, at: c.at, where: `${t.path}:${t.line}`, text: firstLine(c.body) });
+      if (newer(c.at) && notViewer(c.author)) activity.push({ kind: 'thread', author: c.author, bot: isBot(c), at: c.at, where: `${t.path}:${t.line}`, text: firstLine(c.body) });
     }
   }
   activity.sort((a, b) => String(a.at).localeCompare(String(b.at)));

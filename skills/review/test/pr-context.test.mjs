@@ -113,6 +113,22 @@ test("PR files, reviews and comments past the first hundred are all collected", 
   assert.equal(doc.reviews.items.filter((x) => x.kind === "comment").length, 120);
 });
 
+test("a review or PR comment from an app account counts as a bot, though GraphQL drops its [bot] suffix", async () => {
+  const pr = typicalPr();
+  pr.meta.reviews.push({ author: { login: "house-app", __typename: "Bot" }, state: "COMMENTED", submittedAt: "2026-11-02T10:00:00Z", body: "scan: clean" });
+  pr.meta.comments.push({ author: { login: "tracker", __typename: "Bot" }, createdAt: "2026-11-02T10:05:00Z", url: "https://x/c", body: "linked" });
+  pr.meta.reviews.push({ author: { login: "person", __typename: "User" }, state: "APPROVED", submittedAt: "2026-11-02T11:00:00Z", body: "ok" });
+  const r = await run(pr);
+  assert.equal(r.code, 0, r.stderr);
+  const byAuthor = Object.fromEntries(JSON.parse(r.stdout).reviews.items.map((x) => [x.author, x.is_bot]));
+  assert.equal(byAuthor["house-app"], true);
+  assert.equal(byAuthor.tracker, true);
+  assert.equal(byAuthor.person, false);
+  const prQuery = r.log.map((x) => x.query ?? "").find((q) => q.includes("reviews(first:"));
+  assert.match(prQuery, /reviews\(first:\d+\)\{.*?nodes\{author\{login __typename\}/, "the reviews selection asks for the author type");
+  assert.match(prQuery, /comments\(first:\d+\)\{.*?nodes\{author\{login __typename\}/, "the comments selection asks for the author type");
+});
+
 // ---------------------------------------------------------------- failures
 
 test("a failing thread query degrades only that section", async () => {

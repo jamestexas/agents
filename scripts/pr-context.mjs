@@ -214,6 +214,9 @@ const uniqueSorted = (xs) => [...new Set(xs)].sort(cmp);
 const BOT_RE =
   /\[bot\]$|^(coderabbitai|sourcery-ai|greptile|ellipsis-dev|deepsource|sonarcloud|sonarqubecloud|codecov|snyk-bot|dependabot|renovate|codiumai|qodo|cursor|devin-ai-integration|copilot-pull-request-reviewer|github-actions|codeclimate|semgrep|restyled)/;
 const login = (x) => x?.author?.login ?? "ghost";
+// GraphQL drops the `[bot]` suffix from an app's login, so the author type is
+// the signal that survives; the named list covers bots that post as Users.
+const authoredByBot = (x) => x?.author?.__typename === "Bot" || BOT_RE.test(login(x));
 
 // ---------------------------------------------------------------------------
 // Description parsing.
@@ -564,8 +567,8 @@ const PR_LISTS = {
   files: "nodes{path additions deletions changeType}",
   labels: "nodes{name}",
   closingIssuesReferences: "nodes{number repository{name owner{login}}}",
-  reviews: "nodes{author{login} state submittedAt url body}",
-  comments: "nodes{author{login} createdAt url body}",
+  reviews: "nodes{author{login __typename} state submittedAt url body}",
+  comments: "nodes{author{login __typename} createdAt url body}",
 };
 
 const PR_VARS = "$owner:String!,$name:String!,$number:Int!";
@@ -691,12 +694,12 @@ export async function prContext({ repo, number, similar }, client) {
   const reviewItems = sortBy(
     [
       ...(meta.reviews ?? []).map((r) => ({
-        kind: "review", author: login(r), is_bot: BOT_RE.test(login(r)),
+        kind: "review", author: login(r), is_bot: authoredByBot(r),
         state: r.state ?? "COMMENTED", at: r.submittedAt ?? null,
         url: r.url ?? null, body: r.body ?? "",
       })),
       ...(meta.comments ?? []).map((c) => ({
-        kind: "comment", author: login(c), is_bot: BOT_RE.test(login(c)),
+        kind: "comment", author: login(c), is_bot: authoredByBot(c),
         state: null, at: c.createdAt ?? null,
         url: c.url ?? null, body: c.body ?? "",
       })),
@@ -717,7 +720,7 @@ export async function prContext({ repo, number, similar }, client) {
     threads = section("unavailable", `review-thread query failed: ${brief(t.why)}`, []);
     ctx.note(`review threads unavailable: ${brief(t.why)}`);
   } else {
-    const isBot = (c) => c?.author?.__typename === "Bot" || BOT_RE.test(login(c));
+    const isBot = authoredByBot;
     threadItems = t.value.map((n) => {
       const cs = n.comments?.nodes ?? [];
       return {

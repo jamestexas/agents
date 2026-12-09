@@ -71,6 +71,7 @@ import { fileURLToPath } from 'node:url';
 import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } from './runstate.mjs';
 import { removeRunWorktree } from './worktree.mjs';
 import { SHAPES, diffStat } from './taxonomy.mjs';
+import { isBot } from './bots.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
 const usage = () => { console.error('usage: state.mjs <run> init [--pending pr=<owner/repo#N>]|phase <name>|output <phase>|early|finish|posted|abandon|fail [k=v ...]'); process.exit(2); };
@@ -519,8 +520,6 @@ function ghViewer() {
 // `is_bot` covers GitHub's Bot type and a named list, but an app-installed
 // reviewer posts as an ordinary User whose login only carries the install
 // suffix (`-app`), so the flag alone misses it. The pattern is the second net.
-const BOT_LOGIN_RE = /(-app$|\[bot\]$|^(reviewbot|autorev|depthfirst|github-actions|dependabot)\b)/i;
-const isBot = (item) => item?.is_bot === true || BOT_LOGIN_RE.test(item?.author ?? '');
 
 // Who has said what, and who the open threads wait on. Reads pr-context.sh's
 // shape: reviews.items[{kind: review|comment, author, is_bot, state, at}],

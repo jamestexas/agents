@@ -766,7 +766,10 @@ writes `work/freshness.json`:
 - **activity**: reviews or comments posted since the snapshot. Read each
   one. For each finding, if a new item already raises it, reference that
   item or reply in its thread instead of repeating the finding. Never post
-  a finding as new that someone else raised after the snapshot.
+  a finding as new that someone else raised after the snapshot. A person's
+  review or thread here (not a bot's) postdates what the operator okayed:
+  show it to them before posting, and name its author in the body with how
+  it was weighed (`stage` refuses a body that does not).
 
 Then write the body, `<run>/work/post.md`, from `summary.md` and the
 freshness activity above: the TL;DR, the verdict and the next steps, in the
@@ -789,7 +792,8 @@ node $SKILL/scripts/post.mjs <run> send <head>    # posts it, records it
 `stage` refuses, naming each reason, when the run has not rendered, was a
 `--fast` look, was already posted, fails `check.mjs`, has no
 `work/freshness.json` or one that says the PR closed or the head moved, has
-no policy file, or the author is discuss-only in it. It caps APPROVE at
+no policy file, the author is discuss-only in it, or a person reviewed or
+opened a thread since the snapshot and the body does not name them. It caps APPROVE at
 COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
 while auto-merge is on or unknown), prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
@@ -801,7 +805,8 @@ render keeps the plain body. Show the operator what it printed. `send`
 posts that payload only if it was staged for `<head>` and the live PR is
 still open at `<head>`, never for the operator's own PR (staged only, by
 policy) or for an approval staged over failing checks once auto-merge has
-come on, and records the URL with `state.mjs <run> posted`. The checkable
+come on, or once a person has reviewed since it was staged (stage again and
+weigh it), and records the URL with `state.mjs <run> posted`. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).
 
