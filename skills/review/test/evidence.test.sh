@@ -156,6 +156,27 @@ c3="$(jq -r '.probes[] | select(.name=="core/pr-context") | .cmd' "$m3")"
 [[ "$c3" != *"$tmp"* ]] || { echo "symlinked install: recorded cmd must not name the install or run dir: '$c3'"; exit 1; }
 cmp -s "$out/evidence/manifest.sha256" "$out3/evidence/manifest.sha256" || { echo "manifest.sha256 must not depend on the install path"; exit 1; }
 
+# A re-review scopes the packs to the files the PR changed since the earlier
+# head: git/files keeps the whole PR, git/pack-files only the delta, and a
+# pack that matches only untouched files is not run again.
+since="$(git -C "$repo" rev-parse feature)"
+( cd "$repo" && echo zz2 >> zz.md && git commit -qam "docs only" )
+out4="$tmp/run4"
+HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo" --base main --head feature --since "$since" --out "$out4" >/dev/null 2>&1
+grep -qx 'mod/a/a.go' "$out4/evidence/git/files" || { echo "re-review: git/files must keep the whole PR"; exit 1; }
+[ "$(cat "$out4/evidence/git/pack-files")" = 'zz.md' ] || { echo "re-review: git/pack-files want only zz.md, got: $(cat "$out4/evidence/git/pack-files")"; exit 1; }
+jq -e '.matched | map(.name) | (index("go-graph") == null and index("bare") == null and index("multi") != null)' "$out4/evidence/packs.json" >/dev/null || { echo "re-review: packs must match the delta only, got $(jq -c '.matched|map(.name)' "$out4/evidence/packs.json")"; exit 1; }
+[ ! -s "$out4/evidence/git/pack-modules" ] || { echo "re-review: no module holds the delta, pack-modules must be empty, got: $(cat "$out4/evidence/git/pack-modules")"; exit 1; }
+[ "$(cat "$out/evidence/git/pack-modules")" = 'mod/a' ] || { echo "first review: pack-modules want mod/a"; exit 1; }
+# a first review (no --since) runs packs over the whole PR
+[ "$(cat "$out/evidence/git/pack-files")" = "$(cat "$out/evidence/git/files")" ] || { echo "first review: git/pack-files must equal git/files"; exit 1; }
+# history rewritten (not an ancestor): no reliable delta, so the whole PR
+( cd "$repo" && git commit -q --amend -m "docs only, amended" )
+out5="$tmp/run5"
+old="$(git -C "$repo" rev-parse HEAD@{1})"
+HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo" --base main --head feature --since "$old" --out "$out5" >/dev/null 2>&1
+[ "$(cat "$out5/evidence/git/pack-files")" = "$(cat "$out5/evidence/git/files")" ] || { echo "rewritten history: git/pack-files must fall back to the whole PR"; exit 1; }
+
 # --cleanup on a path-mode run must leave the user's repo alone
 bash "$HERE/../scripts/review-evidence.sh" --cleanup "$out" 2>/dev/null
 [ -d "$repo/.git" ] && [ -f "$repo/mod/a/a.go" ] || { echo "cleanup in path mode must not touch the repo dir"; exit 1; }

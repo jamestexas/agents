@@ -182,7 +182,12 @@ UNAVAILABLE with reason `timeout: ...`, so it becomes a ledger question
 instead of taking every later probe with it. Matched packs run concurrently,
 `REVIEW_PACK_JOBS` at a time (default 4), each pack's probes in order; the
 manifest lists them in `packs.json` order whatever finished first, so
-`manifest.sha256` is the same as a one-at-a-time run's.
+`manifest.sha256` is the same as a one-at-a-time run's. Packs match and run
+over `git/pack-files` (with `git/pack-modules` and `git/pack-go-packages`):
+the whole PR on a first review, and on a re-review only the PR's files a
+commit since the earlier head touched, so build, vet and modmap don't re-run
+over code the earlier run already covered. History rewritten, or the earlier
+head gone, falls back to the whole PR. `git/files` always stays the whole PR.
 
 `--repo-dir` is the reviewer's trusted clone: the repo-local pack file and
 CODEOWNERS are both read at its BASE ref, never from the PR worktree, and
