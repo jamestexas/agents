@@ -95,7 +95,8 @@
         "state": "COMMENTED",
         "at": "2026-11-01T11:00:00Z",
         "url": null,
-        "body": "Walkthrough: two files"
+        "body": "Walkthrough: two files",
+        "commit": null
       },
       {
         "kind": "comment",
@@ -113,7 +114,8 @@
         "state": "APPROVED",
         "at": "2026-11-02T09:00:00Z",
         "url": null,
-        "body": "lgtm"
+        "body": "lgtm",
+        "commit": null
       }
     ]
   },

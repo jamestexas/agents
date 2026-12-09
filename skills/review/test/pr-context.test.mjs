@@ -129,6 +129,17 @@ test("a review or PR comment from an app account counts as a bot, though GraphQL
   assert.match(prQuery, /comments\(first:\d+\)\{.*?nodes\{author\{login __typename\}/, "the comments selection asks for the author type");
 });
 
+test("a submitted review records the commit it was made at, so a re-review can tell which head a verdict covered", async () => {
+  const pr = typicalPr();
+  pr.meta.reviews.push({ author: { login: "person", __typename: "User" }, state: "CHANGES_REQUESTED", submittedAt: "2026-11-03T09:00:00Z", url: "https://x/r", body: "no", commit: { oid: "abc123" } });
+  const r = await run(pr);
+  assert.equal(r.code, 0, r.stderr);
+  const item = JSON.parse(r.stdout).reviews.items.find((x) => x.url === "https://x/r");
+  assert.equal(item.commit, "abc123");
+  const prQuery = r.log.map((x) => x.query ?? "").find((q) => q.includes("reviews(first:"));
+  assert.match(prQuery, /reviews\(first:\d+\)\{.*?nodes\{author\{login __typename\} state submittedAt url body commit\{oid\}\}/, "the reviews selection asks for the commit");
+});
+
 // ---------------------------------------------------------------- failures
 
 test("a failing thread query degrades only that section", async () => {

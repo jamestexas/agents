@@ -149,10 +149,12 @@ test('finish records every gate check.mjs prints, so a failing later gate is not
   run(dir, ['init']);
   walk(dir);
   const out = ['ledger: 3 asked — ok', 'triage: 0 in, 0 out — ok', 'blocking: 0 finding(s) — ok', 'outputs: ok — ok',
-    'observe: claim pr-5 is a RAN behavior claim with no recording or probe behind it', 'taxonomy: 0 finding dimension(s) — ok', 'fast: PRELIMINARY — not postable'].join('\n');
+    'observe: claim pr-5 is a RAN behavior claim with no recording or probe behind it', 'taxonomy: 0 finding dimension(s) — ok',
+    'prior-only: "x" is open; a prior-only run approves only when every earlier blocker is fixed, so the verdict is COMMENT', 'fast: PRELIMINARY — not postable'].join('\n');
   run(dir, ['finish', 'note=projects/p/notes/PR-1.md', 'gates=-'], out);
   const g = read(dir).gates;
   assert.equal(g.observe, 'fail');
+  assert.equal(g['prior-only'], 'fail', 'a hyphenated gate name is recorded too');
   assert.equal(g.taxonomy, 'ok');
   assert.equal(g.fast, undefined, 'the fast line is not a gate');
 });
