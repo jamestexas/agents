@@ -53,6 +53,16 @@ packs:
     probes:
       hang: 'sleep 30'
       next: 'echo after-hang'
+  par1:
+    question: "do independent packs run at the same time?"
+    match: ["**/*.md"]
+    probes:
+      wait: 'sleep 2; echo one'
+  par2:
+    question: "do independent packs run at the same time?"
+    match: ["**/*.md"]
+    probes:
+      wait: 'sleep 2; echo two'
 YAML
 
 out="$tmp/run"
@@ -90,6 +100,14 @@ jq -e '.matched | map(.name) | index("bare")' "$out/evidence/packs.json" >/dev/n
 [ "$(st slow/hang)" = UNAVAILABLE ] || { echo "slow/hang: a pack timeout must kill the probe, got $(st slow/hang)"; exit 1; }
 jq -e '.probes[] | select(.name=="slow/hang") | .reason | startswith("timeout: killed after 1s")' "$m" >/dev/null || { echo "slow/hang: reason must say timeout"; exit 1; }
 [ "$(st slow/next)" = RAN ] || { echo "slow/next: the probe after a timeout must still run, got $(st slow/next)"; exit 1; }
+# packs run concurrently: two independent 2s probes overlap in time
+ts() { jq -r --arg n "$1" --arg k "$2" '.probes[] | select(.name==$n) | .[$k]' "$m"; }
+[ "$(st par1/wait)" = RAN ] && [ "$(st par2/wait)" = RAN ] || { echo "par probes: $(st par1/wait) $(st par2/wait)"; exit 1; }
+[[ "$(ts par2/wait started)" < "$(ts par1/wait ended)" ]] || { echo "independent packs must run concurrently: par1 ended $(ts par1/wait ended), par2 started $(ts par2/wait started)"; exit 1; }
+# ...and still land in the manifest in declaration order (packs.json order, then each pack's probe order), none lost
+want_order="$(jq -r '.matched[] | .name as $p | (.probes // {}) | keys_unsorted[] | "\($p)/\(.)"' "$out/evidence/packs.json")"
+got_order="$(jq -r '.probes[].name | select(startswith("core/") | not)' "$m")"
+[ "$got_order" = "$want_order" ] || { echo "pack probes out of declaration order or lost: want [$want_order] got [$got_order]"; exit 1; }
 # the manifest hash must be stable across runs of the same target
 out2="$tmp/run2"
 HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo" --base main --head feature --out "$out2" 2>/dev/null

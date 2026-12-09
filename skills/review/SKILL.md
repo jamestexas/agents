@@ -179,7 +179,10 @@ notification. A non-zero `evidence.exit` means the script died; read
 `evidence.log` and fail the run. Each probe carries its own time limit (pack `timeout:`, else
 `REVIEW_PROBE_TIMEOUT`, else 300s); a probe killed at its limit is recorded
 UNAVAILABLE with reason `timeout: ...`, so it becomes a ledger question
-instead of taking every later probe with it.
+instead of taking every later probe with it. Matched packs run concurrently,
+`REVIEW_PACK_JOBS` at a time (default 4), each pack's probes in order; the
+manifest lists them in `packs.json` order whatever finished first, so
+`manifest.sha256` is the same as a one-at-a-time run's.
 
 `--repo-dir` is the reviewer's trusted clone: the repo-local pack file and
 CODEOWNERS are both read at its BASE ref, never from the PR worktree, and
