@@ -304,3 +304,70 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   current head, and optionally one another person
   already reviewed at its current head when nothing waits on you, or a bot's
   pull request over N lines.
+
+### `loops/slack-watch.mjs`
+
+A watch that runs outside any session: it finds review requests, replies in
+their threads, and the operator's own commands in Slack, and turns them into
+work for another loop or a notification for a person. A pass with nothing new
+prints `[]` and nothing else, so an idle watch reaches no session and no chat.
+
+- **discover** runs a headless, read-only detector (`claude -p` with only
+  Slack's read and search tools, a small model, and a budget) over each search,
+  the command channel and every watched thread, each since its own cursor.
+  Cursors move only after a good detector run.
+- **act** handles one item:
+  - `request`: a top-level post naming a PR nobody has asked for yet. Each
+    open PR is queued on the review loop with `hud loop request`, the message
+    gets 👀, and its thread is watched for `thread_days` (default 7). A reply
+    carrying a link, or a second post of the same PR, is not a request.
+  - `reply`: someone else's reply in a watched thread. A fix or a re-request
+    queues each open PR again; a question or pushback reaches the operator
+    through `notify`; a thanks, or every PR merged or closed, ends the watch.
+  - `command`: the operator's own line starting with one of the command
+    prefixes, in the command channel. It goes to `notify` verbatim, for a
+    session to act on.
+
+The config file is local and personal (ids and channels live there, never in
+this repo). An example loop definition, with the config at
+`$HUD_ROOT/watch.json`:
+
+```json
+{
+  "schema": "hud.loop/1",
+  "title": "Slack watch",
+  "every": "3m",
+  "caps": { "per_day": 200, "concurrent": 2, "attempts": 2 },
+  "discover": ["node", "{machinery}/loops/slack-watch.mjs", "discover", "--config", "{root}/watch.json", "--name", "watch"],
+  "act": {
+    "cmd": ["node", "{machinery}/loops/slack-watch.mjs", "act", "--config", "{root}/watch.json", "--name", "watch",
+            "--kind", "{kind}", "--key", "{key}", "--channel", "{channel}", "--ts", "{ts}", "--thread", "{thread}",
+            "--class", "{class}", "--refs", "{refs}", "--text", "{text}"],
+    "timeout": "5m"
+  },
+  "done": { "file": "watch/watch/done/{key}.json" }
+}
+```
+
+and the config:
+
+```json
+{
+  "self": "<your Slack member id>",
+  "loop": "<the review loop's name>",
+  "hud": "hud",
+  "searches": [
+    { "id": "requests", "keywords": ["github.com/<org>/<repo>/pull"], "in": ["<channel id>", "<channel id>"] },
+    { "id": "dms", "keywords": ["github.com/<org>/<repo>/pull"], "channel_types": "im,mpim" }
+  ],
+  "commands": { "channel": "<your self-DM id>", "prefix": ["cc:", "cc "] },
+  "thread_days": 7,
+  "detector": { "model": "haiku", "budget_usd": "0.10" },
+  "notify": ["<a command that reaches you>", "{text}"]
+}
+```
+
+State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
+`threads/<channel>-<ts>.json` (one per watched thread, written by the act
+that started it, so concurrent acts never share a file) and `done/<key>.json`
+(the done marks).
