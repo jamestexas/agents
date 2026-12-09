@@ -88,7 +88,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have | none |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
-| `notify.cmd`, `notify.hold_kinds` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`). Filled with `{id}`, `{url}`, `{title}`, `{text}` and `{hold_kind}`. Fire and forget: a failure is an `error` event | none |
+| `notify.cmd`, `notify.hold_kinds`, `notify.attention_kinds` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`), or gets new attention of one of the named `attention_kind`s (`["blocking"]`: your changes-requested review stands at an older head). At least one list. Filled with `{id}`, `{url}`, `{title}`, `{text}`, `{hold_kind}` and `{kind}` (the hold or attention kind). Fire and forget: a failure is an `error` event | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
 
 Placeholders like `{url}` are filled from, last one winning: the item's own
@@ -122,6 +122,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced as a `hold` event when it starts or changes, never dispatched; when discover stops saying it, the item is ordinary work again |
 | `hold_kind` | what the hold waits on, for `notify` to match: the bundled pull-request command says `you`, `team` or `ci` |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched. Announced apart from a hold, so news never masks one |
+| `attention_kind` | what the attention is about, for `notify` to match: the bundled pull-request command says `blocking` when your latest review asked for changes at a head the PR has since moved past. That item is dispatched, not held or skipped: the review checks whether your blockers are fixed (see the review skill's prior-only re-review) |
 
 Any other field is available to the templates.
 

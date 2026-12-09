@@ -775,3 +775,54 @@ test("request must be a one-item command naming {ref}; `hud loop request` needs 
   assert.ok(validateDef({ ...RAW, request: ["echo", "no-ref"] }, "example").errors.some((e) => e.includes("{ref}")));
   assert.deepEqual(validateDef({ ...RAW, request: ["node", "x.mjs", "--pr", "{ref}"] }, "example").errors, []);
 });
+
+// ---- your blocking review at an older head
+
+test("your changes-requested review at an older head is its own state: dispatched, never held or skipped, and announced", () => {
+  const blocked = { nodes: [
+    { author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h0" } },
+    { author: { login: "sam" }, state: "APPROVED", submittedAt: "2026-06-03T00:00:00Z", commit: { oid: "h1" } },
+  ] };
+  const team = { nodes: [{ requestedReviewer: { combinedSlug: "org/owners" } }] };
+  const it = toItem(pr({ reviews: blocked, reviewRequests: team }), "me", 0, { ...opts, teams: ["org/owners"] });
+  assert.equal(it.skip, undefined, "not 'reviewed at this head by sam': your block is what holds the merge");
+  assert.equal(it.hold, undefined, "not held: a check of your blockers is the work");
+  assert.equal(it.blocking_stale, true);
+  assert.equal(it.attention_kind, "blocking");
+  assert.match(it.attention, /^your changes-requested review stands at h0; the head is now h1/);
+});
+
+test("a later review of yours supersedes the block, and a block at this head is just a reviewed head", () => {
+  const superseded = { nodes: [
+    { author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h0" } },
+    { author: { login: "me" }, state: "APPROVED", submittedAt: "2026-06-04T00:00:00Z", commit: { oid: "h0" } },
+  ] };
+  assert.equal(toItem(pr({ reviews: superseded }), "me", 0, opts).blocking_stale, undefined);
+  const atHead = { nodes: [{ author: { login: "me" }, state: "CHANGES_REQUESTED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  const it = toItem(pr({ reviews: atHead }), "me", 0, opts);
+  assert.equal(it.skip, "you reviewed this head");
+  assert.equal(it.blocking_stale, undefined);
+});
+
+test("an attention notice carries its kind, and notify can name attention kinds", async (t) => {
+  const d = def();
+  const p = plan(d, null, [item("a", { attention: "your changes-requested review stands at h0", attention_kind: "blocking" })], NOW);
+  assert.deepEqual(p.notices.map((n) => [n.kind, n.attention_kind]), [["attention", "blocking"]]);
+  const out = path.join(os.tmpdir(), `hud-notify-att-${process.pid}-${Date.now()}.txt`);
+  t.after(() => fs.rmSync(out, { force: true }));
+  const root = loopTree(t, { notify: { cmd: ["sh", "-c", 'printf "%s|%s\\n" "$0" "$1" >> ' + out, "{id}", "{kind}"], attention_kinds: ["blocking"] } });
+  const found = [
+    item("o/r#1", { attention: "your changes-requested review stands at h0", attention_kind: "blocking" }),
+    item("o/r#2", { attention: "3 replies since your last review" }),
+  ];
+  await tick(root, "example", { discover: async () => found });
+  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|blocking\n", "only the attention kind it names");
+});
+
+test("notify needs a command and at least one of hold_kinds or attention_kinds", () => {
+  assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: ["blocking"] } }, "example").errors, []);
+  assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"] } }, "example").errors.some((e) => e.startsWith("notify")));
+  assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: "blocking" } }, "example").errors.some((e) => e.startsWith("notify")));
+});
