@@ -255,6 +255,21 @@ if [ -n "$SINCE" ]; then
             git -C "$REPO_DIR" range-diff --no-color "$OLDMB..$SINCE" "$MB..$HEAD" | head -n 3000
         fi'
 fi
+# The files packs match and run over. A first review: the whole PR. A
+# re-review whose earlier head is an ancestor of this one: only the PR's files
+# a commit since then touched (a merge from the base touches base files too,
+# which the intersection with git/files drops). Anything else (history
+# rewritten, the earlier head gone, nothing since): the whole PR, since no
+# delta can be trusted. git/files stays the whole PR for everything else.
+cp "$OUTDIR/git/files" "$OUTDIR/git/pack-files"
+if [ -n "$SINCE" ] && git -C "$REPO_DIR" cat-file -e "$SINCE^{commit}" 2>/dev/null \
+    && [ "$(git -C "$REPO_DIR" rev-parse "$SINCE^{commit}")" != "$(git -C "$REPO_DIR" rev-parse "$HEAD^{commit}")" ] \
+    && git -C "$REPO_DIR" merge-base --is-ancestor "$SINCE" "$HEAD"; then
+    git -C "$REPO_DIR" diff --name-only "$SINCE" "$HEAD" > "$OUTDIR/git/since-files.tmp"
+    # grep exits 1 when nothing matches: an empty delta is a valid answer
+    grep -Fx -f "$OUTDIR/git/since-files.tmp" "$OUTDIR/git/files" > "$OUTDIR/git/pack-files" || true
+    rm -f "$OUTDIR/git/since-files.tmp"
+fi
 # Base commits since the merge-base that touch a file this change touches. The
 # staleness count says how far the base moved; this says whether it moved under
 # the change, which is what a merge-ref CI run or a rebase will meet.
@@ -328,6 +343,13 @@ while read -r f; do
     fi
 done < "$OUTDIR/git/files" | sort -u > "$OUTDIR/git/modules"
 sort -u "$gp.unsorted" > "$gp"; rm -f "$gp.unsorted"
+# The modules and packages packs run over: those holding a git/pack-files file.
+# On a first review that is every module above; on a re-review, only the ones
+# the delta touches, so build and vet skip modules nothing since has changed.
+awk 'NR == FNR { f[++n] = $0; next }
+     { for (i = 1; i <= n; i++) if ($1 == "." || index(f[i], $1 "/") == 1) { print; next } }' \
+    "$OUTDIR/git/pack-files" "$OUTDIR/git/modules" > "$OUTDIR/git/pack-modules"
+awk 'NR == FNR { m[$0] = 1; next } ($1 in m)' "$OUTDIR/git/pack-modules" "$gp" > "$OUTDIR/git/pack-go-packages"
 
 # ---- owners ---------------------------------------------------------------
 # CODEOWNERS is read at the BASE ref of the reviewer's checkout, never from the
@@ -365,7 +387,7 @@ if git -C "$REPO_DIR" show "$BASE:.claude/review-packs.yaml" > "$OUTDIR/repo-rev
 else
     rm -f "$OUTDIR/repo-review-packs.yaml"
 fi
-node "$HERE/packs-match.mjs" "${PACK_FILES[@]}" < "$OUTDIR/git/files" > "$OUTDIR/packs.json"
+node "$HERE/packs-match.mjs" "${PACK_FILES[@]}" < "$OUTDIR/git/pack-files" > "$OUTDIR/packs.json"
 
 # Packs run concurrently, REVIEW_PACK_JOBS at a time (default 4); a pack's
 # own probes stay in order, since a later one may read an earlier one's
@@ -387,8 +409,8 @@ run_pack() {  # <index> <pack json>
         # stdin is the probe list; a command that read it would eat the next probe
         probe "$name" "$pname" "${needs[@]+"${needs[@]}"}" "${ptimeout[@]+"${ptimeout[@]}"}" \
             --env "WORKTREE=$WT" --env "REPO_DIR=$REPO_DIR" --env "OUTDIR=$OUTDIR" \
-            --env "FILES=$OUTDIR/git/files" --env "MODULES=$OUTDIR/git/modules" \
-            --env "GO_PACKAGES=$OUTDIR/git/go-packages" --env "MERGE_BASE=$MB" \
+            --env "FILES=$OUTDIR/git/pack-files" --env "MODULES=$OUTDIR/git/pack-modules" \
+            --env "GO_PACKAGES=$OUTDIR/git/pack-go-packages" --env "MERGE_BASE=$MB" \
             --env "BASE=$BASE" --env "HEAD=$HEAD" --env "PR=$PR" --env "REPO=$REPO" \
             --env "SKILL_DIR=$SKILL_DIR" \
             -- bash -c "$cmd" < /dev/null
