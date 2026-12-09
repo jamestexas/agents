@@ -144,6 +144,19 @@ test('finish records the shape triage wrote and the diff size; an unknown shape 
   assert.equal(read(other).shape, undefined);
 });
 
+test('finish records every gate check.mjs prints, so a failing later gate is not lost', () => {
+  const dir = copyGood();
+  run(dir, ['init']);
+  walk(dir);
+  const out = ['ledger: 3 asked — ok', 'triage: 0 in, 0 out — ok', 'blocking: 0 finding(s) — ok', 'outputs: ok — ok',
+    'observe: claim pr-5 is a RAN behavior claim with no recording or probe behind it', 'taxonomy: 0 finding dimension(s) — ok', 'fast: PRELIMINARY — not postable'].join('\n');
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md', 'gates=-'], out);
+  const g = read(dir).gates;
+  assert.equal(g.observe, 'fail');
+  assert.equal(g.taxonomy, 'ok');
+  assert.equal(g.fast, undefined, 'the fast line is not a gate');
+});
+
 test('finish accepts verdict=PRELIMINARY from a --fast run; the fast line is not a gate', () => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'fast-run'), dir, { recursive: true });

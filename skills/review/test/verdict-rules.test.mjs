@@ -20,6 +20,14 @@ test('teach: checks never change the verdict; a failed check is named, and the p
   assert.match(t, /only\s+a\s+check\s+that\s+failed/i);
 });
 
+test('teach drafts work/post.md with the policy; SKILL.md waits for it and runs check.mjs before finish', () => {
+  const t = prompt('teach.md');
+  assert.match(t, /Write four files/);
+  assert.match(t, /`\{\{WORK\}\}\/post\.md`[\s\S]*?\{\{POLICY\}\}/);
+  assert.match(skill, /await\.mjs <run> work\/summary\.md work\/post\.md/);
+  assert.match(skill, /`check\.mjs` runs before `finish`/);
+});
+
 test('SKILL.md: the check cap is applied at post time only', () => {
   assert.match(skill, /phase 6 never caps it/);
 });
