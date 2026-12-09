@@ -240,6 +240,90 @@ test("notify must name a command and the hold kinds it is for", () => {
   assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x", "{id}"], hold_kinds: ["you"] } }, "example").errors, []);
 });
 
+// ---- oldest: a daily budget for the oldest eligible items
+
+const aged = (id, created, extra = {}) => item(id, { created_at: created, ...extra });
+const OLDEST = { per_day: 2, min_age: "7d" };
+
+test("oldest is checked: per_day a whole number, min_age a duration, holds a list of hold kinds; durations take days", () => {
+  assert.equal(parseDuration("7d"), 7 * 24 * 60 * MIN);
+  assert.deepEqual(def({ oldest: { per_day: 2, min_age: "7d", holds: ["team"] } }).oldest, { per_day: 2, min_age: 7 * 24 * 60 * MIN, holds: ["team"] });
+  assert.deepEqual(def({ oldest: { per_day: 1 } }).oldest, { per_day: 1, min_age: 0, holds: [] }, "no min_age is any age; no holds goes through none");
+  const errs = validateDef({ ...RAW, oldest: { per_day: 0, min_age: "soon", holds: "team" } }, "example").errors;
+  for (const k of ["oldest.per_day", "oldest.min_age", "oldest.holds"]) assert.ok(errs.some((e) => e.includes(k)), k);
+  assert.equal(def().oldest, null, "absent by default");
+});
+
+test("oldest slots go to the oldest items past min_age, first after requests, and are marked", () => {
+  const d = def({ caps: { per_day: 10, concurrent: 3, attempts: 2 }, oldest: OLDEST });
+  const found = [
+    item("f-new", { paths: ["svc/a/x"], created_at: "2026-06-16" }),
+    aged("o3", "2026-05-01"),
+    aged("o1", "2026-01-01"),
+    aged("young", "2026-06-14"),
+    aged("o2", "2026-03-01"),
+  ];
+  const p = plan(d, null, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => [x.item.id, x.oldest === true]), [["o1", true], ["o2", true], ["f-new", false]]);
+  assert.equal(p.state.items.o1.picked, "oldest");
+  assert.equal(p.state.items["f-new"].picked ?? null, null);
+  assert.equal(p.state.oldest_today, 2);
+  const withRequest = plan(d, null, [...found, item("r", { requested: true })], NOW);
+  assert.deepEqual(withRequest.dispatch.map((x) => x.item.id), ["r", "o1", "o2"], "a request still goes first");
+});
+
+test("oldest respects its own daily budget, the loop's caps and concurrency, and resets on a new day", () => {
+  const found = [aged("o1", "2026-01-01"), aged("o2", "2026-02-01"), aged("o3", "2026-03-01"), item("f", { paths: ["svc/a/x"] })];
+  const one = plan(def({ caps: { per_day: 10, concurrent: 1, attempts: 2 }, oldest: OLDEST }), null, found, NOW);
+  assert.deepEqual(one.dispatch.map((x) => x.item.id), ["o1"], "one at once");
+  assert.match(one.skipped.find((s) => s.id === "o2").reason, /no free slot/);
+  const d = def({ caps: { per_day: 10, concurrent: 5, attempts: 2 }, oldest: OLDEST });
+  let p = plan(d, null, found, NOW);
+  assert.deepEqual(p.dispatch.filter((x) => x.oldest).map((x) => x.item.id), ["o1", "o2"]);
+  for (const id of ["o1", "o2", "f"]) p.state.items[id].status = "done";
+  p = plan(d, p.state, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => [x.item.id, x.oldest === true]), [["o3", false]], "budget spent today: o3 goes by the ordinary rules");
+  const capped = plan(def({ caps: { per_day: 1, concurrent: 5, attempts: 2 }, oldest: OLDEST }), null, found, NOW);
+  assert.deepEqual(capped.dispatch.map((x) => x.item.id), ["o1"], "oldest slots count toward per_day");
+  const tomorrow = new Date(NOW.getTime() + 24 * 60 * MIN);
+  p.state.items.o3.status = "done";
+  const next = plan(d, p.state, [...found, aged("o4", "2026-04-01")], tomorrow);
+  assert.deepEqual(next.dispatch.map((x) => [x.item.id, x.oldest === true]), [["o4", true]]);
+  const late = plan(d, null, found, new Date(2026, 5, 17, 20, 0, 0));
+  assert.deepEqual(late.dispatch, [], "outside hours like anything not requested");
+});
+
+test("oldest never takes a CI hold, a skip or a done item; it goes through only the hold kinds it names", () => {
+  const found = [
+    aged("ci", "2026-01-01", { hold: "checks failing", hold_kind: "ci" }),
+    aged("skip", "2026-01-02", { skip: "draft" }),
+    aged("done", "2026-01-03"),
+    aged("team", "2026-01-04", { hold: "sam approved at this head; still waiting on org/team", hold_kind: "team" }),
+    aged("you", "2026-01-05", { hold: "sam approved at this head; still waiting on you", hold_kind: "you" }),
+  ];
+  const prev = emptyState("example");
+  prev.items.done = { generation: "g1", status: "done", attempts: 0 };
+  const strict = plan(def({ caps: { per_day: 10, concurrent: 5, attempts: 2 }, oldest: OLDEST }), prev, found, NOW);
+  assert.deepEqual(strict.dispatch, [], "no holds named: every hold stands");
+  const d = def({ caps: { per_day: 10, concurrent: 5, attempts: 2 }, oldest: { ...OLDEST, per_day: 1, holds: ["you", "team"] } });
+  const p = plan(d, prev, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["team"], "oldest of the ones it may take");
+  assert.equal(p.state.items.ci.status, "held");
+  assert.equal(p.state.items.skip.status, "skipped");
+  assert.equal(p.state.items.done.status, "done");
+  assert.equal(p.state.items.you.status, "held", "past the budget, a hold it could go through still stands");
+  assert.match(p.skipped.find((s) => s.id === "you").reason, /^held: /);
+  assert.deepEqual(p.notices.map((n) => n.id).sort(), ["ci", "team", "you"], "holds are announced as before");
+});
+
+test("without oldest, planning is unchanged: no marks, no budget", () => {
+  const found = [aged("o1", "2026-01-01"), item("f", { paths: ["svc/a/x"] }), aged("o2", "2026-02-01", { hold: "x", hold_kind: "team" })];
+  const p = plan(def(), null, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => [x.item.id, x.oldest === true]), [["f", false], ["o1", false]]);
+  assert.equal(p.state.oldest_today, undefined);
+  assert.equal(p.state.items.o2.status, "held");
+});
+
 test("an optional per_item_per_day caps how many generations one item starts a day; a retry is not a start", () => {
   const d = def({ caps: { per_day: 20, per_item_per_day: 1, concurrent: 5, attempts: 3 } });
   let p = plan(d, null, [item("a")], NOW);
@@ -506,6 +590,10 @@ test("a pull request becomes an item: id, head generation, paths, tickets from t
   assert.deepEqual(it.tickets, ["ABC-12"], "a lowercase branch name is not a ticket");
   assert.equal(it.weight, 2);
   assert.equal(it.skip, undefined);
+});
+
+test("a pull request item carries when it was opened, for the oldest budget", () => {
+  assert.equal(toItem(pr({ createdAt: "2026-01-02T03:04:05Z" }), "me", 0, opts).created_at, "2026-01-02T03:04:05Z");
 });
 
 test("replies from people since your last review are attention, never a new generation; bots and you do not count", () => {

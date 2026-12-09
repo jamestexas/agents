@@ -71,7 +71,7 @@ A loop is content, so it lives in the tree beside everything else:
 
 | key | what | default |
 | --- | --- | --- |
-| `every` | time between passes: `45s`, `20m`, `2h` | `20m` |
+| `every` | time between passes: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`) | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
 | `other` | `act`: items matching no lane are acted on, ranked last. `hold`: they are listed as `held` and never acted on, without an announcement each. Switch to `act` for a stretch when you want the whole queue covered | `act` |
@@ -79,6 +79,9 @@ A loop is content, so it lives in the tree beside everything else:
 | `caps.per_item_per_day` | optional: fresh generations one item may start per day; a retry of a failed act does not count | no limit |
 | `caps.concurrent` | acts running at once | 2 |
 | `caps.attempts` | tries per generation before the item is deadlettered | 2 |
+| `oldest.per_day` | optional: of each day's acts, up to this many go to the oldest eligible items, oldest first, after requests and before everything else. They count toward `caps.per_day` and respect `caps.concurrent`, hours, quiet and every skip and hold except those in `oldest.holds` | off |
+| `oldest.min_age` | how old an item must be for an oldest slot, by its `created_at` (else `waiting_since`): `7d`, `36h` | any age |
+| `oldest.holds` | hold kinds an oldest slot may go through, like `["you", "team"]` for a pull request someone else approved that now waits on you or your team. An item held only by one of these is a candidate for an oldest slot and stays held if it gets none | none |
 | `lanes` | priority order: an item ranks in the first lane it matches. A lane's `vars` override the loop's for its items | none |
 | `vars` | template values for the act, as strings (`{"mode": "--default"}`); a lane may override them | none |
 | `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |
@@ -117,6 +120,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `paths`, `tickets`, `repo`, `author`, `groups` | lane matching |
 | `weight` | rank within a lane: heavier first |
 | `waiting_since` | rank within a weight: longest waiting first |
+| `created_at` | when the work was opened; an `oldest` slot ranks by it (the bundled pull-request command emits it). Falls back to `waiting_since`, which restarts on each of your reviews and so understates a long-stuck item |
 | `changed_at` | when the generation last changed, for `quiet` |
 | `skip` | a reason not to act; recorded, so the loop can say why |
 | `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced as a `hold` event when it starts or changes, never dispatched; when discover stops saying it, the item is ordinary work again |
