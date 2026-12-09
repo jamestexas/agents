@@ -286,7 +286,10 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   **changed_at** the head commit's date, for `quiet`.
 - **hold**: one another person reviewed at its current head while a review
   request to you, or to a `--team org/slug` you named, is still pending. It
-  wants your call, often a quick approval, not another full review.
+  wants your call, often a quick approval, not another full review. A
+  requested item (the loop runs its `request` command with
+  `HUD_LOOP_REQUEST=1`, or pass `--requested`) is never held or skipped for
+  this: you asked for the review.
   With `--ci`, also held while the head's checks are failing or still
   running: a red pull request is the author's to fix first, and one whose
   checks still run is likely to be pushed to again. The hold lifts on the

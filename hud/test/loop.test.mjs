@@ -518,6 +518,20 @@ test("reviewed at this head by someone else: held while it still waits on you or
   assert.deepEqual(parseArgs(["--query", "q", "--team", "Org/Owners"]).opts.teams, ["org/owners"]);
 });
 
+test("a requested pull request is not held or skipped because someone else reviewed its head", () => {
+  const approved = { nodes: [{ author: { login: "sam" }, state: "APPROVED", submittedAt: "2026-06-02T00:00:00Z", commit: { oid: "h1" } }] };
+  const me = { nodes: [{ requestedReviewer: { login: "me" } }] };
+  const asked = { ...opts, requested: true, skipReviewedAtHead: true };
+  const held = toItem(pr({ reviews: approved, reviewRequests: me }), "me", 0, asked);
+  assert.equal(held.hold, undefined, "a request is the operator asking: no hold");
+  assert.equal(held.skip, undefined);
+  assert.equal(toItem(pr({ reviews: approved }), "me", 0, asked).skip, undefined, "and never a skip that would settle the request silently");
+  assert.equal(toItem(pr({ isDraft: true }), "me", 0, asked).skip, "draft", "other skips still apply");
+  assert.equal(parseArgs(["--pr", "o/r#1", "--requested"]).opts.requested, true);
+  assert.equal(parseArgs(["--pr", "o/r#1"], { HUD_LOOP_REQUEST: "1" }).opts.requested, true, "the loop marks its request runs");
+  assert.equal(parseArgs(["--pr", "o/r#1"], {}).opts.requested, false);
+});
+
 test("a held item is visible and announced, never dispatched, and released when the hold lifts", () => {
   const d = def();
   let p = plan(d, null, [item("a", { hold: "sam approved; still waiting on you" })], NOW);
@@ -678,6 +692,15 @@ test("a request is settled when its item is done or gone; a lapsed one is droppe
   addRequest(root, "example", "o/r#old", new Date("2026-01-03T12:00:00Z"));
   await tick(root, "example", { now, discover: async () => [], discoverOne: async () => [] });
   assert.deepEqual(readRequests(root, "example", now), [], "the closed item's request settled, the two-day-old one lapsed");
+});
+
+test("the request command runs with HUD_LOOP_REQUEST=1, so discover knows the item was asked for", async (t) => {
+  const cmd = ["sh", "-c", 'printf \'{"id":"%s","generation":"g","asked":"%s"}\\n\' "$0" "$HUD_LOOP_REQUEST"', "{ref}"];
+  const root = loopTree(t, { request: cmd });
+  addRequest(root, "example", "o/r#9");
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [] });
+  const asked = p.state.items?.["o/r#9"] ?? null;
+  assert.ok(p.dispatch.some((d) => d.item.id === "o/r#9" && d.item.asked === "1"), JSON.stringify({ dispatch: p.dispatch, asked }));
 });
 
 test("request must be a one-item command naming {ref}; `hud loop request` needs one", () => {

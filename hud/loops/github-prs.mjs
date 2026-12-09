@@ -4,7 +4,7 @@
 //
 //   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
 //                       [--team org/slug] [--group org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
-//                       [--ci] [--review-gated <regex>]
+//                       [--ci] [--review-gated <regex>] [--requested]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -29,6 +29,11 @@
 // Held, not skipped: one another person reviewed at its head while a review
 // request to you, or to a --team you named, is still pending. That wants your
 // call (often a quick approval), not another full review.
+//
+// With --requested, or HUD_LOOP_REQUEST=1 in the environment (the loop sets
+// it when it runs its `request` command), the item was asked for by hand:
+// neither that hold nor --skip-reviewed-at-head applies to it. The --ci hold
+// still does.
 //
 // With --ci, also held while the head's checks are failing or still running.
 // A red pull request is the author's to fix first, and a review of it can only
@@ -118,9 +123,9 @@ export function ciHold(contexts, reviewGated = REVIEW_GATED) {
   return null;
 }
 
-export function parseArgs(argv) {
+export function parseArgs(argv, env = process.env) {
   const queries = [];
-  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [], ci: false, reviewGated: REVIEW_GATED };
+  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [], ci: false, reviewGated: REVIEW_GATED, requested: env?.HUD_LOOP_REQUEST === "1" };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
@@ -144,6 +149,7 @@ export function parseArgs(argv) {
     }
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
     else if (a === "--ci") opts.ci = true;
+    else if (a === "--requested") opts.requested = true;
     else if (a === "--review-gated") opts.reviewGated = new RegExp(argv[++i], "i");
     else throw new Error(`unknown argument ${a}`);
   }
@@ -201,7 +207,11 @@ export function toItem(pr, me, weight, opts) {
     // Still waiting on you: a pending request to you, or to a team you named.
     const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
     const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
-    if (by && waiting) {
+    // A request is the operator asking for this review, so neither rule
+    // below applies: both exist to spare a review nobody asked for.
+    if (opts.requested) {
+      // reviewed by someone else at this head: noted, never held or skipped
+    } else if (by && waiting) {
       // Someone else reviewed this head and it still waits on you: a person's
       // call (often a quick approval), not another full review.
       const verb = by.state === "APPROVED" ? "approved" : "requested changes";
