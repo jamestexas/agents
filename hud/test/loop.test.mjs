@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, lastJsonObject, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, lastJsonObject, stillRunning, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -1024,4 +1024,33 @@ test("a settle done by reap after a restart reads the same log for its cost; the
   assert.deepEqual(state.spend, { day: localDay(new Date()), usd: 1.5, reported: 1, unreported: 0 });
   const ev = events(root).find((e) => e.event === "failed");
   assert.equal(ev.cost_usd, 1.5, "a failed act still spent");
+});
+
+// --------------------------------------------- the cross-loop guard is not stale
+
+test("stillRunning: another loop's running record counts only while reap would still wait on it", () => {
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  const ago = (m) => new Date(now - m * 60_000).toISOString();
+  const hour = 60 * 60_000;
+  const opts = { now, machine: "m1", isAlive: (pid) => pid === 10 };
+  assert.equal(stillRunning({ status: "running", pid: 10, machine: "m1", started: ago(5) }, hour, opts), true, "this machine, live pid, in time");
+  assert.equal(stillRunning({ status: "running", pid: 11, machine: "m1", started: ago(5) }, hour, opts), false, "this machine, dead pid");
+  assert.equal(stillRunning({ status: "running", pid: 10, machine: "m1", started: ago(61) }, hour, opts), false, "past the act's timeout");
+  assert.equal(stillRunning({ status: "running", pid: 99, machine: "m0", started: ago(5) }, hour, opts), true, "another machine, within the timeout: its pid cannot be checked here");
+  assert.equal(stillRunning({ status: "running", pid: 99, machine: "m0", started: ago(60 * 24 * 365) }, hour, opts), false, "another machine, a year ago");
+  assert.equal(stillRunning({ status: "done" }, hour, opts), false);
+});
+
+test("tick: a stale running record in another loop does not block the item here", async (t) => {
+  const root = loopTree(t);
+  fs.writeFileSync(path.join(root, "loops/other.json"), JSON.stringify({ ...RAW, hours: undefined }));
+  fs.mkdirSync(path.join(root, "loops/other"), { recursive: true });
+  const yearAgo = new Date(Date.now() - 365 * 24 * 60 * 60_000).toISOString();
+  const deadHere = { generation: "g1", status: "running", attempts: 0, pid: 2 ** 22 + 12345, machine: machineId(), started: new Date().toISOString() };
+  const otherMachineOld = { generation: "g1", status: "running", attempts: 0, pid: 1, machine: "elsewhere/boot", started: yearAgo };
+  const otherMachineNow = { generation: "g1", status: "running", attempts: 0, pid: 1, machine: "elsewhere/boot", started: new Date().toISOString() };
+  fs.writeFileSync(path.join(root, "loops/other/state.json"), JSON.stringify({ ...emptyState("other"), items: { "o/r#1": deadHere, "o/r#2": otherMachineOld, "o/r#3": otherMachineNow } }));
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [item("o/r#1"), item("o/r#2"), item("o/r#3")], now: NOW });
+  assert.deepEqual(p.dispatch.map((x) => x.item.id).sort(), ["o/r#1", "o/r#2"]);
+  assert.match(p.skipped.find((s) => s.id === "o/r#3").reason, /running in loop other/);
 });

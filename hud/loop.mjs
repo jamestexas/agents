@@ -834,6 +834,22 @@ export function reap(root, def, state, { now = Date.now(), machine = machineId()
   }
 }
 
+/**
+ * Whether another loop's `running` record still stands for a live act, by the
+ * tests reap applies to its own: past the act's timeout it does not; on this
+ * machine and boot, only while its pid is alive. A record from another
+ * machine cannot have its pid checked here, so it counts only while it is
+ * within the timeout. Without this, a stopped or crashed loop's in-flight
+ * item would be blocked for every other loop until that loop ran again.
+ */
+export function stillRunning(rec, timeoutMs, { now = Date.now(), machine = machineId(), isAlive = alive } = {}) {
+  if (rec?.status !== "running") return false;
+  const started = Date.parse(rec.started ?? "");
+  if (!Number.isNaN(started) && now - started > timeoutMs) return false;
+  if (rec.machine && rec.machine !== machine) return true;
+  return rec.pid ? isAlive(rec.pid) : true;
+}
+
 function dispatchOne(root, def, state, { item, lane, oldest = false }, onExit) {
   const session = crypto.randomUUID();
   // Template values, last wins: the item's own fields, the loop's vars, the
@@ -946,7 +962,8 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   const busy = new Map();
   for (const other of listLoops(root)) {
     if (other === name) continue;
-    for (const [id, rec] of Object.entries(readState(root, other).items)) if (rec?.status === "running") busy.set(id, other);
+    const timeout = loadDef(root, other).def?.act.timeout ?? 60 * MIN;
+    for (const [id, rec] of Object.entries(readState(root, other).items)) if (stillRunning(rec, timeout)) busy.set(id, other);
   }
   const p = plan(def, state, found, now, { doneAlready, busy });
   const reasons = {};
