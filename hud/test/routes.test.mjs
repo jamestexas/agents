@@ -347,6 +347,8 @@ test("client route rules mirror the server's", () => {
     "/n/inbox/a%20note%20with%20spaces",
     "/s/project-a-slug/0f1e2d3c",
     "/p/project-a",
+    "/j",
+    "/j/reviews",
     "/",
     "/index.html",
     "/api/tree",
@@ -359,6 +361,7 @@ test("client route rules mirror the server's", () => {
     assert.equal(client.group, server.group, pathname);
     assert.equal(client.id, server.id, pathname);
     assert.equal(client.project, server.project, pathname);
+    assert.equal(client.job, server.job, pathname);
   }
 
   // The URLs the page writes are the URLs the server reads back.

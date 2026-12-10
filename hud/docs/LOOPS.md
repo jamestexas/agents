@@ -82,12 +82,14 @@ A loop is content, so it lives in the tree beside everything else:
 | `oldest.per_day` | optional: of each day's acts, up to this many go to the oldest eligible items, oldest first, after requests and before everything else. They count toward `caps.per_day` and respect `caps.concurrent`, hours, quiet and every skip and hold except those in `oldest.holds` | off |
 | `oldest.min_age` | how old an item must be for an oldest slot, by its `created_at` (else `waiting_since`): `7d`, `36h` | any age |
 | `oldest.holds` | hold kinds an oldest slot may go through, like `["you", "team"]` for a pull request someone else approved that now waits on you or your team. An item held only by one of these is a candidate for an oldest slot and stays held if it gets none | none |
+| `oldest.only` | when true, the loop acts only on its oldest picks (and on requests) and skips everything else. Run it beside a loop with the same discover to work a backlog without competing for new work. Either loop skips an item the other is running | false |
 | `lanes` | priority order: an item ranks in the first lane it matches. A lane's `vars` override the loop's for its items | none |
 | `vars` | template values for the act, as strings (`{"mode": "--default"}`); a lane may override them | none |
 | `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |
 | `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
+| `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have | none |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
@@ -192,18 +194,24 @@ hud loop status reviews           # every item by lane, with its state and why
 hud loop status --stores          # also the loops other machines run, from their synced trees
 ```
 
-As a service, one instance per loop:
+As a service, a loop is a job ([JOBS.md](JOBS.md)): list it in `[jobs] run`
+in `hud.local.toml`, so the machine says it runs it, and start it:
 
 ```sh
-cp service/systemd/hud-loop@.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now hud-loop@reviews
+hud job start reviews     # systemd or launchd, whichever this machine has
+hud job status reviews    # heartbeat, unit state, today's caps and spend
 ```
 
-The unit uses `KillMode=process`: stopping or restarting the service stops
-the loop, not the acts it started. An act in flight runs to the end; the next
-start finds its process alive, waits for it, and settles it from its done
-mark. So restarting to pick up a change never throws away work in flight.
+The unit stops the runner only (`KillMode=process`): stopping or restarting
+the job stops the loop, not the acts it started. An act in flight runs to the
+end; the next start finds its process alive, waits for it, and settles it
+from its done mark. So restarting to pick up a change never throws away work
+in flight.
+
+Run a loop on one machine. Its state lives in the synced tree, so two hosts
+running it would write one state file; `hud job start` refuses a loop that a
+read-only store shows ticking. The older `hud-loop@<name>` unit still works,
+and `hud job start` refuses while it is active, naming it.
 
 ## Asking for one item by hand
 
@@ -320,7 +328,17 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
 - **discover** runs a headless, read-only detector (`claude -p` with only
   Slack's read and search tools, a small model, and a budget) over each search,
   the command channel and every watched thread, each since its own cursor.
-  Cursors move only after a good detector run.
+  Cursors move only after a good detector run, and only as far as the newest
+  message the detector reported from that source. Where a pass starts is not
+  left to the model: a search is bounded by the search tool's `after`
+  parameter (a Unix timestamp) and never the `after:` filter, which takes a
+  date and so drops the cursor's whole day; results are read oldest first,
+  every page, so a backlog longer than one page is not cut to its newest
+  twenty; and a cursor the model claims beyond what it reported is ignored,
+  since moving to it would skip the messages in between for good. A watch
+  stopped for hours therefore picks up where it stopped. A source with no
+  cursor yet starts `lookback_hours` ago (default 24), not at the beginning
+  of a search's history.
 - **act** handles one item:
   - `request`: a top-level post naming a PR nobody has asked for yet. Each
     open PR that is yours is queued on the review loop with `hud loop
@@ -377,6 +395,7 @@ and the config:
   "github": "<your GitHub login>",
   "teams": ["<org>/<team slug>"],
   "thread_days": 7,
+  "lookback_hours": 24,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
   "notify": ["<a command that reaches you>", "{text}"]
 }

@@ -221,6 +221,9 @@ have different verbs and neither does the other's job:
   a one-off.) It starts nothing. `hud unlink` reverses it.
 - **`hud install`** installs the launchd *service*, so the HUD keeps serving
   without you. It touches nothing on your PATH. `hud uninstall` reverses it.
+  On a machine without launchd, the server is the `serve` job instead: list
+  it in `[jobs] run` and `hud start` / `hud stop` become `hud job start|stop
+  serve` ([JOBS.md](JOBS.md#the-server)).
 
 `sync` is neither of these and it is worth saying so explicitly, because all
 three sound like setup: `link` and `install` are about the **machinery** and you
@@ -443,18 +446,31 @@ typed. It re-reads the config every cycle, records every result for
 1 if any part failed.
 
 `run` never commits, and the archive bundles commits only, so a host where
-nobody types `hud sync` archives the same history every day. On Linux,
-`service/systemd/` holds user units for both halves: `hud-remote.service`
-keeps `run` going, and `hud-sync.timer` runs `hud sync` hourly. They run the
-`hud` that `hud link` puts in `~/.local/bin`:
+nobody types `hud sync` archives the same history every day. Both halves are
+jobs ([JOBS.md](JOBS.md)): `remote` keeps `run` going, and a command job runs
+`hud sync` hourly. Units run the `hud` that `hud link` puts in
+`~/.local/bin`:
+
+```toml
+# hud.local.toml
+[jobs]
+run = ["remote", "commit"]
+
+[jobs.commit]
+kind = "command"
+every = "1h"
+cmd = ["hud", "sync"]
+```
 
 ```sh
 hud link
-cp service/systemd/hud-* ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now hud-remote.service hud-sync.timer
+hud job start remote && hud job start commit
 git -C ~/hud config commit.gpgsign false   # a browser signer can't run in a unit
 ```
+
+The older `hud-remote.service` and `hud-sync.timer` units still work; `hud
+job start remote` refuses while either is active, so the bucket is never
+pushed by both.
 
 A sync is thousands of requests, so it is built to survive one failing:
 
@@ -539,10 +555,35 @@ moves are staged, so git records renames; nothing is committed, which is
 `hud loop` runs a loop defined in the tree at `loops/<name>.json`: a
 `discover` command that lists items, lanes that rank them, an `act` command
 run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
-prints the plan and changes nothing; `hud loop run <name>` is what the
-`hud-loop@<name>` systemd service keeps going; `hud loop status` shows every
-item by lane with its state and why. Details, including the bundled GitHub
-pull-request discover command: [LOOPS.md](LOOPS.md).
+prints the plan and changes nothing; `hud loop run <name>` is what a loop's
+job keeps going; `hud loop status` shows every item by lane with its state
+and why. Details, including the bundled GitHub pull-request discover command:
+[LOOPS.md](LOOPS.md).
+
+## What runs on its own: jobs
+
+```sh
+hud job list
+hud job start|stop|restart <name>
+hud job status [<name>] [--json]
+hud job logs <name> [-f] [-n N]
+hud job run <name> [--once]
+```
+
+A loop, the remote sync, the server and a command on a timer are all jobs, so
+one verb set starts, stops and checks any of them without knowing a unit name
+or which service manager this platform has. Which jobs run on a machine is
+`[jobs] run` in its `hud.local.toml`, and nothing runs unless listed: a
+machine's role is written down in one place instead of being whatever units
+someone once enabled there. `run` is what a unit executes, and keeps a
+heartbeat that `status` and the `/j` page read, so both work with or without
+a service manager.
+
+`start` refuses rather than run work twice: while an older unit for the same
+work is active (it names the unit and how to stop it), and for a loop that a
+read-only store shows ticking on another machine. `hud.local.toml` can
+`include` other TOML files, so a private repo ships its `[jobs.*]` and a
+machine opts in with one line. Details: [JOBS.md](JOBS.md).
 
 ## Posting a review from a session
 

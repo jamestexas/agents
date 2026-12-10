@@ -46,10 +46,12 @@
 #                nothing; --json emits one document (schema hud-new/v1) for
 #                success and for refusal alike. Per-kind reference: docs/CLI.md.
 #   start        start the HUD — the launchd service if one is installed,
-#                otherwise `node server.mjs` backgrounded. Idempotent. If a
+#                `hud job start serve` where serve is in [jobs] run and there is
+#                no launchd, otherwise `node server.mjs` backgrounded. Idempotent. If a
 #                process this script did not start holds the port, it refuses
 #                and prints the pid rather than killing it.
-#   stop         stop the HUD. The service is booted out rather than killed,
+#   stop         stop the HUD (`hud job stop serve` where start would use the
+#                job). The service is booted out rather than killed,
 #                because KeepAlive would restart it; the plist stays, so
 #                `hud start` brings the same service back.
 #   restart      stop, then start
@@ -128,6 +130,14 @@
 #                A loop is loops/<name>.json in the tree: a discover command, lanes
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing
+#   job <verb>   what the HUD runs on its own, on this machine (jobs.mjs,
+#                docs/JOBS.md): list | start|stop|restart <name> | status
+#                [<name>] [--json] | logs <name> [-f] [-n N] | run <name>
+#                [--once]. A loop is a job; so are the remote sync (remote), the
+#                server (serve) and any [jobs.<name>] command in hud.local.toml.
+#                [jobs] run there lists the jobs this machine runs; nothing runs
+#                unless listed. start refuses work an older unit or another
+#                machine already runs
 #   project      one project put back together: its CONTEXT.md, its rows from
 #                every card, its specs, notes and PR folders, and its loose
 #                ends (project.mjs); bare, every project with its count of
@@ -393,7 +403,17 @@ service_pid() {
         awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true
 }
 
-port_holder() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true; }
+# The pid listening on $PORT, or nothing. `ss` first where there is one
+# (Linux): a busybox `lsof` ignores every flag and lists every open file, so
+# its first line names some unrelated process. Only a bare pid line from
+# `lsof` is taken, for the same reason.
+port_holder() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2 || true
+        return 0
+    fi
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | grep -E '^[0-9]+$' | head -1 || true
+}
 
 # Whether a pid is a HUD server rather than an unrelated squatter. The launchd
 # agent and a backgrounded `node server.mjs` both carry the resolved server
@@ -441,8 +461,31 @@ wait_healthy() {
 
 # ---------------------------------------------------------------- commands
 
+# Whether the server is a job on this machine: `serve` listed in [jobs] run in
+# hud.local.toml, and no launchd. Then `hud start` and `hud stop` are `hud job
+# start|stop serve`, so one unit owns the server and the two verbs cannot start
+# a second copy beside it. On macOS the server keeps the launchd agent
+# install.sh writes, as before; a tree that does not list serve keeps the
+# backgrounded `node server.mjs`.
+#
+# HUD_JOBS_JS replaces the jobs runner these call, so a test can drive this
+# script without reaching a service manager.
+JOBS_JS="${HUD_JOBS_JS:-$MACHINERY_DIR/jobs.mjs}"
+serve_is_job() {
+    have_launchd && return 1
+    HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" serves
+}
+
 cmd_start() {
     load_config
+    if serve_is_job; then
+        # The job layer refuses a port held by anything but the job's own
+        # server, naming the pid, so every way of starting serve is checked.
+        HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" start serve || exit 1
+        if wait_healthy; then printf 'serving %s\n' "$URL"; return 0; fi
+        printf 'hud: the serve job started, but %s did not answer within 20s; see hud job logs serve\n' "$URL" >&2
+        exit 1
+    fi
     local holder
     holder="$(port_holder)"
     if [[ -n "$holder" ]]; then
@@ -485,6 +528,16 @@ cmd_start() {
 
 cmd_stop() {
     load_config
+    if serve_is_job; then
+        HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" stop serve || exit 1
+        # The job's server goes with its runner; a server started the old
+        # way does not, so give the first a moment and stop the second below.
+        local _w
+        for _w in $(seq 1 20); do
+            [[ -z "$(port_holder)" ]] && return 0
+            sleep 0.25
+        done
+    fi
     if service_loaded; then
         # bootout, not kill: KeepAlive means launchd restarts anything killed,
         # so a kill is a restart with extra steps.
@@ -2414,6 +2467,7 @@ case "$command" in
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
     loop) exec node "$MACHINERY_DIR/loop.mjs" "$@" ;;
+    job) exec node "$MACHINERY_DIR/jobs.mjs" "$@" ;;
     mcp) exec node "$MACHINERY_DIR/mcp.mjs" "$@" ;;
     project) exec node "$MACHINERY_DIR/project.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;

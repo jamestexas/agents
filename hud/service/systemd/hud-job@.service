@@ -1,0 +1,21 @@
+# Keeps one hud job going: `hud job start <name>` installs this template,
+# writes a drop-in beside it (hud-job@<name>.service.d/hud.conf) with this
+# machine's HUD_ROOT and PATH, and enables hud-job@<name>. What the job does
+# is not here: `hud job run` reads it from the tree and hud.local.toml, so a
+# unit never carries a job's settings and editing a job needs no unit change.
+#
+# KillMode=process: stopping or restarting the job stops its runner, not the
+# acts a loop started. An act in flight runs to the end and the next start
+# settles it from its done mark. A sync or serve job's runner passes the stop
+# on to its own child, so the server does not outlive its job.
+[Unit]
+Description=hud job %i
+
+[Service]
+ExecStart=%h/.local/bin/hud job run %i
+Restart=always
+RestartSec=60
+KillMode=process
+
+[Install]
+WantedBy=default.target

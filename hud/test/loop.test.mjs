@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, lastJsonObject, stillRunning, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -247,8 +247,8 @@ const OLDEST = { per_day: 2, min_age: "7d" };
 
 test("oldest is checked: per_day a whole number, min_age a duration, holds a list of hold kinds; durations take days", () => {
   assert.equal(parseDuration("7d"), 7 * 24 * 60 * MIN);
-  assert.deepEqual(def({ oldest: { per_day: 2, min_age: "7d", holds: ["team"] } }).oldest, { per_day: 2, min_age: 7 * 24 * 60 * MIN, holds: ["team"] });
-  assert.deepEqual(def({ oldest: { per_day: 1 } }).oldest, { per_day: 1, min_age: 0, holds: [] }, "no min_age is any age; no holds goes through none");
+  assert.deepEqual(def({ oldest: { per_day: 2, min_age: "7d", holds: ["team"] } }).oldest, { per_day: 2, min_age: 7 * 24 * 60 * MIN, holds: ["team"], only: false });
+  assert.deepEqual(def({ oldest: { per_day: 1 } }).oldest, { per_day: 1, min_age: 0, holds: [], only: false }, "no min_age is any age; no holds goes through none");
   const errs = validateDef({ ...RAW, oldest: { per_day: 0, min_age: "soon", holds: "team" } }, "example").errors;
   for (const k of ["oldest.per_day", "oldest.min_age", "oldest.holds"]) assert.ok(errs.some((e) => e.includes(k)), k);
   assert.equal(def().oldest, null, "absent by default");
@@ -314,6 +314,48 @@ test("oldest never takes a CI hold, a skip or a done item; it goes through only 
   assert.equal(p.state.items.you.status, "held", "past the budget, a hold it could go through still stands");
   assert.match(p.skipped.find((s) => s.id === "you").reason, /^held: /);
   assert.deepEqual(p.notices.map((n) => n.id).sort(), ["ci", "team", "you"], "holds are announced as before");
+});
+
+test("oldest.only is checked and defaults off", () => {
+  assert.equal(def({ oldest: { per_day: 1 } }).oldest.only, false);
+  assert.equal(def({ oldest: { per_day: 1, only: true } }).oldest.only, true);
+  assert.ok(validateDef({ ...RAW, oldest: { per_day: 1, only: "yes" } }, "example").errors.some((e) => e.includes("oldest.only")));
+});
+
+test("with oldest.only, a loop acts on its oldest picks (and requests) and leaves everything else to other loops", () => {
+  const d = def({ caps: { per_day: 10, concurrent: 5, attempts: 2 }, oldest: { per_day: 2, min_age: "7d", holds: ["team"], only: true } });
+  const found = [
+    item("fresh", { paths: ["svc/a/x"], created_at: "2026-06-16" }),
+    aged("o1", "2026-01-01", { hold: "sam approved at this head; still waiting on org/team", hold_kind: "team" }),
+    aged("o2", "2026-02-01"),
+    aged("o3", "2026-03-01"),
+    item("r", { requested: true }),
+  ];
+  const p = plan(d, null, found, NOW);
+  assert.deepEqual(p.dispatch.map((x) => [x.item.id, x.oldest === true]), [["r", false], ["o1", true], ["o2", true]]);
+  assert.equal(p.state.items.fresh.status, "skipped", "not old: another loop's work");
+  assert.match(p.skipped.find((s) => s.id === "fresh").reason, /oldest only/);
+  assert.equal(p.state.items.o3.status, "skipped", "old but past today's budget: not taken by the ordinary rules either");
+  for (const id of ["o1", "o2", "r"]) p.state.items[id].status = "done";
+  const again = plan(d, p.state, found, NOW);
+  assert.deepEqual(again.dispatch, [], "budget spent: nothing else goes");
+});
+
+test("an item another loop is running is not started here", () => {
+  const busy = new Map([["a", "other"]]);
+  const p = plan(def(), null, [item("a"), item("b")], NOW, { busy });
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["b"]);
+  assert.match(p.skipped.find((s) => s.id === "a").reason, /running in loop other/);
+  assert.notEqual(p.state.items.a.status, "running");
+});
+
+test("tick reads the other loops' running items from their state", async (t) => {
+  const root = loopTree(t);
+  fs.writeFileSync(path.join(root, "loops/other.json"), JSON.stringify({ ...RAW, hours: undefined }));
+  fs.mkdirSync(path.join(root, "loops/other"), { recursive: true });
+  fs.writeFileSync(path.join(root, "loops/other/state.json"), JSON.stringify({ ...emptyState("other"), items: { "o/r#1": { generation: "g1", status: "running", attempts: 1 } } }));
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [item("o/r#1"), item("o/r#2")], now: NOW });
+  assert.deepEqual(p.dispatch.map((x) => x.item.id), ["o/r#2"]);
 });
 
 test("without oldest, planning is unchanged: no marks, no budget", () => {
@@ -913,4 +955,102 @@ test("notify needs a command and at least one of hold_kinds or attention_kinds",
   assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: ["blocking"] } }, "example").errors, []);
   assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"] } }, "example").errors.some((e) => e.startsWith("notify")));
   assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: "blocking" } }, "example").errors.some((e) => e.startsWith("notify")));
+});
+
+// ------------------------------------------------------------------ spend
+
+const COST_ACT = (cost) => {
+  const write = "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({gen:process.argv[2]}))";
+  const tail = cost === undefined ? "console.log('done, no cost line')" : `console.log('working'); console.log(JSON.stringify({type:'result', usage:{total_cost_usd:${cost}}}))`;
+  return { cmd: ["node", "-e", `${write};${tail}`, "{number}", "{generation}"], timeout: "1m", cost_field: "usage.total_cost_usd" };
+};
+
+test("act.cost_field must name a field", () => {
+  assert.ok(validateDef({ ...RAW, act: { ...RAW.act, cost_field: 3 } }, "example").errors.some((e) => e.includes("act.cost_field")));
+  assert.equal(def().act.cost_field, null, "no cost field unless asked for");
+  assert.equal(def({ act: { ...RAW.act, cost_field: "total_cost_usd" } }).act.cost_field, "total_cost_usd");
+});
+
+test("lastJsonObject reads the last JSON object in a log, skipping lines that are not one", () => {
+  assert.deepEqual(lastJsonObject('a\n{"x":1}\n{"x":2}\ntrailing words\n'), { x: 2 });
+  assert.deepEqual(lastJsonObject('{\n  "x": 3\n}\n'), { x: 3 }, "a pretty-printed object alone");
+  assert.equal(lastJsonObject("no json here\n[1,2]\n"), null);
+});
+
+test("an act that reports its cost: settle records cost_usd on the event and sums it for the day", async (t) => {
+  const root = loopTree(t, { caps: { per_day: 10, concurrent: 5, attempts: 2 }, act: COST_ACT(0.25) });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 }), item("o/r#2", { number: 2 })]);
+  const done = events(root).filter((e) => e.event === "done");
+  assert.deepEqual(done.map((e) => e.cost_usd), [0.25, 0.25]);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend.usd, 0.5);
+  assert.equal(s.spend.reported, 2);
+  assert.equal(s.spend.unreported, 0);
+  assert.equal(s.spend.day, localDay(new Date()));
+  assert.equal(s.items["o/r#1"].cost_usd, 0.25);
+});
+
+test("an act that reports nothing is 'not reported', never zero", async (t) => {
+  const root = loopTree(t, { act: COST_ACT(undefined) });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 })]);
+  const done = events(root).find((e) => e.event === "done");
+  assert.equal("cost_usd" in done, false);
+  assert.equal(done.cost, "not reported");
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend.usd, 0, "the sum of what was reported");
+  assert.equal(s.spend.reported, 0, "and nothing was, which the page shows as not reported");
+  assert.equal(s.spend.unreported, 1);
+  assert.equal(s.items["o/r#1"].cost_usd, undefined);
+});
+
+test("without cost_field, settle neither reads the log nor keeps spend", async (t) => {
+  const root = loopTree(t, { act: { ...COST_ACT(0.25), cost_field: undefined } });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 })]);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend, undefined);
+  assert.equal("cost" in events(root).find((e) => e.event === "done"), false);
+});
+
+test("a settle done by reap after a restart reads the same log for its cost; the day's sum starts over on a new day", (t) => {
+  const root = loopTree(t);
+  const { def: d } = validateDef({ ...RAW, act: { ...RAW.act, cost_field: "total_cost_usd" } }, "example");
+  fs.mkdirSync(path.join(root, ".generated/loops/example"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".generated/loops/example/a.log"), 'started\n{"total_cost_usd": 1.5}\n');
+  const state = emptyState("example");
+  state.spend = { day: "2000-01-01", usd: 9, reported: 3, unreported: 0 };
+  state.items = { a: { generation: "g", status: "running", pid: 11, machine: "m1", started: new Date().toISOString(), attempts: 0, log: ".generated/loops/example/a.log" } };
+  reap(root, d, state, { machine: "m1", isAlive: () => false });
+  assert.equal(state.items.a.cost_usd, 1.5);
+  assert.deepEqual(state.spend, { day: localDay(new Date()), usd: 1.5, reported: 1, unreported: 0 });
+  const ev = events(root).find((e) => e.event === "failed");
+  assert.equal(ev.cost_usd, 1.5, "a failed act still spent");
+});
+
+// --------------------------------------------- the cross-loop guard is not stale
+
+test("stillRunning: another loop's running record counts only while reap would still wait on it", () => {
+  const now = Date.parse("2026-12-08T12:00:00Z");
+  const ago = (m) => new Date(now - m * 60_000).toISOString();
+  const hour = 60 * 60_000;
+  const opts = { now, machine: "m1", isAlive: (pid) => pid === 10 };
+  assert.equal(stillRunning({ status: "running", pid: 10, machine: "m1", started: ago(5) }, hour, opts), true, "this machine, live pid, in time");
+  assert.equal(stillRunning({ status: "running", pid: 11, machine: "m1", started: ago(5) }, hour, opts), false, "this machine, dead pid");
+  assert.equal(stillRunning({ status: "running", pid: 10, machine: "m1", started: ago(61) }, hour, opts), false, "past the act's timeout");
+  assert.equal(stillRunning({ status: "running", pid: 99, machine: "m0", started: ago(5) }, hour, opts), true, "another machine, within the timeout: its pid cannot be checked here");
+  assert.equal(stillRunning({ status: "running", pid: 99, machine: "m0", started: ago(60 * 24 * 365) }, hour, opts), false, "another machine, a year ago");
+  assert.equal(stillRunning({ status: "done" }, hour, opts), false);
+});
+
+test("tick: a stale running record in another loop does not block the item here", async (t) => {
+  const root = loopTree(t);
+  fs.writeFileSync(path.join(root, "loops/other.json"), JSON.stringify({ ...RAW, hours: undefined }));
+  fs.mkdirSync(path.join(root, "loops/other"), { recursive: true });
+  const yearAgo = new Date(Date.now() - 365 * 24 * 60 * 60_000).toISOString();
+  const deadHere = { generation: "g1", status: "running", attempts: 0, pid: 2 ** 22 + 12345, machine: machineId(), started: new Date().toISOString() };
+  const otherMachineOld = { generation: "g1", status: "running", attempts: 0, pid: 1, machine: "elsewhere/boot", started: yearAgo };
+  const otherMachineNow = { generation: "g1", status: "running", attempts: 0, pid: 1, machine: "elsewhere/boot", started: new Date().toISOString() };
+  fs.writeFileSync(path.join(root, "loops/other/state.json"), JSON.stringify({ ...emptyState("other"), items: { "o/r#1": deadHere, "o/r#2": otherMachineOld, "o/r#3": otherMachineNow } }));
+  const p = await tick(root, "example", { dryRun: true, discover: async () => [item("o/r#1"), item("o/r#2"), item("o/r#3")], now: NOW });
+  assert.deepEqual(p.dispatch.map((x) => x.item.id).sort(), ["o/r#1", "o/r#2"]);
+  assert.match(p.skipped.find((s) => s.id === "o/r#3").reason, /running in loop other/);
 });
