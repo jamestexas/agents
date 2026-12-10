@@ -108,8 +108,11 @@ export function validateDef(raw, name) {
   const notify = d.notify === undefined ? null : isObject(d.notify) ? d.notify : {};
   if (notify && (!strList(notify.cmd) || notify.cmd.length === 0)) errors.push("notify.cmd must be a command: a non-empty list of strings");
   const kindsOk = (k) => k === undefined || (strList(k) && k.length > 0);
-  if (notify && (!kindsOk(notify.hold_kinds) || !kindsOk(notify.attention_kinds) || (notify.hold_kinds === undefined && notify.attention_kinds === undefined))) {
-    errors.push("notify must list the hold_kinds and/or attention_kinds to notify on, like hold_kinds: [\"you\"]");
+  if (notify && notify.outcomes !== undefined && !(strList(notify.outcomes) && notify.outcomes.length > 0 && notify.outcomes.every((o) => OUTCOMES.includes(o)))) {
+    errors.push(`notify.outcomes must list act outcomes to notify on, from ${OUTCOMES.join(", ")}`);
+  }
+  if (notify && (!kindsOk(notify.hold_kinds) || !kindsOk(notify.attention_kinds) || (notify.hold_kinds === undefined && notify.attention_kinds === undefined && notify.outcomes === undefined))) {
+    errors.push("notify must list the hold_kinds, attention_kinds and/or outcomes to notify on, like hold_kinds: [\"you\"]");
   }
   let oldest = null;
   if (d.oldest !== undefined) {
@@ -147,8 +150,8 @@ export function validateDef(raw, name) {
       lanes,
       discover: d.discover,
       request: strList(d.request) ? d.request : null,
-      notify: notify && strList(notify.cmd) && (strList(notify.hold_kinds) || strList(notify.attention_kinds))
-        ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [] }
+      notify: notify && strList(notify.cmd) && (strList(notify.hold_kinds) || strList(notify.attention_kinds) || strList(notify.outcomes))
+        ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [], outcomes: strList(notify.outcomes) ? notify.outcomes : [] }
         : null,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null },
       done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
@@ -778,6 +781,11 @@ function addSpend(state, def, cost) {
  * whichever process settles it (the one that started it, or reap after a
  * restart), and the cost goes on the event and into the day's spend.
  */
+// Act outcomes a loop may notify on. A done act is the work arriving, which
+// the operator sees anyway; a failure or a deadletter is work that may
+// otherwise go missing without anyone hearing of it.
+const OUTCOMES = ["deadletter", "failed"];
+
 function settle(root, def, state, id, why) {
   const rec = state.items[id];
   if (!rec || rec.status !== "running") return;
@@ -809,10 +817,12 @@ function settle(root, def, state, id, why) {
   if (rec.attempts >= def.caps.attempts) {
     Object.assign(rec, { status: "deadletter", reason, next_at: null });
     appendEvent(root, def.name, { event: "deadletter", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, url: rec.url, ...spent });
+    if (def.notify?.outcomes?.includes("deadletter")) runNotify(root, def.name, def, { id, url: rec.url, title: rec.title, text: `gave up after ${rec.attempts} attempt(s): ${reason}`, outcome: "deadletter" });
   } else {
     const next = new Date(Date.now() + backoffMs(rec.attempts)).toISOString();
     Object.assign(rec, { status: "failed", reason, next_at: next });
     appendEvent(root, def.name, { event: "failed", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, retry_at: next, url: rec.url, ...spent });
+    if (def.notify?.outcomes?.includes("failed")) runNotify(root, def.name, def, { id, url: rec.url, title: rec.title, text: `failed (attempt ${rec.attempts}), retrying at ${next}: ${reason}`, outcome: "failed" });
   }
 }
 
@@ -1007,7 +1017,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
 function runNotify(root, name, def, n) {
   let argv;
   try {
-    argv = def.notify.cmd.map((a) => fill(a, { machinery: MACHINERY, root, id: n.id, url: n.url ?? "", title: n.title ?? "", text: n.text, hold_kind: n.hold_kind ?? "", kind: n.hold_kind ?? n.attention_kind ?? "" }));
+    argv = def.notify.cmd.map((a) => fill(a, { machinery: MACHINERY, root, id: n.id, url: n.url ?? "", title: n.title ?? "", text: n.text, hold_kind: n.hold_kind ?? "", kind: n.hold_kind ?? n.attention_kind ?? n.outcome ?? "" }));
   } catch (e) {
     appendEvent(root, name, { event: "error", reason: `notify ${n.id}: ${e.message}` });
     return;
