@@ -12,6 +12,8 @@ import path from "node:path";
 import { resolveRoute } from "../server.mjs";
 import { localDay } from "../loop.mjs";
 import { cli, tree } from "./jobs.test.mjs";
+import { loadJobs, runJob } from "../jobs.mjs";
+import { machineId } from "../loop.mjs";
 import { running, serve } from "./review-fixtures.mjs";
 
 const LOOP = { schema: "hud.loop/1", title: "Reviews", every: "20m", caps: { per_day: 5, concurrent: 2, attempts: 2 }, discover: ["true"], act: { cmd: ["true"], cost_field: "total_cost_usd" }, done: { file: "out/{id}.json" } };
@@ -161,4 +163,32 @@ test("while a job page is open, the sidebar cards that list the same items are h
   assert.match(fn("hideDuplicateCards"), /job-dupe/);
   assert.match(HTML, /body\.job-open \.job-dupe\s*\{[^}]*display:\s*none/);
   assert.match(fn("applyLocation"), /classList\.toggle\("job-open"/);
+});
+
+test("a failed command's argv and paths are never served, whether the runner wrote them or an older heartbeat did", async (t) => {
+  const root = jobsTree(t);
+  // A real failed run: a script under a private path that does not exist.
+  await runJob(root, loadJobs(root).jobs.get("board"), { once: true, stdout: () => {}, stderr: () => {} });
+  const { get } = await serve(t, root);
+  const fresh = await (await get("/api/job")).text();
+  assert.doesNotMatch(fresh, /private|producer/);
+  assert.match(JSON.parse(fresh).jobs.find((j) => j.name === "board").heartbeat.last_run.error, /^node: exit \d+$/);
+  // A heartbeat from before this rule, carrying a command line.
+  const hb = path.join(root, ".generated", "jobs", "board.json");
+  fs.writeFileSync(hb, JSON.stringify({ name: "board", kind: "command", state: "stopped", last_run: { at: iso(1), exit: 1, ok: false, error: "Command failed: node /private/producer.mjs" } }));
+  for (const p of ["/api/job", "/api/job/board"]) {
+    const text = await (await get(p)).text();
+    assert.doesNotMatch(text, /private|producer/, p);
+  }
+});
+
+test("a heartbeat that says running with a dead pid on this machine is shown as dead", async (t) => {
+  const root = tree(t, {
+    "hud.local.toml": '[jobs]\nrun = ["x"]\n[jobs.x]\nkind = "command"\nevery = "5m"\ncmd = ["true"]\n',
+    ".generated/jobs/x.json": { name: "x", kind: "command", state: "running", pid: 2 ** 22 + 12345, machine: machineId(), started: iso(10) },
+  });
+  const manager = { kind: "fake", unit: (n) => n, state: async () => "inactive" };
+  const doc = JSON.parse((await cli(root, ["status", "x", "--json"], { manager })).out);
+  assert.equal(doc.jobs[0].heartbeat.state, "dead");
+  assert.match((await cli(root, ["status", "x"], { manager })).out, /dead/);
 });

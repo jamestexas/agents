@@ -25,7 +25,7 @@
 // cannot run is kept with its reason, said by `list` and `status`, and every
 // other job is unaffected.
 
-import { spawn, execFile } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -209,14 +209,60 @@ function defaultSpawnChild(argv, env) {
   });
 }
 
-/** What a command job's run did: its exit, its first stderr line, and its stdout. */
-function runCommand(root, job) {
+/**
+ * What a heartbeat may say about a failed run: the command's name and how it
+ * ended, never its arguments or a path. The heartbeat is served by /api/job,
+ * and a command line can name something private, which is why [jobs] is not
+ * served either. What the command printed goes to the job's log instead.
+ */
+export const SAFE_ERROR = /^([\w.+-]+: (exit \d+|killed by SIG[A-Z0-9]+|not found|could not start|timed out after \d+m)|board not written: [a-z0-9 ./-]+|pass failed; see hud job logs [a-z0-9-]+)$/;
+
+const MAX_OUT = 16 * 1024 * 1024;
+
+/**
+ * Runs a command job's command in its own process group, so stopping the job
+ * stops the command and everything it started: the unit stops the runner
+ * alone (KillMode=process), and a command left behind would run beside the
+ * next start's. `stop` registers the kill with the runner.
+ *
+ * @returns {Promise<{exit: number|null, signal: string|null, stdout: string, error: string|null}>}
+ */
+function runCommand(root, job, { stderr, onChild }) {
   const [cmd, ...args] = job.cmd.map(expandArg);
+  const name = path.basename(cmd);
   return new Promise((resolve) => {
+    let out = "";
+    let timedOut = false;
+    let failed = null;
+    const child = spawn(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const killGroup = (sig) => {
+      try {
+        process.kill(-child.pid, sig);
+      } catch {
+        /* already gone */
+      }
+    };
+    onChild(killGroup);
+    child.stdout.on("data", (d) => {
+      if (out.length < MAX_OUT) out += d;
+    });
+    child.stderr.on("data", (d) => stderr(String(d)));
     // A run may take up to one interval; the next would otherwise overlap it.
-    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, maxBuffer: 16 * 1024 * 1024, timeout: job.every }, (err, stdout, stderr) => {
-      const exit = err ? (typeof err.code === "number" ? err.code : err.killed ? 124 : 127) : 0;
-      resolve({ exit, stdout: String(stdout), error: err ? firstLine(stderr) ?? err.message : null });
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup("SIGTERM");
+    }, job.every);
+    child.on("error", (e) => (failed = e));
+    child.on("close", (code, signal) => {
+      clearTimeout(timer);
+      onChild(null);
+      if (failed) {
+        const missing = failed.code === "ENOENT";
+        return resolve({ exit: missing ? 127 : 126, signal: null, stdout: "", error: `${name}: ${missing ? "not found" : "could not start"}` });
+      }
+      if (timedOut) return resolve({ exit: null, signal: signal ?? "SIGTERM", stdout: out, error: `${name}: timed out after ${Math.round(job.every / MIN)}m` });
+      if (signal) return resolve({ exit: null, signal, stdout: out, error: `${name}: killed by ${signal}` });
+      resolve({ exit: code, signal: null, stdout: out, error: code ? `${name}: exit ${code}` : null });
     });
   });
 }
@@ -227,15 +273,22 @@ function runCommand(root, job) {
  * producer that prints garbage leaves the last good board standing and the
  * heartbeat says why.
  */
-export async function commandPass(root, job, { stdout = (s) => process.stdout.write(s) } = {}) {
-  const r = await runCommand(root, job);
-  const last = { at: new Date().toISOString(), exit: r.exit, ok: r.exit === 0, ...(r.error ? { error: r.error } : {}) };
+export async function commandPass(root, job, { stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), onChild = () => {} } = {}) {
+  const r = await runCommand(root, job, { stderr, onChild });
+  const last = { at: new Date().toISOString(), exit: r.exit, ...(r.signal ? { signal: r.signal } : {}), ok: r.exit === 0, ...(r.error ? { error: r.error } : {}) };
   if (job.board && r.exit === 0) {
+    let doc;
     try {
-      writeBoard(root, job.board.project, job.board.name, JSON.parse(r.stdout));
+      doc = JSON.parse(r.stdout);
+    } catch {
+      return { ...last, ok: false, error: "board not written: stdout is not json" };
+    }
+    try {
+      writeBoard(root, job.board.project, job.board.name, doc);
       last.board = `${job.board.project}/${job.board.name}`;
     } catch (e) {
-      Object.assign(last, { ok: false, error: `board not written: ${firstLine(e.message)}` });
+      stderr(`${e.message}\n`);
+      Object.assign(last, { ok: false, error: "board not written: not a valid hud.board/1 document" });
     }
   } else if (r.stdout) {
     stdout(r.stdout);
@@ -243,7 +296,6 @@ export async function commandPass(root, job, { stdout = (s) => process.stdout.wr
   return last;
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 /**
  * Runs a job by its kind until it ends (`once`: one pass), keeping its
@@ -253,7 +305,11 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *
  * @returns {Promise<number>} the exit code the runner should end with
  */
-export async function runJob(root, job, { once = false, stdout = (s) => process.stdout.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date() } = {}) {
+export async function runJob(
+  root,
+  job,
+  { once = false, stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date(), signals = process } = {},
+) {
   const started = new Date().toISOString();
   beat(root, job.name, { kind: job.kind, pid: process.pid, machine: machineId(), started, state: "running" });
   const finish = (last) => beat(root, job.name, { last_run: last, waiting: null, runs: (readHeartbeat(root, job.name)?.runs ?? 0) + 1 });
@@ -261,7 +317,8 @@ export async function runJob(root, job, { once = false, stdout = (s) => process.
     if (job.kind === "loop") {
       await runLoop(root, job.name, {
         once,
-        onPass: (err) => finish({ at: new Date().toISOString(), exit: err ? 1 : 0, ok: !err, ...(err ? { error: firstLine(err.message) } : {}) }),
+        // The pass's own error is in the job's log; the heartbeat is served.
+        onPass: (err) => finish({ at: new Date().toISOString(), exit: err ? 1 : 0, ok: !err, ...(err ? { error: `pass failed; see hud job logs ${job.name}` } : {}) }),
       });
       return 0;
     }
@@ -273,11 +330,37 @@ export async function runJob(root, job, { once = false, stdout = (s) => process.
       finish({ at: new Date().toISOString(), exit: code, ok: code === 0 });
       return code;
     }
-    for (;;) {
-      if (inHours({ hours: job.hours }, now())) finish(await commandPass(root, job, { stdout }));
-      else beat(root, job.name, { waiting: `outside hours at ${now().toISOString()}` });
-      if (once) return 0;
-      await sleep(job.every);
+    // Stopping: the command's process group is stopped with the runner, the
+    // pass in flight is recorded by its signal, and the runner ends at once,
+    // even between passes. 143 is a shell's exit for SIGTERM.
+    let killCurrent = null;
+    let wake = null;
+    let stopped = null;
+    const onStop = (sig) => () => {
+      stopped = sig;
+      killCurrent?.(sig);
+      wake?.();
+    };
+    const handlers = { SIGTERM: onStop("SIGTERM"), SIGINT: onStop("SIGINT") };
+    for (const [sig, h] of Object.entries(handlers)) signals.on(sig, h);
+    try {
+      for (;;) {
+        if (inHours({ hours: job.hours }, now())) finish(await commandPass(root, job, { stdout, stderr, onChild: (k) => (killCurrent = k) }));
+        else beat(root, job.name, { waiting: `outside hours at ${now().toISOString()}` });
+        if (stopped) return stopped === "SIGINT" ? 130 : 143;
+        if (once) return 0;
+        await new Promise((r) => {
+          const timer = setTimeout(r, job.every);
+          wake = () => {
+            clearTimeout(timer);
+            r();
+          };
+        });
+        wake = null;
+        if (stopped) return stopped === "SIGINT" ? 130 : 143;
+      }
+    } finally {
+      for (const [sig, h] of Object.entries(handlers)) signals.off(sig, h);
     }
   } finally {
     beat(root, job.name, { state: "stopped", stopped: new Date().toISOString() });
@@ -361,7 +444,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       case "run": {
         const job = pick();
         if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml, so this machine does not run it`);
-        return await runJob(root, job, { once: flags.has("--once"), stdout: out, spawnChild: opts.spawnChild });
+        return await runJob(root, job, { once: flags.has("--once"), stdout: out, stderr: err, spawnChild: opts.spawnChild });
       }
       // Whether `hud start` / `hud stop` should go through the serve job: only
       // when this machine lists serve and jobs run under systemd. On macOS the

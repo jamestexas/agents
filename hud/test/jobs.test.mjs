@@ -4,6 +4,7 @@
 // launchctl; every tree is a temp dir.
 
 import { test } from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -228,13 +229,15 @@ test("a command job runs its command and writes a heartbeat: pid, started, last 
   assert.equal(heartbeatFile(root, "hello"), path.join(root, ".generated", "jobs", "hello.json"));
 });
 
-test("a failing command is recorded with its exit code and the first line of stderr", async (t) => {
+test("a failing command is recorded by its name and exit code; its stderr goes to the job's log, not the heartbeat", async (t) => {
   const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["fail"]\n[jobs.fail]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "console.error(\'went wrong\'); process.exit(4)"]\n' });
   const { jobs } = loadJobs(root);
-  await runJob(root, jobs.get("fail"), { once: true, stdout: () => {} });
+  let err = "";
+  await runJob(root, jobs.get("fail"), { once: true, stdout: () => {}, stderr: (s) => (err += s) });
   const hb = readHeartbeat(root, "fail");
   assert.equal(hb.last_run.exit, 4);
-  assert.equal(hb.last_run.error, "went wrong");
+  assert.equal(hb.last_run.error, "node: exit 4");
+  assert.match(err, /went wrong/);
 });
 
 test("a loop job runs its loop pass by pass, and the heartbeat records each pass", async (t) => {
@@ -320,4 +323,66 @@ test("hud start and stop go through the serve job where it is safe, and keep the
     assert.match(body, new RegExp(`jobs\\.mjs" ${verb} serve`), `${verb} delegates to hud job ${verb} serve`);
   }
   assert.match(hud, /serve_is_job\(\) \{[\s\S]*have_launchd && return 1[\s\S]*jobs\.mjs" serves/);
+});
+
+// ----------------------------------------------- stopping a command job
+
+const until = async (cond, ms = 5000) => {
+  const end = Date.now() + ms;
+  while (!cond()) {
+    if (Date.now() > end) throw new Error("timed out waiting");
+    await new Promise((r) => setTimeout(r, 20));
+  }
+};
+const aliveNow = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const commandJob = (t, name, cmd, every = "5m") => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: `[jobs]\nrun = ["${name}"]\n[jobs.${name}]\nkind = "command"\nevery = "${every}"\ncmd = ${JSON.stringify(cmd)}\n` });
+  return { root, job: loadJobs(root).jobs.get(name) };
+};
+
+test("stopping a command job stops its command's whole process group, and the heartbeat says stopped, by signal", async (t) => {
+  const { root, job } = commandJob(t, "slow", ["sh", "-c", "sleep 30 & echo $! > child.pid; wait"]);
+  const signals = new EventEmitter();
+  const done = runJob(root, job, { stdout: () => {}, stderr: () => {}, signals });
+  const pidFile = path.join(root, "child.pid");
+  await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim());
+  const grandchild = Number(fs.readFileSync(pidFile, "utf8"));
+  assert.ok(aliveNow(grandchild));
+  signals.emit("SIGTERM");
+  assert.equal(await done, 143);
+  await until(() => !aliveNow(grandchild), 3000);
+  const hb = readHeartbeat(root, "slow");
+  assert.equal(hb.state, "stopped");
+  assert.equal(hb.last_run.signal, "SIGTERM");
+  assert.equal(hb.last_run.exit, null, "a signal is not an exit code");
+  assert.equal(hb.last_run.error, "sh: killed by SIGTERM");
+});
+
+test("stopping a command job between passes ends it at once", async (t) => {
+  const { root, job } = commandJob(t, "idle", ["true"], "1h");
+  const signals = new EventEmitter();
+  const done = runJob(root, job, { stdout: () => {}, signals });
+  await until(() => readHeartbeat(root, "idle")?.runs === 1);
+  signals.emit("SIGTERM");
+  assert.equal(await done, 143);
+  assert.equal(readHeartbeat(root, "idle").state, "stopped");
+});
+
+test("a command killed by a signal is recorded as that signal; 127 is kept for a command that does not exist", async (t) => {
+  const killed = commandJob(t, "killed", ["sh", "-c", "kill -KILL $$"]);
+  await runJob(killed.root, killed.job, { once: true, stdout: () => {} });
+  const k = readHeartbeat(killed.root, "killed").last_run;
+  assert.deepEqual([k.exit, k.signal, k.error], [null, "SIGKILL", "sh: killed by SIGKILL"]);
+  const missing = commandJob(t, "missing", ["/nonexistent/private/tool", "--flag"]);
+  await runJob(missing.root, missing.job, { once: true, stdout: () => {} });
+  const m = readHeartbeat(missing.root, "missing").last_run;
+  assert.equal(m.exit, 127);
+  assert.equal(m.error, "tool: not found");
 });

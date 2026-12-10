@@ -10,8 +10,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { loadJobs, readHeartbeat } from "./jobs.mjs";
-import { OTHER, loadDef, localDay, readState } from "./loop.mjs";
+import { SAFE_ERROR, loadJobs, readHeartbeat } from "./jobs.mjs";
+import { OTHER, loadDef, localDay, machineId, readState } from "./loop.mjs";
 import { listReviews, loadConfig, readStores } from "./server.mjs";
 import { loadCards } from "./cards/registry.mjs";
 import { collectRows } from "./cards/serve.mjs";
@@ -96,6 +96,36 @@ export function summarize(root, { now = Date.now(), states = null, unitOf = null
   return { schema: STATUS_SCHEMA, generated: new Date(now).toISOString(), host: os.hostname(), jobs, errors: reg.errors, warnings: reg.warnings };
 }
 
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM";
+  }
+};
+
+/**
+ * A heartbeat as it may be shown. Only known fields of the last run are
+ * kept, and an error only in the form the runner writes (a command's name and
+ * how it ended): a heartbeat from an older runner could carry a command line,
+ * and this document is served. A heartbeat that says running for a pid that
+ * is gone from this machine says dead: the runner was killed without the
+ * chance to say so.
+ */
+function shownHeartbeat(hb, machine = machineId()) {
+  if (!hb) return null;
+  const out = { ...hb };
+  if (hb.last_run && typeof hb.last_run === "object") {
+    const l = hb.last_run;
+    out.last_run = {};
+    for (const k of ["at", "exit", "signal", "ok", "board"]) if (l[k] !== undefined) out.last_run[k] = l[k];
+    if (typeof l.error === "string") out.last_run.error = SAFE_ERROR.test(l.error) ? l.error : `failed; see hud job logs ${hb.name ?? ""}`.trim();
+  }
+  if (hb.state === "running" && hb.machine === machine && Number.isInteger(hb.pid) && !alive(hb.pid)) out.state = "dead";
+  return out;
+}
+
 function jobEntry(root, job, { reg, stores, now, states, unitOf }) {
   const e = {
     name: job.name,
@@ -103,7 +133,7 @@ function jobEntry(root, job, { reg, stores, now, states, unitOf }) {
     run_here: reg.run.includes(job.name),
     error: job.error ?? null,
     unit: states && unitOf ? { name: unitOf(job.name), state: states[job.name] ?? "unknown" } : null,
-    heartbeat: readHeartbeat(root, job.name),
+    heartbeat: shownHeartbeat(readHeartbeat(root, job.name)),
   };
   if (job.kind === "loop") e.loop = loopPart(root, job.name, stores, now);
   if (job.kind === "command" && !job.error) e.command = { every_s: job.every / 1000, hours: job.hours, board: job.board ? `${job.board.project}/${job.board.name}` : null };
@@ -204,7 +234,8 @@ export function statusText(doc) {
     const hb = j.heartbeat;
     if (hb) {
       out.push(`  ${hb.state ?? "?"}${hb.pid ? ` (pid ${hb.pid}${hb.machine ? ` on ${String(hb.machine).split("/")[0]}` : ""})` : ""} since ${hb.started ?? "?"}`);
-      if (hb.last_run) out.push(`  last run ${hb.last_run.at}: exit ${hb.last_run.exit}${hb.last_run.error ? ` — ${hb.last_run.error}` : ""}${hb.last_run.board ? ` — wrote board ${hb.last_run.board}` : ""}`);
+      if (hb.state === "dead") out.push("  dead: the runner's pid is gone without saying it stopped");
+      if (hb.last_run) out.push(`  last run ${hb.last_run.at}: ${hb.last_run.signal ? `killed by ${hb.last_run.signal}` : `exit ${hb.last_run.exit}`}${hb.last_run.error ? ` — ${hb.last_run.error}` : ""}${hb.last_run.board ? ` — wrote board ${hb.last_run.board}` : ""}`);
     } else if (j.run_here) out.push("  no heartbeat yet");
     const l = j.loop;
     if (l) {
