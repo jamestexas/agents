@@ -72,6 +72,7 @@ import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.m
 export { remoteConfig, remoteStoreRows };
 import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
 import { projectInventory, projectSummaries } from "./project.mjs";
+import { jobDetail, summarize as jobSummary } from "./jobs-status.mjs";
 
 export { tokenizeCommand };
 
@@ -2017,13 +2018,14 @@ export function joinReviews(data, runs) {
 //   /n/<repo-relative entry path>    trailing `.md` optional
 //   /s/<group>/<session-id>
 //   /p/<project>                     one project's inventory (project.mjs)
+//   /j, /j/<job>                     every job, and one job (jobs-status.mjs)
 //
 // All serve the app shell and nothing else. Which entry, which session, or
 // neither is decided in the client against the tree it already fetched — so a
 // well-formed link to something that has since been renamed lands in a working
 // HUD showing "not found", never on a server error.
 
-const DEEP_LINK_KINDS = { n: "entry", s: "session", p: "project" };
+const DEEP_LINK_KINDS = { n: "entry", s: "session", p: "project", j: "job" };
 
 /**
  * Parse a request target into a deep-link route.
@@ -2043,12 +2045,14 @@ const DEEP_LINK_KINDS = { n: "entry", s: "session", p: "project" };
  *
  * @param {string} target
  * @param {{root?: string}} [opts]
- * @returns {{kind: 'entry'|'session'|'project'|'invalid'|null, path?: string,
- *            group?: string, id?: string, project?: string, reason?: string}}
+ * @returns {{kind: 'entry'|'session'|'project'|'jobs'|'job'|'invalid'|null, path?: string,
+ *            group?: string, id?: string, project?: string, job?: string, reason?: string}}
  */
 export function resolveRoute(target, opts = {}) {
   const pathname = String(target ?? "").split(/[?#]/)[0];
-  const m = /^\/([nsp])\/(.*)$/.exec(pathname);
+  // The one route with nothing after its letter: every job.
+  if (pathname === "/j" || pathname === "/j/") return { kind: "jobs" };
+  const m = /^\/([nspj])\/(.*)$/.exec(pathname);
   if (!m) return { kind: null };
   const kind = DEEP_LINK_KINDS[m[1]];
 
@@ -2073,6 +2077,11 @@ export function resolveRoute(target, opts = {}) {
   if (kind === "project") {
     if (segments.length !== 1) return { kind: "invalid", reason: "expected /p/<project>" };
     return { kind: "project", project: segments[0] };
+  }
+
+  if (kind === "job") {
+    if (segments.length !== 1) return { kind: "invalid", reason: "expected /j or /j/<job>" };
+    return { kind: "job", job: segments[0] };
   }
 
   if (kind === "session") {
@@ -2355,6 +2364,8 @@ function handle(req, res, root, uiDir, dyn, refresh) {
   if (pathname === "/api/page") return servePage(res, root, url.searchParams.get("path"));
   if (pathname === "/api/project") return serveProject(res, root, url.searchParams.get("name"));
   if (pathname === "/api/projects") return sendJson(res, 200, { projects: projectSummaries(root) });
+  if (pathname === "/api/job") return sendJson(res, 200, { ...jobSummary(root), sidebar_cards: duplicateCards(root) });
+  if (pathname.startsWith("/api/job/")) return serveJob(res, root, pathname.slice("/api/job/".length));
   const cardName = cardNameOf(pathname);
   if (cardName !== null) return serveCardRoute(req, res, root, url, dyn, cardName);
   if (pathname === "/api/reviews") return serveLegacy(res, root, url, dyn, "reviews");
@@ -2565,6 +2576,27 @@ function serveProject(res, root, name) {
     if (err.code === "ENOPROJECT") return sendJson(res, 404, { error: err.message });
     throw err;
   }
+}
+
+/**
+ * `/api/job/<name>`: one job, and for a loop its items, the document `hud job
+ * status` is built from. Read-only; the server asks no service manager, so
+ * the unit's state is the CLI's to add. An unknown name is a 404.
+ */
+function serveJob(res, root, name) {
+  const doc = /^[a-z0-9][a-z0-9-]{0,62}$/.test(name) ? jobDetail(root, name) : null;
+  if (!doc) return sendJson(res, 404, { error: `no job ${name}` });
+  return sendJson(res, 200, { ...doc, sidebar_cards: duplicateCards(root) });
+}
+
+/**
+ * The cards a job page would repeat: a loop card lists the same items, and a
+ * review-runs card the same runs the page joins on. The page hides them while
+ * it is open, so one item is not shown twice side by side.
+ */
+function duplicateCards(root) {
+  const { cards } = cardsOf(root);
+  return [...cards.values()].filter((c) => !c.error && (c.shape === "loop" || c.shape === "review-state")).map((c) => c.name);
 }
 
 function servePage(res, root, rel) {

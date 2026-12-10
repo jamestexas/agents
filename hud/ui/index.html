@@ -669,6 +669,29 @@
       a.projectlink {
         color: inherit;
       }
+
+      /* The jobs pages (/j, /j/<job>): tables and lists, never a graph. A row
+         read from another machine's store is that machine's, shown muted. */
+      .job-view tr.readonly td {
+        color: var(--muted);
+        font-style: italic;
+      }
+      .job-view .facts {
+        margin: 0 0 16px;
+        padding-left: 18px;
+      }
+      .job-view .chip.run-here {
+        color: var(--magenta);
+      }
+      .job-view .chip.invalid,
+      .job-view .chip.failed {
+        color: var(--accent);
+      }
+      /* While a job page is open, a sidebar card listing the same items
+         would show them twice; it is hidden until the page is left. */
+      body.job-open .job-dupe {
+        display: none !important;
+      }
       h3.group a.grouplink {
         font: 400 10px/1 var(--mono);
         letter-spacing: 0;
@@ -1359,6 +1382,8 @@
           return { kind: "session", group: rest[0], id: rest[1] };
         }
         if (parts[0] === "p" && rest.length === 1) return { kind: "project", project: rest[0] };
+        if (parts[0] === "j" && rest.length === 0 && parts.length === 1) return { kind: "jobs" };
+        if (parts[0] === "j" && rest.length === 1) return { kind: "job", job: rest[0] };
         return { kind: null };
       }
       function encodePath(p) {
@@ -1372,6 +1397,9 @@
       }
       function projectUrl(name) {
         return "/p/" + encodeURIComponent(name);
+      }
+      function jobUrl(name) {
+        return name ? "/j/" + encodeURIComponent(name) : "/j";
       }
       // --- end route rules ---
 
@@ -1762,6 +1790,7 @@
           markNav();
         });
         nav.appendChild(home);
+        nav.appendChild(navLink("/j", "Jobs"));
         const byName = new Map((projectSummaries || []).map((p) => [p.project, p]));
         for (const section of currentTree.sections) {
           if (section.name === "projects") {
@@ -2506,6 +2535,195 @@
         return out;
       }
 
+
+      // ------------------------------------------------------------- jobs
+      //
+      // /j: every job this tree and this machine declare, one row each. /j/<job>:
+      // one job, and for a loop its items grouped by what they are doing. Both
+      // read /api/job, the document `hud job status --json` prints, and are
+      // display only. Tables and lists on purpose: a queue of many pull
+      // requests drawn as graph nodes reads worse than the same rows in a table.
+
+      /** "$1.25", or "not reported" when no act reported a cost: never $0 for unknown. */
+      function spendText(spend) {
+        if (!spend || spend.usd === null || spend.usd === undefined) return "not reported";
+        return "$" + spend.usd.toFixed(2) + (spend.unreported ? " (+" + spend.unreported + " not reported)" : "");
+      }
+
+      /** What a heartbeat says, in a few words. */
+      function beatText(hb) {
+        if (!hb) return "no heartbeat";
+        const last = hb.last_run ? "last run " + fmtTime(hb.last_run.at) + (hb.last_run.ok === false || hb.last_run.exit ? " — exit " + hb.last_run.exit + (hb.last_run.error ? ": " + hb.last_run.error : "") : "") : "not run yet";
+        return (hb.state || "?") + " since " + fmtTime(hb.started) + "; " + last;
+      }
+
+      /**
+       * Hides the sidebar cards that list what a job page lists (a loop card,
+       * the review runs) while the page is open; `job-open` on the body is
+       * what applies it, so leaving the page shows them again.
+       */
+      function hideDuplicateCards(doc) {
+        const names = doc && Array.isArray(doc.sidebar_cards) ? doc.sidebar_cards : [];
+        for (const x of document.querySelectorAll(".job-dupe")) x.classList.remove("job-dupe");
+        for (const name of names) {
+          const wrap = el("wrap-" + name);
+          if (wrap) wrap.classList.add("job-dupe");
+          const tab = document.querySelector('.tab[data-tab="' + CSS.escape(name) + '"]');
+          if (tab) tab.classList.add("job-dupe");
+        }
+        // A tab group left with nothing to show goes too.
+        for (const group of document.querySelectorAll(".tabs-group")) {
+          const panels = [...group.querySelectorAll(":scope > .panel")];
+          group.classList.toggle("job-dupe", panels.length > 0 && panels.every((p) => p.classList.contains("job-dupe")));
+        }
+      }
+
+      async function openJobs(push = true) {
+        clearNotFound();
+        if (push) history.pushState({ kind: "jobs" }, "", jobUrl());
+        el("docpath").textContent = "jobs";
+        const bodyEl = el("docbody");
+        bodyEl.textContent = "loading…";
+        listView.hidden = true;
+        docView.hidden = false;
+        window.scrollTo(0, 0);
+        let doc;
+        try {
+          const res = await fetch("/api/job", { cache: "no-store" });
+          if (!res.ok) throw new Error("HTTP " + res.status);
+          doc = await res.json();
+        } catch (err) {
+          bodyEl.textContent = "could not load jobs: " + err.message;
+          return;
+        }
+        hideDuplicateCards(doc);
+        bodyEl.textContent = "";
+        bodyEl.appendChild(jobsNode(doc));
+      }
+
+      async function openJob(name, push = true) {
+        clearNotFound();
+        if (push) history.pushState({ kind: "job", job: name }, "", jobUrl(name));
+        el("docpath").textContent = "jobs/" + name;
+        const got = await fetch("/api/job/" + encodeURIComponent(name), { cache: "no-store" }).then(
+          async (res) => (res.status === 404 ? { missing: true } : res.ok ? { doc: await res.json() } : { error: "HTTP " + res.status }),
+          (err) => ({ error: err.message }),
+        );
+        listView.hidden = true;
+        docView.hidden = false;
+        window.scrollTo(0, 0);
+        if (got.missing) {
+          closeDoc();
+          return showNotFound("no job " + name + " — not a loop in loops/, a [jobs." + name + "] in hud.local.toml, remote or serve.");
+        }
+        if (!got.doc) {
+          el("docbody").textContent = "could not load job " + name + ": " + got.error;
+          return;
+        }
+        hideDuplicateCards(got.doc);
+        el("docbody").textContent = "";
+        el("docbody").appendChild(jobNode(got.doc));
+      }
+
+      function jobsNode(doc) {
+        const out = node("div", "project-view job-view");
+        out.appendChild(node("h1", null, "Jobs"));
+        out.appendChild(node("p", "row-sub greyed", "on " + doc.host + " — which jobs run here is [jobs] run in hud.local.toml; hud job status adds each unit's state"));
+        const columns = [
+          ["job", "job", "the job's name: a loop file, a [jobs.<name>], remote or serve"],
+          ["kind", "kind", "loop, sync, serve or command"],
+          ["here", "here", "whether this machine lists it in [jobs] run"],
+          ["beat", "heartbeat", "what its runner last wrote to .generated/jobs/<name>.json"],
+          ["today", "today", "a loop's acts today against its cap; a command's board"],
+          ["spend", "spend today", "what reporting acts cost today; not reported is not $0"],
+        ];
+        const rows = doc.jobs.map((j) => {
+          const tr = node("tr", j.error ? "invalid" : null);
+          cell(tr, inAppLink(jobUrl(j.name), j.name), "job");
+          cell(tr, j.error ? node("span", "chip invalid", "invalid") : j.kind, "kind");
+          cell(tr, j.run_here ? node("span", "chip run-here", "runs here") : "", "here");
+          cell(tr, j.error || beatText(j.heartbeat), "beat");
+          const l = j.loop;
+          cell(tr, l && l.caps ? l.caps.dispatched_today + "/" + l.caps.per_day + (l.caps.running ? ", " + l.caps.running + " running" : "") : j.command && j.command.board ? "board " + j.command.board : "", "today");
+          cell(tr, l ? spendText(l.spend) : "", "spend");
+          return tr;
+        });
+        out.appendChild(gridNode(columns, rows));
+        if (doc.errors && doc.errors.length) {
+          const ul = node("ul");
+          for (const e of doc.errors) ul.appendChild(node("li", null, e));
+          out.appendChild(node("h2", null, "Refused"));
+          out.appendChild(ul);
+        }
+        return out;
+      }
+
+      function jobNode(doc) {
+        const out = node("div", "project-view job-view");
+        const h1 = node("h1", null, doc.name);
+        h1.append(" ", node("span", "chip", doc.kind || "?"));
+        h1.append(" ", node("span", doc.run_here ? "chip run-here" : "chip", doc.run_here ? "runs here" : "not on this machine"));
+        out.appendChild(h1);
+        out.appendChild(node("p", null, "")).appendChild(inAppLink(jobUrl(), "all jobs"));
+        const facts = node("ul", "facts");
+        const fact = (text) => facts.appendChild(node("li", null, text));
+        if (doc.error) fact(doc.error);
+        fact(beatText(doc.heartbeat));
+        const l = doc.loop;
+        if (l) {
+          if (l.invalid) fact("invalid loop: " + l.invalid.join("; "));
+          if (l.caps) fact(l.caps.dispatched_today + "/" + l.caps.per_day + " acts today, " + l.caps.running + "/" + l.caps.concurrent + " running" + (l.caps.oldest_per_day ? ", " + l.caps.oldest_today + "/" + l.caps.oldest_per_day + " oldest slots" : ""));
+          fact("spend today: " + spendText(l.spend));
+          fact(l.last_tick ? "last tick " + fmtTime(l.last_tick.at) + ": found " + l.last_tick.found + ", dispatched " + l.last_tick.dispatched : "never ticked");
+          for (const o of l.elsewhere || []) fact("on " + o.store + ": " + (o.last_tick ? "last tick " + fmtTime(o.last_tick) : "never ticked") + (o.ticking ? " — that machine runs it (one host per loop)" : ""));
+        }
+        if (doc.command) fact("every " + doc.command.every_s + "s" + (doc.command.board ? ", writes board " + doc.command.board : ""));
+        out.appendChild(facts);
+        if (doc.items) out.appendChild(jobItemsNode(doc.items));
+        return out;
+      }
+
+      /** A loop's items, one table per group, in the order the page reads them. */
+      function jobItemsNode(items) {
+        const out = node("div", null);
+        const LABELS = { running: "Running", queued: "Queued", failed: "Failed, retrying", deadletter: "Deadlettered", done_today: "Done today", waiting: "Waiting (settling, skipped, new)" };
+        const columns = [
+          ["item", "item", "the item, linked where it has a URL"],
+          ["lane", "lane", "the lane it ranks in"],
+          ["why", "why", "the loop's reason, and any news about it"],
+          ["review", "review", "the latest review run for its pull request"],
+          ["when", "when", "started, or finished"],
+          ["where", "where", "this tree, or another machine's store (read-only)"],
+        ];
+        const table = (title, rows) => {
+          const h2 = node("h2", null, title);
+          h2.append(" ", node("span", "greyed", String(rows.length)));
+          out.appendChild(h2);
+          if (!rows.length) return out.appendChild(node("p", "greyed", "none"));
+          out.appendChild(
+            gridNode(
+              columns,
+              rows.map((r) => {
+                const tr = node("tr", r.readonly ? "readonly" : null);
+                if (r.readonly) tr.title = "from " + r.store + "'s store: that machine's, read-only here";
+                const label = r.title || r.id;
+                cell(tr, r.url ? inAppLink(r.url, label) : label, "item");
+                cell(tr, r.lane, "lane");
+                cell(tr, [r.reason, r.attention].filter(Boolean).join(" · "), "why");
+                cell(tr, r.review ? [r.review.phase, r.review.verdict].filter(Boolean).join(" · ") : "", "review");
+                cell(tr, r.finished ? fmtTime(r.finished) : r.started ? fmtTime(r.started) : "", "when");
+                cell(tr, r.readonly ? "on " + r.store + " (read-only)" : "here", "where");
+                return tr;
+              }),
+            ),
+          );
+        };
+        for (const g of ["running", "queued"]) table(LABELS[g], items[g] || []);
+        for (const [kind, rows] of Object.entries(items.held_by_kind || {})) table("Held: " + kind, rows);
+        for (const g of ["failed", "deadletter", "done_today", "waiting"]) table(LABELS[g], items[g] || []);
+        return out;
+      }
+
       function closeDoc() {
         docView.hidden = true;
         listView.hidden = false;
@@ -2542,6 +2760,9 @@
         markNav();
         const route = parseRoute(location.pathname);
         clearNotFound();
+        document.body.classList.toggle("job-open", route.kind === "jobs" || route.kind === "job");
+        if (route.kind === "jobs") return openJobs(false);
+        if (route.kind === "job") return openJob(route.job, false);
         if (route.kind === "entry") {
           const entry = findEntry(route.path);
           if (entry) return openDoc(entry, false);
@@ -3292,7 +3513,7 @@
       function inAppLink(url, label, cls) {
         const a = node("a", cls || null, label);
         a.href = url;
-        if (/^\/[np]\//.test(url)) {
+        if (/^\/([np]\/|j(\/|$))/.test(url)) {
           a.addEventListener("click", (ev) => {
             if (ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.button !== 0) return;
             ev.preventDefault();
