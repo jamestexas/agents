@@ -499,6 +499,35 @@ test("an act that leaves no mark fails, backs off, and is deadlettered after its
   assert.deepEqual(events(root).filter((e) => e.event !== "tick").map((e) => e.event), ["dispatch", "failed", "dispatch", "deadletter"]);
 });
 
+test("notify.outcomes names act outcomes to notify on: a deadletter (and, if named, a failure) reaches the notify command", async (t) => {
+  const out = path.join(os.tmpdir(), `hud-notify-dl-${process.pid}-${Date.now()}.txt`);
+  t.after(() => fs.rmSync(out, { force: true }));
+  const root = loopTree(t, {
+    caps: { per_day: 10, concurrent: 2, attempts: 1 },
+    act: { cmd: ["node", "-e", "process.exit(3)"], timeout: "1m" },
+    notify: { cmd: ["sh", "-c", 'printf "%s|%s|%s\\n" "$0" "$1" "$2" >> ' + out, "{id}", "{kind}", "{text}"], outcomes: ["deadletter"] },
+  });
+  await tickAndSettle(root, [item("o/r#1", { number: 1, title: "one" })]);
+  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|deadletter|gave up after 1 attempt(s): exited 3\n");
+});
+
+test("a failure notifies only when named, and outcomes alone is a valid notify", async (t) => {
+  assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x"], outcomes: ["deadletter", "failed"] } }, "example").errors, []);
+  assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"], outcomes: ["done"] } }, "example").errors.some((e) => e.includes("notify.outcomes")));
+  const out = path.join(os.tmpdir(), `hud-notify-fail-${process.pid}-${Date.now()}.txt`);
+  t.after(() => fs.rmSync(out, { force: true }));
+  const root = loopTree(t, {
+    caps: { per_day: 10, concurrent: 2, attempts: 2 },
+    act: { cmd: ["node", "-e", "process.exit(3)"], timeout: "1m" },
+    notify: { cmd: ["sh", "-c", 'printf "%s|%s\\n" "$0" "$1" >> ' + out, "{id}", "{kind}"], outcomes: ["deadletter"] },
+  });
+  await tickAndSettle(root, [item("a", { number: 1 })]);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(fs.existsSync(out), false, "a first failure with a retry left is not news unless failed is named");
+});
+
 test("with done.stores, a done mark in another machine's synced tree counts, and says where", async (t) => {
   const root = loopTree(t, { done: { file: "out/{number}.json", equals: { gen: "{generation}" }, stores: true } });
   const other = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-other-"));
