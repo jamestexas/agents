@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, lastJsonObject, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -955,4 +955,73 @@ test("notify needs a command and at least one of hold_kinds or attention_kinds",
   assert.deepEqual(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: ["blocking"] } }, "example").errors, []);
   assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"] } }, "example").errors.some((e) => e.startsWith("notify")));
   assert.ok(validateDef({ ...RAW, notify: { cmd: ["x"], attention_kinds: "blocking" } }, "example").errors.some((e) => e.startsWith("notify")));
+});
+
+// ------------------------------------------------------------------ spend
+
+const COST_ACT = (cost) => {
+  const write = "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({gen:process.argv[2]}))";
+  const tail = cost === undefined ? "console.log('done, no cost line')" : `console.log('working'); console.log(JSON.stringify({type:'result', usage:{total_cost_usd:${cost}}}))`;
+  return { cmd: ["node", "-e", `${write};${tail}`, "{number}", "{generation}"], timeout: "1m", cost_field: "usage.total_cost_usd" };
+};
+
+test("act.cost_field must name a field", () => {
+  assert.ok(validateDef({ ...RAW, act: { ...RAW.act, cost_field: 3 } }, "example").errors.some((e) => e.includes("act.cost_field")));
+  assert.equal(def().act.cost_field, null, "no cost field unless asked for");
+  assert.equal(def({ act: { ...RAW.act, cost_field: "total_cost_usd" } }).act.cost_field, "total_cost_usd");
+});
+
+test("lastJsonObject reads the last JSON object in a log, skipping lines that are not one", () => {
+  assert.deepEqual(lastJsonObject('a\n{"x":1}\n{"x":2}\ntrailing words\n'), { x: 2 });
+  assert.deepEqual(lastJsonObject('{\n  "x": 3\n}\n'), { x: 3 }, "a pretty-printed object alone");
+  assert.equal(lastJsonObject("no json here\n[1,2]\n"), null);
+});
+
+test("an act that reports its cost: settle records cost_usd on the event and sums it for the day", async (t) => {
+  const root = loopTree(t, { caps: { per_day: 10, concurrent: 5, attempts: 2 }, act: COST_ACT(0.25) });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 }), item("o/r#2", { number: 2 })]);
+  const done = events(root).filter((e) => e.event === "done");
+  assert.deepEqual(done.map((e) => e.cost_usd), [0.25, 0.25]);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend.usd, 0.5);
+  assert.equal(s.spend.reported, 2);
+  assert.equal(s.spend.unreported, 0);
+  assert.equal(s.spend.day, localDay(new Date()));
+  assert.equal(s.items["o/r#1"].cost_usd, 0.25);
+});
+
+test("an act that reports nothing is 'not reported', never zero", async (t) => {
+  const root = loopTree(t, { act: COST_ACT(undefined) });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 })]);
+  const done = events(root).find((e) => e.event === "done");
+  assert.equal("cost_usd" in done, false);
+  assert.equal(done.cost, "not reported");
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend.usd, 0, "the sum of what was reported");
+  assert.equal(s.spend.reported, 0, "and nothing was, which the page shows as not reported");
+  assert.equal(s.spend.unreported, 1);
+  assert.equal(s.items["o/r#1"].cost_usd, undefined);
+});
+
+test("without cost_field, settle neither reads the log nor keeps spend", async (t) => {
+  const root = loopTree(t, { act: { ...COST_ACT(0.25), cost_field: undefined } });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 })]);
+  const s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.spend, undefined);
+  assert.equal("cost" in events(root).find((e) => e.event === "done"), false);
+});
+
+test("a settle done by reap after a restart reads the same log for its cost; the day's sum starts over on a new day", (t) => {
+  const root = loopTree(t);
+  const { def: d } = validateDef({ ...RAW, act: { ...RAW.act, cost_field: "total_cost_usd" } }, "example");
+  fs.mkdirSync(path.join(root, ".generated/loops/example"), { recursive: true });
+  fs.writeFileSync(path.join(root, ".generated/loops/example/a.log"), 'started\n{"total_cost_usd": 1.5}\n');
+  const state = emptyState("example");
+  state.spend = { day: "2000-01-01", usd: 9, reported: 3, unreported: 0 };
+  state.items = { a: { generation: "g", status: "running", pid: 11, machine: "m1", started: new Date().toISOString(), attempts: 0, log: ".generated/loops/example/a.log" } };
+  reap(root, d, state, { machine: "m1", isAlive: () => false });
+  assert.equal(state.items.a.cost_usd, 1.5);
+  assert.deepEqual(state.spend, { day: localDay(new Date()), usd: 1.5, reported: 1, unreported: 0 });
+  const ev = events(root).find((e) => e.event === "failed");
+  assert.equal(ev.cost_usd, 1.5, "a failed act still spent");
 });

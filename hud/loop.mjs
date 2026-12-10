@@ -126,6 +126,7 @@ export function validateDef(raw, name) {
   const timeout = parseDuration(act.timeout ?? "60m");
   if (timeout === null) errors.push('act.timeout must look like "60m"');
   if (act.env !== undefined && !(isObject(act.env) && Object.values(act.env).every((v) => typeof v === "string"))) errors.push("act.env must map names to strings");
+  if (act.cost_field !== undefined && (typeof act.cost_field !== "string" || !act.cost_field)) errors.push('act.cost_field must name the field an act\'s last JSON line reports its cost in, like "total_cost_usd"');
   const done = isObject(d.done) ? d.done : null;
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
   if (done && done.equals !== undefined && !isObject(done.equals)) errors.push("done.equals must be an object of field: value");
@@ -149,7 +150,7 @@ export function validateDef(raw, name) {
       notify: notify && strList(notify.cmd) && (strList(notify.hold_kinds) || strList(notify.attention_kinds))
         ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [] }
         : null,
-      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout },
+      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null },
       done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
     },
   };
@@ -351,6 +352,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       if (hold) notices.push({ id: item.id, lane, kind: "hold", hold_kind: holdKind, text: hold, url: rec.url, title: rec.title });
       rec.hold = hold;
     }
+    rec.hold_kind = holdKind;
     const moved = rec.generation !== item.generation;
     if (rec.status === "running") {
       skipped.push({ id: item.id, lane, reason: "running" });
@@ -702,7 +704,80 @@ export function machineId() {
 /** Children this process started, by item id, so a long `run` can hear them exit. */
 const children = new Map();
 
-/** Settles a running item from its done test: done, else failed with backoff or deadletter. */
+/**
+ * The last JSON object in a log: the last line that parses as one, else the
+ * whole text when it is one object (pretty-printed). Null when there is none.
+ * An act that reports what it cost prints it last (`claude -p
+ * --output-format json` does), so the last object is the report.
+ */
+export function lastJsonObject(text) {
+  const lines = String(text).split("\n");
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const l = lines[i].trim();
+    if (!l.startsWith("{") || !l.endsWith("}")) continue;
+    try {
+      const v = JSON.parse(l);
+      if (isObject(v)) return v;
+    } catch {
+      /* not a whole object on one line */
+    }
+  }
+  try {
+    const v = JSON.parse(String(text));
+    return isObject(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+/** How much of a log is read for its cost: the report is at the end. */
+const COST_TAIL = 256 * 1024;
+
+/**
+ * What an act reported it cost, from the last JSON object in its log, at
+ * `act.cost_field` (dots reach into objects). Null when the log is gone, has
+ * no object, or the field is not a number: not reported, which is not zero.
+ */
+export function costOf(root, def, rec) {
+  if (!def.act.cost_field || !rec.log) return null;
+  let text;
+  try {
+    const file = path.resolve(root, rec.log);
+    const size = fs.statSync(file).size;
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(Math.min(size, COST_TAIL));
+    fs.readSync(fd, buf, 0, buf.length, size - buf.length);
+    fs.closeSync(fd);
+    text = buf.toString("utf8");
+  } catch {
+    return null;
+  }
+  let v = lastJsonObject(text);
+  for (const k of def.act.cost_field.split(".")) v = isObject(v) ? v[k] : undefined;
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : null;
+}
+
+/**
+ * Adds one settled act to the day's spend: its cost when it reported one,
+ * else one more act that did not. `usd` sums only what was reported, and a
+ * day with nothing reported is shown as not reported, never as $0.
+ */
+function addSpend(state, def, cost) {
+  const day = localDay(new Date(), def.hours?.tz);
+  if (state.spend?.day !== day) state.spend = { day, usd: 0, reported: 0, unreported: 0 };
+  if (cost === null) state.spend.unreported++;
+  else {
+    state.spend.usd = Math.round((state.spend.usd + cost) * 1e6) / 1e6;
+    state.spend.reported++;
+  }
+}
+
+/**
+ * Settles a running item from its done test: done, else failed with backoff
+ * or deadletter. With act.cost_field, the act's log is read for what it cost,
+ * whichever process settles it (the one that started it, or reap after a
+ * restart), and the cost goes on the event and into the day's spend.
+ */
 function settle(root, def, state, id, why) {
   const rec = state.items[id];
   if (!rec || rec.status !== "running") return;
@@ -716,20 +791,28 @@ function settle(root, def, state, id, why) {
   rec.finished = new Date().toISOString();
   delete rec.pid;
   delete rec.machine;
+  let spent = {};
+  if (def.act.cost_field) {
+    const cost = costOf(root, def, rec);
+    addSpend(state, def, cost);
+    if (cost === null) delete rec.cost_usd;
+    else rec.cost_usd = cost;
+    spent = cost === null ? { cost: "not reported" } : { cost_usd: cost };
+  }
   if (ok) {
     Object.assign(rec, { status: "done", reason: null, next_at: null });
-    appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title });
+    appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title, ...spent });
     return;
   }
   rec.attempts = (rec.attempts ?? 0) + 1;
   const reason = why || "the act ended without its done mark";
   if (rec.attempts >= def.caps.attempts) {
     Object.assign(rec, { status: "deadletter", reason, next_at: null });
-    appendEvent(root, def.name, { event: "deadletter", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, url: rec.url });
+    appendEvent(root, def.name, { event: "deadletter", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, url: rec.url, ...spent });
   } else {
     const next = new Date(Date.now() + backoffMs(rec.attempts)).toISOString();
     Object.assign(rec, { status: "failed", reason, next_at: next });
-    appendEvent(root, def.name, { event: "failed", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, retry_at: next, url: rec.url });
+    appendEvent(root, def.name, { event: "failed", id, lane: rec.lane, generation: rec.generation, session: rec.session, reason, retry_at: next, url: rec.url, ...spent });
   }
 }
 
