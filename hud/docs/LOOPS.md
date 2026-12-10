@@ -82,6 +82,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `oldest.per_day` | optional: of each day's acts, up to this many go to the oldest eligible items, oldest first, after requests and before everything else. They count toward `caps.per_day` and respect `caps.concurrent`, hours, quiet and every skip and hold except those in `oldest.holds` | off |
 | `oldest.min_age` | how old an item must be for an oldest slot, by its `created_at` (else `waiting_since`): `7d`, `36h` | any age |
 | `oldest.holds` | hold kinds an oldest slot may go through, like `["you", "team"]` for a pull request someone else approved that now waits on you or your team. An item held only by one of these is a candidate for an oldest slot and stays held if it gets none | none |
+| `oldest.only` | when true, the loop acts only on its oldest picks (and on requests) and skips everything else. Run it beside a loop with the same discover to work a backlog without competing for new work. Either loop skips an item the other is running | false |
 | `lanes` | priority order: an item ranks in the first lane it matches. A lane's `vars` override the loop's for its items | none |
 | `vars` | template values for the act, as strings (`{"mode": "--default"}`); a lane may override them | none |
 | `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |

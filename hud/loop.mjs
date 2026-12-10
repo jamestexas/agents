@@ -135,7 +135,8 @@ export function validateDef(raw, name) {
     const minAge = o.min_age === undefined ? 0 : parseDuration(o.min_age);
     if (minAge === null) errors.push('oldest.min_age must look like "7d" or "36h"');
     if (o.holds !== undefined && !strList(o.holds)) errors.push("oldest.holds must list hold kinds, like [\"team\"]");
-    oldest = { per_day: o.per_day, min_age: minAge ?? 0, holds: strList(o.holds) ? o.holds : [] };
+    if (o.only !== undefined && typeof o.only !== "boolean") errors.push("oldest.only must be true or false");
+    oldest = { per_day: o.per_day, min_age: minAge ?? 0, holds: strList(o.holds) ? o.holds : [], only: o.only === true };
   }
   const act = isObject(d.act) ? d.act : {};
   if (!strList(act.cmd) || act.cmd.length === 0) errors.push("act.cmd must be a command: a non-empty list of strings");
@@ -289,7 +290,7 @@ const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempt
  * the highest-ranked go first: lane order, then the item's weight, then the
  * longest waiting.
  */
-export function plan(def, prev, found, now = new Date(), { doneAlready = () => false } = {}) {
+export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map() } = {}) {
   const t = now.getTime();
   const state = structuredClone(prev ?? emptyState(def.name));
   const day = localDay(now, def.hours?.tz);
@@ -346,6 +347,12 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     const moved = rec.generation !== item.generation;
     if (rec.status === "running") {
       skipped.push({ id: item.id, lane, reason: "running" });
+      continue;
+    }
+    // Another loop on this tree is acting on it now: two acts on one item
+    // would duplicate the work, so this loop waits and sees it done after.
+    if (busy.has(item.id)) {
+      skipped.push({ id: item.id, lane, reason: `running in loop ${busy.get(item.id)}` });
       continue;
     }
     if (moved) rec.generation_seen_at = now.toISOString();
@@ -439,7 +446,16 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
         .slice(0, Math.max(0, def.oldest.per_day - state.oldest_today))
     : [];
   for (const e of picks) e.oldest = true;
-  const ordered = [...requested, ...picks, ...eligible.filter((e) => e.item.requested !== true && !e.oldest && !e.hold)];
+  // oldest.only: a loop that works the backlog beside another that takes
+  // the rest acts on its picks alone, so the two never race for new work.
+  const rest = eligible.filter((e) => e.item.requested !== true && !e.oldest && !e.hold);
+  if (def.oldest?.only) {
+    for (const e of rest) {
+      Object.assign(e.rec, { status: "skipped", reason: "oldest only: not one of today's oldest picks" });
+      skipped.push({ id: e.item.id, lane: e.lane, reason: "oldest only: not one of today's oldest picks" });
+    }
+  }
+  const ordered = [...requested, ...picks, ...(def.oldest?.only ? [] : rest)];
   for (const e of eligible.filter((x) => x.hold && !x.oldest)) {
     Object.assign(e.rec, { status: "held", reason: e.hold });
     skipped.push({ id: e.item.id, lane: e.lane, reason: `held: ${e.hold}` });
@@ -836,7 +852,13 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       return false; // a template the item cannot fill: not provably done
     }
   };
-  const p = plan(def, state, found, now, { doneAlready });
+  // What the other loops on this tree are running now, by item id.
+  const busy = new Map();
+  for (const other of listLoops(root)) {
+    if (other === name) continue;
+    for (const [id, rec] of Object.entries(readState(root, other).items)) if (rec?.status === "running") busy.set(id, other);
+  }
+  const p = plan(def, state, found, now, { doneAlready, busy });
   const reasons = {};
   for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
   p.state.last_tick = { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open };
