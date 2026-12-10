@@ -46,10 +46,12 @@
 #                nothing; --json emits one document (schema hud-new/v1) for
 #                success and for refusal alike. Per-kind reference: docs/CLI.md.
 #   start        start the HUD — the launchd service if one is installed,
-#                otherwise `node server.mjs` backgrounded. Idempotent. If a
+#                `hud job start serve` where serve is in [jobs] run and there is
+#                no launchd, otherwise `node server.mjs` backgrounded. Idempotent. If a
 #                process this script did not start holds the port, it refuses
 #                and prints the pid rather than killing it.
-#   stop         stop the HUD. The service is booted out rather than killed,
+#   stop         stop the HUD (`hud job stop serve` where start would use the
+#                job). The service is booted out rather than killed,
 #                because KeepAlive would restart it; the plist stays, so
 #                `hud start` brings the same service back.
 #   restart      stop, then start
@@ -129,10 +131,13 @@
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing
 #   job <verb>   what the HUD runs on its own, on this machine (jobs.mjs,
-#                docs/JOBS.md): list | run <name> [--once]. A loop is a job; so
-#                are the remote sync (remote), the server (serve) and any
-#                [jobs.<name>] command in hud.local.toml. [jobs] run there lists
-#                the jobs this machine runs; nothing runs unless listed
+#                docs/JOBS.md): list | start|stop|restart <name> | status
+#                [<name>] [--json] | logs <name> [-f] [-n N] | run <name>
+#                [--once]. A loop is a job; so are the remote sync (remote), the
+#                server (serve) and any [jobs.<name>] command in hud.local.toml.
+#                [jobs] run there lists the jobs this machine runs; nothing runs
+#                unless listed. start refuses work an older unit or another
+#                machine already runs
 #   project      one project put back together: its CONTEXT.md, its rows from
 #                every card, its specs, notes and PR folders, and its loose
 #                ends (project.mjs); bare, every project with its count of

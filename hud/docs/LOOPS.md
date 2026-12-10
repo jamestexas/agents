@@ -89,6 +89,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
+| `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have | none |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
@@ -193,18 +194,24 @@ hud loop status reviews           # every item by lane, with its state and why
 hud loop status --stores          # also the loops other machines run, from their synced trees
 ```
 
-As a service, one instance per loop:
+As a service, a loop is a job ([JOBS.md](JOBS.md)): list it in `[jobs] run`
+in `hud.local.toml`, so the machine says it runs it, and start it:
 
 ```sh
-cp service/systemd/hud-loop@.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now hud-loop@reviews
+hud job start reviews     # systemd or launchd, whichever this machine has
+hud job status reviews    # heartbeat, unit state, today's caps and spend
 ```
 
-The unit uses `KillMode=process`: stopping or restarting the service stops
-the loop, not the acts it started. An act in flight runs to the end; the next
-start finds its process alive, waits for it, and settles it from its done
-mark. So restarting to pick up a change never throws away work in flight.
+The unit stops the runner only (`KillMode=process`): stopping or restarting
+the job stops the loop, not the acts it started. An act in flight runs to the
+end; the next start finds its process alive, waits for it, and settles it
+from its done mark. So restarting to pick up a change never throws away work
+in flight.
+
+Run a loop on one machine. Its state lives in the synced tree, so two hosts
+running it would write one state file; `hud job start` refuses a loop that a
+read-only store shows ticking. The older `hud-loop@<name>` unit still works,
+and `hud job start` refuses while it is active, naming it.
 
 ## Asking for one item by hand
 

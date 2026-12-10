@@ -59,9 +59,9 @@ node --test 'hud/test/*.test.mjs'     # hermetic suite; touches no real tree
 bash hud/smoke.sh                      # asserts against a real HUD_ROOT
 bash hud/container-smoke.sh            # asserts against the built image; skips if absent
 bash hud/service/install.sh            # optional macOS launchd agent
-# Linux: systemd user units for the sync loop, hourly commits and any loops
-#   cp hud/service/systemd/hud-* ~/.config/systemd/user/ && systemctl --user daemon-reload
-#   systemctl --user enable --now hud-remote.service hud-sync.timer hud-loop@<name>
+# Anything that runs on its own (loops, the sync, the server, timed commands)
+#   is a job: list it in [jobs] run in hud.local.toml, then hud job start <name>
+#   (systemd or launchd, docs/JOBS.md)
 ```
 
 Or reach all of it through one command, from any directory:
