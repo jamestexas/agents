@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, detectorArgv, discover, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
+import { act, advanceCursors, detectorArgv, discover, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
 import { validateDef } from "../loop.mjs";
 
 const CONFIG = {
@@ -283,4 +283,71 @@ test("act on a request: a PR that can't be read is not queued, and the done mark
   await actOn(r, cfg, requestItem("C_ONE", "o/r#15"), c);
   assert.equal(c.log.some((l) => l[0] === "hud"), false);
   assert.deepEqual(doneOf(r, "C_ONE-200.0").skipped, [{ ref: "o/r#15", reason: "could not read the pull request" }]);
+});
+
+// ------------------------------------------------- cursors after a stop
+//
+// A watch stopped for hours must still find what was posted meanwhile. The
+// detector is a small model, so nothing about where a pass starts is left to
+// it: the time bound is the search tool's `after` parameter (a Unix ts), not
+// the `after:` date modifier, which is day-grained and skips the cursor's
+// whole day; results are read oldest first, every page; and the cursor is
+// moved by code to the newest message actually reported, never to a ts the
+// model only claims to have seen.
+
+test("detectorArgv: a search is bounded by the after parameter, read oldest first, every page", () => {
+  const prompt = detectorArgv(CONFIG, { requests: "1765300000.000100" }, []).at(-1);
+  assert.match(prompt, /`after` parameter/);
+  assert.match(prompt, /never the `after:` filter/);
+  assert.match(prompt, /sort_dir asc/);
+  assert.match(prompt, /next page/i);
+  assert.match(prompt, /"since":"1765300000.000100"/);
+});
+
+test("detectorArgv: a source with no cursor starts a bounded lookback ago, not at the beginning of time", () => {
+  const now = new Date("2026-06-01T12:00:00Z");
+  const prompt = detectorArgv(CONFIG, {}, [], { now }).at(-1);
+  const since = String(Math.floor(now.getTime() / 1000) - 24 * 3600);
+  assert.match(prompt, new RegExp(`"id":"requests"[^}]*"since":"${since}"`));
+  assert.doesNotMatch(prompt, /"since":null/);
+  const short = detectorArgv({ ...CONFIG, lookback_hours: 2 }, {}, [], { now }).at(-1);
+  assert.match(short, new RegExp(`"since":"${Math.floor(now.getTime() / 1000) - 2 * 3600}"`));
+});
+
+test("advanceCursors: a source moves to its newest reported message, never past it and never back", () => {
+  const hits = [
+    { source: "requests", ts: "1765300100.000200" },
+    { source: "requests", ts: "1765300090.000900" },
+    { source: "commands", ts: "99.5" },
+  ];
+  const next = advanceCursors({ requests: "1765300000.000100", commands: "100.0", dms: "5.0" }, hits, { requests: "1765399999.0", dms: "9999.0" });
+  assert.equal(next.requests, "1765300100.000200", "the newest hit, not the later ts the model claimed");
+  assert.equal(next.commands, "100.0", "never backwards");
+  assert.equal(next.dms, "5.0", "no hits: the cursor stays, whatever the model reported");
+  assert.equal(advanceCursors({}, [{ source: "x", ts: "10.000010" }, { source: "x", ts: "10.000009" }], {}).x, "10.000010", "microseconds compare as numbers");
+});
+
+test("discover after a long stop: requests posted while stopped are found, and the cursor ends at the newest of them", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  fs.mkdirSync(path.join(r, "watch", "w"), { recursive: true });
+  fs.writeFileSync(path.join(r, "watch", "w", "cursors.json"), JSON.stringify({ requests: "1765300000.000100" }));
+  let prompt = "";
+  const detector = async (argv) => {
+    prompt = argv.at(-1);
+    return {
+      status: 0,
+      stdout: [
+        "HIT source=requests channel=C_ONE ts=1765310000.000001 thread=- from=U_A class=request text=https://github.com/o/r/pull/7",
+        "HIT source=requests channel=C_TWO ts=1765320000.000002 thread=- from=U_B class=request text=please look at o/r#8",
+        "CURSOR source=requests ts=1765399999.000000",
+      ].join("\n"),
+    };
+  };
+  const items = await discover({ root: r, config: cfg, name: "w", runClaude: detector });
+  assert.match(prompt, /"since":"1765300000.000100"/, "the pass starts where the last one ended, hours ago");
+  assert.deepEqual(items.map((i) => i.refs), ["o/r#7", "o/r#8"]);
+  const saved = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8"));
+  assert.equal(saved.requests, "1765320000.000002");
 });

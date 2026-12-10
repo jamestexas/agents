@@ -321,7 +321,17 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
 - **discover** runs a headless, read-only detector (`claude -p` with only
   Slack's read and search tools, a small model, and a budget) over each search,
   the command channel and every watched thread, each since its own cursor.
-  Cursors move only after a good detector run.
+  Cursors move only after a good detector run, and only as far as the newest
+  message the detector reported from that source. Where a pass starts is not
+  left to the model: a search is bounded by the search tool's `after`
+  parameter (a Unix timestamp) and never the `after:` filter, which takes a
+  date and so drops the cursor's whole day; results are read oldest first,
+  every page, so a backlog longer than one page is not cut to its newest
+  twenty; and a cursor the model claims beyond what it reported is ignored,
+  since moving to it would skip the messages in between for good. A watch
+  stopped for hours therefore picks up where it stopped. A source with no
+  cursor yet starts `lookback_hours` ago (default 24), not at the beginning
+  of a search's history.
 - **act** handles one item:
   - `request`: a top-level post naming a PR nobody has asked for yet. Each
     open PR that is yours is queued on the review loop with `hud loop
@@ -378,6 +388,7 @@ and the config:
   "github": "<your GitHub login>",
   "teams": ["<org>/<team slug>"],
   "thread_days": 7,
+  "lookback_hours": 24,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
   "notify": ["<a command that reaches you>", "{text}"]
 }
