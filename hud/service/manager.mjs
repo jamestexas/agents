@@ -51,7 +51,17 @@ export function systemdManager({ exec = realExec, home = os.homedir(), configHom
   const unitDir = path.join(configHome, "systemd", "user");
   const unit = (name) => `hud-job@${name}.service`;
   const ctl = (...args) => exec(["systemctl", "--user", ...args]);
-  const isActive = async (u) => (await ctl("is-active", u)).stdout.trim() === "active";
+  // An old unit runs the same work when it is up or on its way up (a
+  // Restart=always unit waiting out RestartSec reads `activating`), and it
+  // will again when it is enabled: WantedBy=default.target starts it at the
+  // next login. Either way the job would run beside it.
+  const RUNNING = ["active", "activating", "reloading", "deactivating"];
+  const blocking = async (u) => {
+    const state = (await ctl("is-active", u)).stdout.trim();
+    if (RUNNING.includes(state)) return state;
+    if ((await ctl("is-enabled", u)).stdout.trim() === "enabled") return "enabled, so it starts again at the next login";
+    return null;
+  };
   return {
     kind: "systemd",
     unit,
@@ -77,12 +87,15 @@ export function systemdManager({ exec = realExec, home = os.homedir(), configHom
     },
     logs: (name, { lines = 40, follow = false } = {}) =>
       exec(["journalctl", "--user", "-u", unit(name), "-n", String(lines), ...(follow ? ["-f"] : []), "--no-pager"], { inherit: true }),
-    /** The units from before jobs that run the same work: active ones block a start. */
+    /** The units from before jobs that run the same work: running, starting or enabled ones block a start. */
     async legacy(job) {
       const names = job.kind === "loop" ? [`hud-loop@${job.name}.service`] : job.kind === "sync" ? ["hud-remote.service", "hud-sync.timer"] : [];
-      const active = [];
-      for (const u of names) if (await isActive(u)) active.push({ unit: u, fix: `systemctl --user disable --now ${u}` });
-      return active;
+      const found = [];
+      for (const u of names) {
+        const state = await blocking(u);
+        if (state) found.push({ unit: u, state, fix: `systemctl --user disable --now ${u}` });
+      }
+      return found;
     },
   };
 }
@@ -126,7 +139,7 @@ export function launchdManager({ exec = realExec, home = os.homedir(), uid = pro
     logs: (name, { lines = 40, follow = false, root = lastRoot } = {}) =>
       exec(["tail", "-n", String(lines), ...(follow ? ["-f"] : []), logFile(root, name)], { inherit: true }),
     async legacy(job) {
-      if (job.kind === "serve" && (await loaded(serverLabel))) return [{ unit: serverLabel, fix: "hud uninstall (the server's own agent from hud install)" }];
+      if (job.kind === "serve" && (await loaded(serverLabel))) return [{ unit: serverLabel, state: "loaded", fix: "hud uninstall (the server's own agent from hud install)" }];
       return [];
     },
   };

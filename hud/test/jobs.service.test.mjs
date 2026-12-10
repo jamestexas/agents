@@ -165,3 +165,49 @@ test("hud job status: the heartbeat, the unit's state and, for a loop, today's c
   assert.match(r.out, /last run 2026-06-01T00:05:00Z: exit 0/);
   assert.match(r.out, /caps: 2\/20 today/);
 });
+
+// ------------------------------------------------- restart, and old units
+
+test("restart runs the same refusals as start: a loop another store shows ticking, and an old unit still running", async (t) => {
+  const other = fs.mkdtempSync(path.join(os.tmpdir(), "hud-other-"));
+  t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(other, "loops", "reviews"), { recursive: true });
+  fs.writeFileSync(path.join(other, "loops", "reviews", "state.json"), JSON.stringify({ items: {}, last_tick: { at: new Date(Date.now() - 5 * 60_000).toISOString() } }));
+  const root = tree(t, { ...listed(["reviews"]), "hud.toml": `[read.laptop]\npath = "${other}"\n` });
+  const s = systemd(t);
+  for (const verb of ["start", "restart"]) {
+    const r = await cli(root, [verb, "reviews"], { manager: s.manager });
+    assert.equal(r.code, 1, verb);
+    assert.match(r.err, /store laptop shows reviews ticking/, verb);
+  }
+  const plain = tree(t, listed(["reviews"]));
+  const old = systemd(t, { "systemctl --user is-active hud-loop@reviews.service": { stdout: "active\n" } });
+  for (const verb of ["start", "restart"]) assert.match((await cli(plain, [verb, "reviews"], { manager: old.manager })).err, /hud-loop@reviews\.service is active/, verb);
+  assert.equal([...s.calls, ...old.calls].filter((c) => / (enable --now|restart) hud-job@/.test(c)).length, 0, "nothing was started or restarted");
+});
+
+test("an old unit activating, reloading, or waiting out Restart=always to come back refuses the start", async (t) => {
+  const root = tree(t, listed(["reviews"]));
+  for (const state of ["activating", "reloading"]) {
+    const s = systemd(t, { "systemctl --user is-active hud-loop@reviews.service": { stdout: `${state}\n`, status: 3 } });
+    const r = await cli(root, ["start", "reviews"], { manager: s.manager });
+    assert.equal(r.code, 1, state);
+    assert.match(r.err, new RegExp(`hud-loop@reviews\\.service is ${state}`));
+    assert.match(r.err, /systemctl --user disable --now hud-loop@reviews\.service/);
+  }
+});
+
+test("an old unit stopped but still enabled refuses the start: it comes back at the next login", async (t) => {
+  const root = tree(t, listed(["reviews"]));
+  const s = systemd(t, {
+    "systemctl --user is-active hud-loop@reviews.service": { stdout: "inactive\n", status: 3 },
+    "systemctl --user is-enabled hud-loop@reviews.service": { stdout: "enabled\n" },
+  });
+  const r = await cli(root, ["start", "reviews"], { manager: s.manager });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /hud-loop@reviews\.service is enabled/);
+  assert.match(r.err, /next login/);
+  assert.match(r.err, /systemctl --user disable --now hud-loop@reviews\.service/);
+  const off = systemd(t, { "systemctl --user is-enabled hud-loop@reviews.service": { stdout: "disabled\n", status: 1 }, "systemctl --user is-active": { stdout: "inactive\n", status: 3 } });
+  assert.equal((await cli(root, ["start", "reviews"], { manager: off.manager })).code, 0, "a disabled, stopped old unit does not refuse");
+});

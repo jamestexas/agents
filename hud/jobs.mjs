@@ -305,8 +305,7 @@ const USAGE = `usage: hud job list
 export async function startRefusal(root, job, manager, { now = Date.now() } = {}) {
   const old = await manager.legacy(job);
   if (old.length) {
-    const verb = manager.kind === "launchd" ? "is loaded" : "is active";
-    return old.map((o) => `${o.unit} ${verb} and runs the same work as job ${job.name}: stop it first (${o.fix}), then hud job start ${job.name}`).join("\n");
+    return old.map((o) => `${o.unit} is ${o.state} and runs the same work as job ${job.name}: stop it first (${o.fix}), then hud job start ${job.name}`).join("\n");
   }
   if (job.kind === "loop") {
     const { def } = loadDef(root, job.name);
@@ -374,10 +373,10 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         const job = pick();
         if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml: add it there first, so this machine says it runs it`);
         const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
-        if (verb === "start") {
-          const why = await startRefusal(root, job, manager, { now: opts.now });
-          if (why) throw new Error(`not starting ${job.name}: ${why}`);
-        }
+        // restart is checked like start: systemctl restart starts a stopped
+        // unit, so it is the natural retry after a refused start.
+        const why = await startRefusal(root, job, manager, { now: opts.now });
+        if (why) throw new Error(`not ${verb === "start" ? "starting" : "restarting"} ${job.name}: ${why}`);
         const env = opts.env ?? process.env;
         const step = async (what, p) => {
           const r = await p;
