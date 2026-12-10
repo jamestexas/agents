@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for one hud job under launchd, the macOS counterpart of
+  service/systemd/hud-job@.service. `hud job start <name>` substitutes every
+  double-at placeholder and writes ~/Library/LaunchAgents/<label>.plist; `hud
+  job stop` boots it out and removes it. The server's own agent
+  (plist.template, installed by install.sh) is separate and unchanged.
+
+  launchd runs with no shell profile, so every path is absolute and PATH is
+  the one `hud job start` ran with. What the job does is read by `hud job run`
+  from the tree and hud.local.toml, never from here.
+
+  AbandonProcessGroup: stopping the job stops its runner, not the acts a loop
+  started (systemd's KillMode=process).
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@@LABEL@@</string>
+
+  <key>ProgramArguments</key>
+  <array>
+    <string>@@HUD@@</string>
+    <string>job</string>
+    <string>run</string>
+    <string>@@NAME@@</string>
+  </array>
+
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HUD_ROOT</key>
+    <string>@@HUD_ROOT@@</string>
+    <key>PATH</key>
+    <string>@@PATH@@</string>
+  </dict>
+
+  <key>WorkingDirectory</key>
+  <string>@@HUD_ROOT@@</string>
+
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>60</integer>
+  <key>AbandonProcessGroup</key>
+  <true/>
+
+  <key>StandardOutPath</key>
+  <string>@@LOG@@</string>
+  <key>StandardErrorPath</key>
+  <string>@@LOG@@</string>
+
+  <key>ProcessType</key>
+  <string>Background</string>
+</dict>
+</plist>

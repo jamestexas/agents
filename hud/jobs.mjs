@@ -34,6 +34,10 @@ import { fileURLToPath } from "node:url";
 import { checkHours, inHours, listLoops, localDay, machineId, parseDuration, run as runLoop } from "./loop.mjs";
 import { CONFIG_TOML, DEFAULT_PORT, expandHome, loadConfig, loadLocalLayers, parseToml } from "./server.mjs";
 import { writeBoard } from "./boards.mjs";
+import { defaultManager } from "./service/manager.mjs";
+import { statusText, summarize } from "./jobs-status.mjs";
+import { readStores } from "./server.mjs";
+import { loadDef, readState } from "./loop.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
 export const HEARTBEAT_SCHEMA = "hud.job-heartbeat/1";
@@ -283,7 +287,47 @@ export async function runJob(root, job, { once = false, stdout = (s) => process.
 // ---------------------------------------------------------------------- cli
 
 const USAGE = `usage: hud job list
-       hud job run <name> [--once]`;
+       hud job run <name> [--once]
+       hud job start|stop|restart <name>
+       hud job status [<name>] [--json]
+       hud job logs <name> [-f] [-n N]`;
+
+/**
+ * Why this machine must not start a job, or null. Two rules, both about one
+ * piece of work never running twice:
+ *
+ *   - migration: a unit from before jobs (hud-loop@<name>, hud-remote,
+ *     hud-sync, the server's launchd agent) still running the same work;
+ *   - one host per loop: a read-only store (another machine's tree) shows the
+ *     loop ticking within its `every`. Loop state lives in the synced tree, so
+ *     two hosts running one loop would write one state file.
+ */
+export async function startRefusal(root, job, manager, { now = Date.now() } = {}) {
+  const old = await manager.legacy(job);
+  if (old.length) {
+    const verb = manager.kind === "launchd" ? "is loaded" : "is active";
+    return old.map((o) => `${o.unit} ${verb} and runs the same work as job ${job.name}: stop it first (${o.fix}), then hud job start ${job.name}`).join("\n");
+  }
+  if (job.kind === "loop") {
+    const { def } = loadDef(root, job.name);
+    const every = def?.every ?? 20 * MIN;
+    for (const st of readStores(root).stores) {
+      const at = Date.parse(readState(st.path, job.name).last_tick?.at ?? "");
+      if (!Number.isNaN(at) && now - at <= every) {
+        return `store ${st.name} shows ${job.name} ticking (last tick ${Math.round((now - at) / MIN)}m ago, within its every of ${every / MIN}m): one host per loop, so stop it there, or wait until it has stopped`;
+      }
+    }
+  }
+  return manager.needs();
+}
+
+const realRoot = (root) => {
+  try {
+    return fs.realpathSync(root);
+  } catch {
+    return root;
+  }
+};
 
 /**
  * @param {string[]} argv
@@ -295,7 +339,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
   const err = opts.stderr ?? ((s) => process.stderr.write(s));
   const [verb, ...rest] = argv;
   const flags = new Set(rest.filter((a) => a.startsWith("-")));
-  const [name] = rest.filter((a) => !a.startsWith("-"));
+  const [name] = rest.filter((a, i) => !a.startsWith("-") && rest[i - 1] !== "-n");
   const reg = loadJobs(root);
   const pick = () => {
     if (!name) throw new Error(USAGE);
@@ -319,6 +363,58 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         const job = pick();
         if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml, so this machine does not run it`);
         return await runJob(root, job, { once: flags.has("--once"), stdout: out, spawnChild: opts.spawnChild });
+      }
+      case "start":
+      case "restart": {
+        const job = pick();
+        if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml: add it there first, so this machine says it runs it`);
+        const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
+        if (verb === "start") {
+          const why = await startRefusal(root, job, manager, { now: opts.now });
+          if (why) throw new Error(`not starting ${job.name}: ${why}`);
+        }
+        const env = opts.env ?? process.env;
+        const step = async (what, p) => {
+          const r = await p;
+          if (r.status !== 0) throw new Error(`${what} failed: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
+        };
+        await step("install", manager.install(job.name, { root: realRoot(root), PATH: env.PATH ?? "/usr/local/bin:/usr/bin:/bin" }));
+        await step(verb, verb === "start" ? manager.start(job.name) : manager.restart(job.name));
+        out(`${verb === "start" ? "started" : "restarted"} ${manager.unit(job.name)}\n`);
+        return 0;
+      }
+      case "stop": {
+        const job = reg.jobs.get(name);
+        if (!job) return pick();
+        const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
+        const r = await manager.stop(job.name);
+        if (r.status !== 0) throw new Error(`stop failed: ${(r.stderr || "").trim()}`);
+        out(`stopped ${manager.unit(job.name)}; an act already running finishes on its own\n`);
+        return 0;
+      }
+      case "status": {
+        const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
+        const names = name ? [pick().name] : [...reg.jobs.keys()];
+        const states = {};
+        for (const n of names) {
+          try {
+            states[n] = await manager.state(n);
+          } catch {
+            states[n] = "unknown";
+          }
+        }
+        const doc = summarize(root, { now: opts.now, states, unitOf: manager.unit });
+        if (name) doc.jobs = doc.jobs.filter((j) => j.name === name);
+        out(flags.has("--json") ? JSON.stringify(doc, null, 2) + "\n" : statusText(doc) + "\n");
+        return 0;
+      }
+      case "logs": {
+        const job = pick();
+        const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
+        const n = rest.indexOf("-n");
+        const lines = n >= 0 ? Number(rest[n + 1]) || 40 : 40;
+        const r = await manager.logs(job.name, { lines, follow: flags.has("-f") || flags.has("--follow"), root: realRoot(root) });
+        return r.status;
       }
       default:
         err(USAGE + "\n");
