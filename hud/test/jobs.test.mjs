@@ -320,9 +320,11 @@ test("hud start and stop go through the serve job where it is safe, and keep the
   const stop = hud.slice(hud.indexOf("cmd_stop() {"), hud.indexOf("cmd_restart() {"));
   for (const [body, verb] of [[start, "start"], [stop, "stop"]]) {
     assert.match(body, /serve_is_job/, `${verb} asks first`);
-    assert.match(body, new RegExp(`jobs\\.mjs" ${verb} serve`), `${verb} delegates to hud job ${verb} serve`);
+    assert.match(body, new RegExp(`"\\$JOBS_JS" ${verb} serve`), `${verb} delegates to hud job ${verb} serve`);
   }
-  assert.match(hud, /serve_is_job\(\) \{[\s\S]*have_launchd && return 1[\s\S]*jobs\.mjs" serves/);
+  assert.match(start, /port_holder[\s\S]*"\$JOBS_JS" start serve/, "start checks the port before it hands off");
+  assert.match(hud, /JOBS_JS="\$\{HUD_JOBS_JS:-\$MACHINERY_DIR\/jobs\.mjs\}"/);
+  assert.match(hud, /serve_is_job\(\) \{[\s\S]*have_launchd && return 1[\s\S]*"\$JOBS_JS" serves/);
 });
 
 // ----------------------------------------------- stopping a command job

@@ -403,7 +403,17 @@ service_pid() {
         awk '$1 == "pid" && $2 == "=" { print $3; exit }' || true
 }
 
-port_holder() { lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true; }
+# The pid listening on $PORT, or nothing. `ss` first where there is one
+# (Linux): a busybox `lsof` ignores every flag and lists every open file, so
+# its first line names some unrelated process. Only a bare pid line from
+# `lsof` is taken, for the same reason.
+port_holder() {
+    if command -v ss >/dev/null 2>&1; then
+        ss -Hltnp "sport = :$PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2 || true
+        return 0
+    fi
+    lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | grep -E '^[0-9]+$' | head -1 || true
+}
 
 # Whether a pid is a HUD server rather than an unrelated squatter. The launchd
 # agent and a backgrounded `node server.mjs` both carry the resolved server
@@ -457,15 +467,48 @@ wait_healthy() {
 # a second copy beside it. On macOS the server keeps the launchd agent
 # install.sh writes, as before; a tree that does not list serve keeps the
 # backgrounded `node server.mjs`.
+#
+# HUD_JOBS_JS replaces the jobs runner these call, so a test can drive this
+# script without reaching a service manager.
+JOBS_JS="${HUD_JOBS_JS:-$MACHINERY_DIR/jobs.mjs}"
 serve_is_job() {
     have_launchd && return 1
-    HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/jobs.mjs" serves
+    HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" serves
+}
+
+# Whether the server holding the port is the serve job's: its parent is the
+# runner whose pid the job's heartbeat records.
+serve_job_holds() {
+    local holder="$1" runner parent
+    runner="$(node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid ?? "")) } catch {}' \
+        "$HUD_ROOT_R/.generated/jobs/serve.json" 2>/dev/null || true)"
+    parent="$(ps -o ppid= -p "$holder" 2>/dev/null | tr -d ' ' || true)"
+    [[ -n "$runner" && "$parent" == "$runner" ]]
 }
 
 cmd_start() {
     load_config
     if serve_is_job; then
-        HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/jobs.mjs" start serve || exit 1
+        # The port is checked before the job starts, as below: a server
+        # started the old way still answering would make "serving" true of
+        # the wrong process while the job's own server failed to bind.
+        local held
+        held="$(port_holder)"
+        if [[ -n "$held" ]]; then
+            if serve_job_holds "$held"; then
+                printf 'already serving %s (pid %s, the serve job)\n' "$URL" "$held"
+                return 0
+            fi
+            printf 'hud: port %s is held by pid %s, which the serve job did not start:\n\n' "$PORT" "$held" >&2
+            ps -o pid=,command= -p "$held" >&2 || true
+            if is_hud_server "$held"; then
+                printf "\nIt is a HUD server started the old way: 'hud stop' stops it, then 'hud start' starts the job.\n" >&2
+            else
+                printf '\nStop it yourself, or pick another port (HUD_PORT=... or [serve] port).\n' >&2
+            fi
+            exit 1
+        fi
+        HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" start serve || exit 1
         if wait_healthy; then printf 'serving %s\n' "$URL"; return 0; fi
         printf 'hud: the serve job started, but %s did not answer within 20s; see hud job logs serve\n' "$URL" >&2
         exit 1
@@ -513,7 +556,14 @@ cmd_start() {
 cmd_stop() {
     load_config
     if serve_is_job; then
-        HUD_ROOT="$HUD_ROOT_R" exec node "$MACHINERY_DIR/jobs.mjs" stop serve
+        HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" stop serve || exit 1
+        # The job's server goes with its runner; a server started the old
+        # way does not, so give the first a moment and stop the second below.
+        local _w
+        for _w in $(seq 1 20); do
+            [[ -z "$(port_holder)" ]] && return 0
+            sleep 0.25
+        done
     fi
     if service_loaded; then
         # bootout, not kill: KeepAlive means launchd restarts anything killed,

@@ -99,9 +99,16 @@ another, so the order is always readable in one place.
 `hud job run <name>` is the only thing a unit executes. It refuses a job this
 machine does not list, then runs it by kind and keeps a heartbeat in
 `.generated/jobs/<name>.json`: pid and machine, when it started, and its last
-run (when, exit code, the first error line, the board it wrote). `status` and
-the page read the heartbeat, so they work the same with or without a service
-manager.
+run (when, its exit code or the signal that ended it, the board it wrote).
+`status` and the page read the heartbeat, so they work the same with or
+without a service manager. A heartbeat that says running for a pid gone from
+this machine is shown as dead.
+
+The heartbeat is served, so a failed run is described by the command's name
+and how it ended (`node: exit 4`, `sh: killed by SIGTERM`, `tool: not
+found`), never by its arguments: a command line can name something private,
+which is why `[jobs]` is not served either. What the command printed is in
+`hud job logs`.
 
 `hud job start <name>`:
 
@@ -117,18 +124,29 @@ manager.
 
 Stopping a job never kills an act in flight: the unit stops the runner only
 (`KillMode=process`; `AbandonProcessGroup` under launchd), and the next start
-settles the act from its done mark, as a loop restart always has. A sync or
-serve runner passes the stop on to its own child, so a server does not
-outlive its job and hold the port against the next start.
+settles the act from its done mark, as a loop restart always has. Everything
+else a runner started goes with it. A sync or serve runner passes the stop on
+to its child, so a server does not outlive its job and hold the port against
+the next start. A command job runs its command in its own process group and
+stops the whole group, so a restart never runs a fresh pass beside the last
+one's leftovers.
 
-### What start refuses
+### What start and restart refuse
+
+`restart` is checked like `start`: a service manager's restart starts a
+stopped unit, so it is the natural retry after a refused start and must not
+be a way round it.
 
 - **A job this machine does not list.** Add it to `[jobs] run` first, so the
   config says what the machine runs.
 - **The same work under an older unit.** `hud-loop@<name>` for a loop,
   `hud-remote` or `hud-sync.timer` for `remote`, the server's launchd agent
-  for `serve`: start names the unit and the command that stops it. The old
-  units keep working until you move; both at once would run the work twice.
+  for `serve`: start names the unit and the command that stops it. An old
+  unit refuses while it is active, on its way up (a `Restart=always` unit
+  waiting out its `RestartSec` reads `activating`) or enabled (it starts
+  again at the next login), so the command to run is always `disable --now`.
+  The old units keep working until you move; both at once would run the work
+  twice.
   `hud-sync` committed the tree hourly, which `remote` does not do; if you
   relied on it, keep it as a command job:
   `[jobs.commit] kind = "command"`, `every = "1h"`, `cmd = ["hud", "sync"]`.
@@ -143,8 +161,10 @@ outlive its job and hold the port against the next start.
 
 With `serve` in `[jobs] run` on a machine without launchd, `hud start` and
 `hud stop` are `hud job start|stop serve`, so one unit owns the server and the
-two verbs cannot start a second copy beside it. Run `hud stop` before listing
-`serve`, so the backgrounded server is gone before the unit starts one. On
+two verbs cannot start a second copy beside it. If a server started the old
+way still holds the port, `hud start` refuses and names its pid rather than
+report "serving" from the old process while the job's server fails to bind;
+`hud stop` stops the job and that old server both. On
 macOS the server keeps its launchd agent; a tree that does not list `serve`
 keeps the backgrounded `node server.mjs`.
 
