@@ -128,6 +128,11 @@
 #                A loop is loops/<name>.json in the tree: a discover command, lanes
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing
+#   job <verb>   what the HUD runs on its own, on this machine (jobs.mjs,
+#                docs/JOBS.md): list | run <name> [--once]. A loop is a job; so
+#                are the remote sync (remote), the server (serve) and any
+#                [jobs.<name>] command in hud.local.toml. [jobs] run there lists
+#                the jobs this machine runs; nothing runs unless listed
 #   project      one project put back together: its CONTEXT.md, its rows from
 #                every card, its specs, notes and PR folders, and its loose
 #                ends (project.mjs); bare, every project with its count of
@@ -2414,6 +2419,7 @@ case "$command" in
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
     loop) exec node "$MACHINERY_DIR/loop.mjs" "$@" ;;
+    job) exec node "$MACHINERY_DIR/jobs.mjs" "$@" ;;
     mcp) exec node "$MACHINERY_DIR/mcp.mjs" "$@" ;;
     project) exec node "$MACHINERY_DIR/project.mjs" "$@" ;;
     smoke) exec bash "$MACHINERY_DIR/smoke.sh" "$@" ;;

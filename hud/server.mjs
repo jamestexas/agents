@@ -945,14 +945,60 @@ function contains(base, target) {
  */
 export function loadConfigDetail(root) {
   const base = loadBaseConfig(root);
-  const local = readIfPresent(path.join(root, CONFIG_LOCAL_TOML));
+  const local = loadLocalLayers(root);
   if (local === null) return base;
-  const overlay = parseToml(local);
   return {
-    data: mergeConfig(base.data, overlay.data),
-    warns: [...base.warns, ...overlay.warns.map((w) => `${CONFIG_LOCAL_TOML}: ${w}`)],
+    data: mergeConfig(base.data, local.data),
+    warns: [...base.warns, ...local.warns],
     file: base.file,
     localFile: CONFIG_LOCAL_TOML,
+  };
+}
+
+/**
+ * `hud.local.toml` with its `include` files laid under it: each file named in
+ * its `include` list, in order, then the local file itself, so a private
+ * fragment (a repo's `[jobs.*]` and `[cards.*]`) is opted into with one line
+ * and the machine still has the last word. Same parser, same posture: a file
+ * that is missing or has a bad line is a warning, and everything else loads.
+ * An include does not include: one level, so the order is always readable
+ * from one file. Paths are relative to the tree, `~/` is home.
+ *
+ * Every warning is prefixed with `hud.local.toml`, and an include's also with
+ * its own path, so a startup line names the file to fix.
+ *
+ * @returns {{data: Record<string, unknown>, warns: string[]}|null} null when
+ *   there is no hud.local.toml.
+ */
+export function loadLocalLayers(root) {
+  const text = readIfPresent(path.join(root, CONFIG_LOCAL_TOML));
+  if (text === null) return null;
+  const local = parseToml(text);
+  const warns = [];
+  let data = {};
+  const list = local.data.include;
+  if (list !== undefined && !(Array.isArray(list) && list.every((f) => typeof f === "string" && f !== ""))) {
+    warns.push("include must list file paths, like include = [\"private/hud.toml\"]; non-paths skipped");
+  }
+  for (const rel of Array.isArray(list) ? list : []) {
+    if (typeof rel !== "string" || rel === "") continue;
+    const abs = path.resolve(root, expandHome(rel));
+    const body = readIfPresent(abs);
+    if (body === null) {
+      warns.push(`include ${rel} is absent or unreadable: ${abs}`);
+      continue;
+    }
+    const part = parseToml(body);
+    warns.push(...part.warns.map((w) => `include ${rel}: ${w}`));
+    if ("include" in part.data) {
+      warns.push(`include ${rel}: include is read only from ${CONFIG_LOCAL_TOML}; ignored here`);
+      delete part.data.include;
+    }
+    data = mergeConfig(data, part.data);
+  }
+  return {
+    data: mergeConfig(data, local.data),
+    warns: [...warns, ...local.warns].map((w) => `${CONFIG_LOCAL_TOML}: ${w}`),
   };
 }
 
@@ -997,16 +1043,21 @@ function mergeConfig(base, over) {
 }
 
 /**
- * The config as `/api/config` serves it: everything but [backup]. That table is
- * read by the CLI alone, and is where a private bucket name lives — the reason
- * the local overlay exists — so it is not served to anything that can reach
- * the port.
+ * The config as `/api/config` serves it: everything but what the CLI alone
+ * reads. [backup] and [remote] are where a private bucket name lives — the
+ * reason the local overlay exists — so they are not served to anything that
+ * can reach the port, and neither are [jobs] and `include` (below).
  */
 export function servedConfig(cfg) {
-  if (!cfg || typeof cfg !== "object" || !("backup" in cfg || "remote" in cfg)) return cfg;
-  const { backup: _backup, remote: _remote, ...rest } = cfg;
-  return rest;
+  if (!cfg || typeof cfg !== "object" || !UNSERVED.some((k) => k in cfg)) return cfg;
+  return Object.fromEntries(Object.entries(cfg).filter(([k]) => !UNSERVED.includes(k)));
 }
+
+/**
+ * Tables the CLI alone reads. `[jobs]` names commands, which can name private
+ * paths, and `include` names the private files they come from.
+ */
+const UNSERVED = ["backup", "remote", "jobs", "include"];
 
 /**
  * The config as the routes want it: just the values. Called per request, so it

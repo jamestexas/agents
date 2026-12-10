@@ -87,24 +87,7 @@ export function validateDef(raw, name) {
   if (!["act", "hold"].includes(other)) errors.push(`other must be "act" or "hold", not ${JSON.stringify(d.other)}`);
   const quiet = d.quiet === undefined ? 0 : parseDuration(d.quiet);
   if (quiet === null) errors.push('quiet must look like "15m"');
-  let hours = null;
-  if (d.hours !== undefined) {
-    const h = isObject(d.hours) ? d.hours : {};
-    const days = h.days ?? [1, 2, 3, 4, 5];
-    const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
-    if (!Array.isArray(days) || !days.every((x) => Number.isInteger(x) && x >= 0 && x <= 6)) errors.push("hours.days must list weekdays 0 (Sunday) to 6");
-    if (!hhmm.test(h.from ?? "") || !hhmm.test(h.to ?? "")) errors.push('hours.from and hours.to must be "HH:MM"');
-    let tz = null;
-    if (h.tz !== undefined) {
-      try {
-        new Intl.DateTimeFormat("en-US", { timeZone: h.tz });
-        tz = h.tz;
-      } catch {
-        errors.push(`hours.tz "${h.tz}" is not a time zone (an IANA name like "America/Denver")`);
-      }
-    }
-    hours = { days, from: h.from, to: h.to, tz };
-  }
+  const hours = d.hours === undefined ? null : checkHours(d.hours, errors);
   const lanes = [];
   for (const [i, l] of (Array.isArray(d.lanes) ? d.lanes : []).entries()) {
     if (!isObject(l) || typeof l.name !== "string" || !l.name) {
@@ -170,6 +153,30 @@ export function validateDef(raw, name) {
       done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
     },
   };
+}
+
+/**
+ * An `hours` table checked: weekdays (default Monday to Friday), a half-open
+ * "HH:MM" window and an optional IANA time zone. Errors are pushed onto
+ * `errors`; the value comes back filled in either way. A command job reads
+ * the same table, so it is checked by the same code.
+ */
+export function checkHours(raw, errors) {
+  const h = isObject(raw) ? raw : {};
+  const days = h.days ?? [1, 2, 3, 4, 5];
+  const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+  if (!Array.isArray(days) || !days.every((x) => Number.isInteger(x) && x >= 0 && x <= 6)) errors.push("hours.days must list weekdays 0 (Sunday) to 6");
+  if (!hhmm.test(h.from ?? "") || !hhmm.test(h.to ?? "")) errors.push('hours.from and hours.to must be "HH:MM"');
+  let tz = null;
+  if (h.tz !== undefined) {
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: h.tz });
+      tz = h.tz;
+    } catch {
+      errors.push(`hours.tz "${h.tz}" is not a time zone (an IANA name like "America/Denver")`);
+    }
+  }
+  return { days, from: h.from, to: h.to, tz };
 }
 
 /**
@@ -911,16 +918,21 @@ function runNotify(root, name, def, n) {
   });
 }
 
-/** Pass after pass until killed. Children outlive a pass; the process waits for none of them. */
-export async function run(root, name, { once = false } = {}) {
+/**
+ * Pass after pass until killed. Children outlive a pass; the process waits for
+ * none of them. `onPass(error, plan)` hears each pass, for a job's heartbeat.
+ */
+export async function run(root, name, { once = false, onPass } = {}) {
   for (;;) {
     const { def, errors } = loadDef(root, name);
     if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
     try {
       const p = await tick(root, name);
       process.stdout.write(`${new Date().toISOString()} ${name}: ${p.dispatch.length} dispatched, ${p.skipped.length} waiting${p.open ? "" : " (outside hours)"}\n`);
+      onPass?.(null, p);
     } catch (e) {
       process.stderr.write(`${new Date().toISOString()} ${name}: ${e.message}\n`);
+      onPass?.(e);
     }
     if (once) {
       // Stay until this pass's acts settle, so --once is a whole pass.

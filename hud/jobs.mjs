@@ -1,0 +1,342 @@
+#!/usr/bin/env node
+// hud job — one noun for anything the HUD runs on its own, one command to run
+// it, and one place that says which of them run on this machine.
+//
+//   hud job list                         every job, its kind, whether it runs here
+//   hud job run <name> [--once]          what a unit executes: runs the job by
+//                                        its kind and keeps a heartbeat
+//
+// What a job is comes from two places, and only two:
+//
+//   - A loop job is its loop file. loops/<name>.json is content and syncs with
+//     the tree, so the job's name, the unit instance and the loop's state
+//     directory are one name and cannot drift apart.
+//   - Everything else, and which jobs run HERE, is hud.local.toml: `[jobs] run`
+//     lists the jobs this machine runs, and `[jobs.<name>]` declares a job that
+//     is not a loop. That file is machine-local, never synced and never served,
+//     so two machines cannot both claim a job by sharing a config, and a
+//     command path that names something private never reaches the port.
+//
+// Kinds are a closed set. A job that is neither a loop, the remote sync nor
+// the server is a command, so a private context extends the HUD with commands
+// and config, never with a new kind in this file.
+//
+// A stanza is checked on its own, as cards are (cards/registry.mjs): one that
+// cannot run is kept with its reason, said by `list` and `status`, and every
+// other job is unaffected.
+
+import { spawn, execFile } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { checkHours, inHours, listLoops, localDay, machineId, parseDuration, run as runLoop } from "./loop.mjs";
+import { CONFIG_TOML, DEFAULT_PORT, expandHome, loadConfig, loadLocalLayers, parseToml } from "./server.mjs";
+import { writeBoard } from "./boards.mjs";
+
+const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
+export const HEARTBEAT_SCHEMA = "hud.job-heartbeat/1";
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const BOARD = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9][a-z0-9-]{0,59})$/;
+const MIN = 60_000;
+
+const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const strList = (v) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "");
+
+/**
+ * Every kind. `status: "now"` kinds run; a `"next"` kind is declared so a
+ * stanza for it is told apart from a typo. `settings` is what a stanza of the
+ * kind may say besides `kind`.
+ */
+export const KINDS = Object.freeze({
+  loop: Object.freeze({ status: "now", required: [], settings: [], runs: "hud loop run <name>: the loop file is the whole config" }),
+  sync: Object.freeze({ status: "now", required: [], settings: [], runs: "hud remote run: configured by [remote]" }),
+  serve: Object.freeze({ status: "now", required: [], settings: [], runs: "the HUD server: configured by [serve]" }),
+  command: Object.freeze({ status: "now", required: ["cmd", "every"], settings: ["cmd", "every", "hours", "board"], runs: "cmd every `every`, inside `hours`; with `board`, stdout is a hud.board/1 written through writeBoard" }),
+});
+
+/** Jobs every machine can run without declaring them; a loop of the same name wins. */
+const BUILT_IN = { remote: "sync", serve: "serve" };
+
+/**
+ * The jobs this tree and this machine declare.
+ *
+ * @returns {{jobs: Map<string, object>, run: string[], errors: string[], warnings: string[]}}
+ *   `jobs` holds a job per name, or `{name, kind?, error}` for one that cannot
+ *   run; `run` is `[jobs] run`, less names that are not jobs; `errors` repeats
+ *   every refusal, `warnings` what was read but ignored.
+ */
+export function loadJobs(root, { kinds = KINDS } = {}) {
+  const jobs = new Map();
+  const errors = [];
+  const warnings = [];
+  const loops = new Set(listLoops(root));
+  for (const name of loops) jobs.set(name, { name, kind: "loop" });
+  for (const [name, kind] of Object.entries(BUILT_IN)) if (!loops.has(name)) jobs.set(name, { name, kind });
+
+  const shared = readShared(root);
+  if (shared && "jobs" in shared) warnings.push(`[jobs] in ${CONFIG_TOML} is ignored: which jobs run is machine-local, so [jobs] goes in hud.local.toml`);
+  const table = loadLocalLayers(root)?.data?.jobs;
+  const conf = isObject(table) ? table : {};
+  if (table !== undefined && !isObject(table)) errors.push("jobs: not a table");
+
+  for (const [name, raw] of Object.entries(conf)) {
+    if (name === "run") continue;
+    const where = `jobs.${name}`;
+    if (!NAME.test(name)) {
+      errors.push(`${where}: name must be lowercase letters, digits and dashes`);
+      continue;
+    }
+    const built = checkJob(name, raw, { kinds, loops });
+    if (built.error) {
+      const line = `${where}: ${built.error}`;
+      errors.push(line);
+      jobs.set(name, { name, ...(built.kind ? { kind: built.kind } : {}), error: line });
+    } else {
+      jobs.set(name, built.job);
+    }
+  }
+
+  const run = [];
+  if (conf.run !== undefined && !(Array.isArray(conf.run) && conf.run.every((s) => typeof s === "string"))) {
+    errors.push('jobs.run: must list job names, like run = ["reviews"]');
+  }
+  for (const name of Array.isArray(conf.run) ? conf.run : []) {
+    if (typeof name !== "string") continue;
+    if (!jobs.has(name)) errors.push(`jobs.run: "${name}" is not a job (a loops/<name>.json, a [jobs.<name>], remote or serve)`);
+    else if (!run.includes(name)) run.push(name);
+  }
+  return { jobs, run, errors, warnings };
+}
+
+function readShared(root) {
+  try {
+    return parseToml(fs.readFileSync(path.join(root, CONFIG_TOML), "utf8")).data;
+  } catch {
+    return null;
+  }
+}
+
+/** One stanza into one job, or the reasons it cannot be one. */
+function checkJob(name, raw, { kinds, loops }) {
+  if (!isObject(raw)) return { error: "not a table" };
+  const kind = raw.kind;
+  if (typeof kind !== "string" || kind === "") return { error: "kind is required" };
+  if (loops.has(name) && kind !== "loop") return { error: `loops/${name}.json makes ${name} a loop job; name this one something else` };
+  const spec = kinds[kind];
+  if (!spec) return { error: `unknown kind "${kind}" (one of ${Object.keys(kinds).filter((k) => kinds[k].status === "now").join(", ")})` };
+  const problems = [];
+  for (const field of spec.required) if (raw[field] === undefined) problems.push(`${kind} needs ${field}`);
+  if (problems.length) return { kind, error: problems.join("; ") };
+  if (spec.status !== "now") return { kind, error: `kind "${kind}" is not built yet` };
+  for (const key of Object.keys(raw)) {
+    if (key === "kind" || spec.settings.includes(key)) continue;
+    if (kind === "loop" && key === "hours") problems.push(`hours: the loop owns its hours; set them in loops/${name}.json`);
+    else if (kind === "loop") problems.push(`${key}: a loop job takes no settings here; loops/${name}.json is its config`);
+    else problems.push(`${key}: a ${kind} job takes no ${key}`);
+  }
+  if (kind === "loop" && !loops.has(name)) problems.push(`no loops/${name}.json, so there is no loop to run`);
+  const job = { name, kind };
+  if (kind === "command") {
+    if (!strList(raw.cmd)) problems.push("cmd must be a command: a non-empty list of strings");
+    job.cmd = raw.cmd;
+    job.every = parseDuration(raw.every);
+    if (job.every === null) problems.push('every must look like "5m", "45s" or "2h"');
+    job.hours = raw.hours === undefined ? null : checkHours(raw.hours, problems);
+    if (raw.board !== undefined) {
+      const m = typeof raw.board === "string" ? BOARD.exec(raw.board) : null;
+      if (!m) problems.push('board must be "<project>/<name>", both lowercase with dashes');
+      else job.board = { project: m[1], name: m[2] };
+    }
+  }
+  return problems.length ? { kind, error: problems.join("; ") } : { job };
+}
+
+// ---------------------------------------------------------------- heartbeat
+
+export const heartbeatFile = (root, name) => path.join(root, ".generated", "jobs", `${name}.json`);
+
+export function readHeartbeat(root, name) {
+  try {
+    const hb = JSON.parse(fs.readFileSync(heartbeatFile(root, name), "utf8"));
+    return isObject(hb) ? hb : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Merges `patch` into the job's heartbeat. Written whole and renamed, so a reader never sees half. */
+export function beat(root, name, patch) {
+  const file = heartbeatFile(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const next = { ...(readHeartbeat(root, name) ?? {}), schema: HEARTBEAT_SCHEMA, name, ...patch, updated: new Date().toISOString() };
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+  return next;
+}
+
+// ---------------------------------------------------------------------- run
+
+const firstLine = (s) => String(s ?? "").trim().split("\n").filter(Boolean)[0] ?? null;
+const expandArg = (a) => (a.startsWith("~/") ? path.join(os.homedir(), a.slice(2)) : a);
+
+/**
+ * A child that a sync or serve job keeps going. The unit stops this process
+ * alone (KillMode=process, so a loop's acts outlive it), so the signal is
+ * passed on here: a server left running after its job stopped would hold the
+ * port against the next start.
+ */
+function defaultSpawnChild(argv, env) {
+  return new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), { env, stdio: "inherit" });
+    const pass = (sig) => () => child.kill(sig);
+    const onTerm = pass("SIGTERM");
+    const onInt = pass("SIGINT");
+    process.on("SIGTERM", onTerm);
+    process.on("SIGINT", onInt);
+    child.on("error", () => resolve(127));
+    child.on("exit", (code, signal) => {
+      process.off("SIGTERM", onTerm);
+      process.off("SIGINT", onInt);
+      resolve(code ?? (signal ? 128 : 1));
+    });
+  });
+}
+
+/** What a command job's run did: its exit, its first stderr line, and its stdout. */
+function runCommand(root, job) {
+  const [cmd, ...args] = job.cmd.map(expandArg);
+  return new Promise((resolve) => {
+    // A run may take up to one interval; the next would otherwise overlap it.
+    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, maxBuffer: 16 * 1024 * 1024, timeout: job.every }, (err, stdout, stderr) => {
+      const exit = err ? (typeof err.code === "number" ? err.code : err.killed ? 124 : 127) : 0;
+      resolve({ exit, stdout: String(stdout), error: err ? firstLine(stderr) ?? err.message : null });
+    });
+  });
+}
+
+/**
+ * One pass of a command job. With `board`, stdout must be a hud.board/1
+ * document; writeBoard validates it before it replaces anything, so a
+ * producer that prints garbage leaves the last good board standing and the
+ * heartbeat says why.
+ */
+export async function commandPass(root, job, { stdout = (s) => process.stdout.write(s) } = {}) {
+  const r = await runCommand(root, job);
+  const last = { at: new Date().toISOString(), exit: r.exit, ok: r.exit === 0, ...(r.error ? { error: r.error } : {}) };
+  if (job.board && r.exit === 0) {
+    try {
+      writeBoard(root, job.board.project, job.board.name, JSON.parse(r.stdout));
+      last.board = `${job.board.project}/${job.board.name}`;
+    } catch (e) {
+      Object.assign(last, { ok: false, error: `board not written: ${firstLine(e.message)}` });
+    }
+  } else if (r.stdout) {
+    stdout(r.stdout);
+  }
+  return last;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Runs a job by its kind until it ends (`once`: one pass), keeping its
+ * heartbeat in .generated/jobs/<name>.json: pid and machine, when it started,
+ * and its last run. The heartbeat is what `status` and the page read, so they
+ * work the same with or without a service manager.
+ *
+ * @returns {Promise<number>} the exit code the runner should end with
+ */
+export async function runJob(root, job, { once = false, stdout = (s) => process.stdout.write(s), spawnChild = defaultSpawnChild, env = process.env } = {}) {
+  const started = new Date().toISOString();
+  beat(root, job.name, { kind: job.kind, pid: process.pid, machine: machineId(), started, state: "running" });
+  const finish = (last) => beat(root, job.name, { last_run: last, runs: (readHeartbeat(root, job.name)?.runs ?? 0) + 1 });
+  try {
+    if (job.kind === "loop") {
+      await runLoop(root, job.name, {
+        once,
+        onPass: (err) => finish({ at: new Date().toISOString(), exit: err ? 1 : 0, ok: !err, ...(err ? { error: firstLine(err.message) } : {}) }),
+      });
+      return 0;
+    }
+    if (job.kind === "sync" || job.kind === "serve") {
+      const childEnv = { ...env, HUD_ROOT: root };
+      if (job.kind === "serve") childEnv.HUD_PORT = String(env.HUD_PORT || loadConfig(root).serve?.port || DEFAULT_PORT);
+      const argv = job.kind === "sync" ? [process.execPath, path.join(MACHINERY, "remote", "cli.mjs"), "run"] : [process.execPath, path.join(MACHINERY, "server.mjs")];
+      const code = await spawnChild(argv, childEnv);
+      finish({ at: new Date().toISOString(), exit: code, ok: code === 0 });
+      return code;
+    }
+    for (;;) {
+      if (inHours({ hours: job.hours })) finish(await commandPass(root, job, { stdout }));
+      else beat(root, job.name, { waiting: `outside hours since ${new Date().toISOString()}` });
+      if (once) return 0;
+      await sleep(job.every);
+    }
+  } finally {
+    beat(root, job.name, { state: "stopped", stopped: new Date().toISOString() });
+  }
+}
+
+// ---------------------------------------------------------------------- cli
+
+const USAGE = `usage: hud job list
+       hud job run <name> [--once]`;
+
+/**
+ * @param {string[]} argv
+ * @param {string} root
+ * @param {{stdout?: Function, stderr?: Function, spawnChild?: Function}} [opts]
+ */
+export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud"), opts = {}) {
+  const out = opts.stdout ?? ((s) => process.stdout.write(s));
+  const err = opts.stderr ?? ((s) => process.stderr.write(s));
+  const [verb, ...rest] = argv;
+  const flags = new Set(rest.filter((a) => a.startsWith("-")));
+  const [name] = rest.filter((a) => !a.startsWith("-"));
+  const reg = loadJobs(root);
+  const pick = () => {
+    if (!name) throw new Error(USAGE);
+    const job = reg.jobs.get(name);
+    if (!job) throw new Error(`no job ${name}: not a loops/${name}.json, a [jobs.${name}] in hud.local.toml, remote or serve`);
+    if (job.error) throw new Error(job.error);
+    return job;
+  };
+  try {
+    switch (verb) {
+      case "list": {
+        for (const w of reg.warnings) err(`hud: ${w}\n`);
+        for (const job of [...reg.jobs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
+          if (job.error) out(`${job.name.padEnd(20)} ${"INVALID".padEnd(8)} ${job.error}\n`);
+          else out(`${job.name.padEnd(20)} ${job.kind.padEnd(8)} ${reg.run.includes(job.name) ? "runs here" : "-"}\n`);
+        }
+        for (const e of reg.errors.filter((e) => !reg.jobs.has(e.split(":")[0].replace(/^jobs\./, "")))) err(`hud: ${e}\n`);
+        return 0;
+      }
+      case "run": {
+        const job = pick();
+        if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml, so this machine does not run it`);
+        return await runJob(root, job, { once: flags.has("--once"), stdout: out, spawnChild: opts.spawnChild });
+      }
+      default:
+        err(USAGE + "\n");
+        return 2;
+    }
+  } catch (e) {
+    err(`${e.message}\n`);
+    return 1;
+  }
+}
+
+const real = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) {
+  main(process.argv.slice(2)).then((code) => (process.exitCode = code));
+}

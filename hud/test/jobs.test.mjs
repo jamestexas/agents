@@ -1,0 +1,262 @@
+// hud job: what the HUD runs on its own, declared per machine in
+// hud.local.toml, run by one command, and watched from one page. The service
+// manager is injected everywhere, so nothing here calls systemctl or
+// launchctl; every tree is a temp dir.
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { CONFIG_LOCAL_TOML, CONFIG_TOML, loadConfig, loadConfigDetail, servedConfig } from "../server.mjs";
+import { KINDS, heartbeatFile, loadJobs, main, readHeartbeat, runJob } from "../jobs.mjs";
+
+const LOOP = {
+  schema: "hud.loop/1",
+  every: "20m",
+  caps: { per_day: 3, concurrent: 1, attempts: 2 },
+  discover: ["true"],
+  act: { cmd: ["true"], timeout: "5m" },
+  done: { file: "out/{id}.json" },
+};
+
+/** A temp tree with the given files; objects are written as JSON. */
+export function tree(t, files = {}) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-jobs-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [rel, body] of Object.entries(files)) {
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, typeof body === "string" ? body : JSON.stringify(body));
+  }
+  return root;
+}
+
+/** Runs main() with stdout and stderr captured. */
+export async function cli(root, argv, opts = {}) {
+  let out = "";
+  let err = "";
+  const code = await main(argv, root, { ...opts, stdout: (s) => (out += s), stderr: (s) => (err += s) });
+  return { code, out, err };
+}
+
+// ------------------------------------------------------------------ include
+
+test("include merges extra TOML files in order, with hud.local.toml last", (t) => {
+  const root = tree(t, {
+    [CONFIG_TOML]: '[serve]\nport = 4870\nhost = "127.0.0.1"\n',
+    "private/a.toml": '[cards.queue]\nkind = "cmd"\ncmd = "a"\ntitle = "from a"\n[serve]\nport = 5001\n',
+    "private/b.toml": '[cards.queue]\ntitle = "from b"\n',
+    [CONFIG_LOCAL_TOML]: 'include = ["private/a.toml", "private/b.toml"]\n[serve]\nport = 5002\n',
+  });
+  const cfg = loadConfig(root);
+  assert.equal(cfg.cards.queue.title, "from b", "a later include wins over an earlier one");
+  assert.equal(cfg.cards.queue.cmd, "a", "tables merge key by key across includes");
+  assert.equal(cfg.serve.port, 5002, "hud.local.toml is applied after its includes");
+  assert.equal(cfg.serve.host, "127.0.0.1");
+});
+
+test("include: a missing file, a nested include and a bad line are warned with the file's name; the rest still loads", (t) => {
+  const root = tree(t, {
+    "frag.toml": 'include = ["other.toml"]\n[cards.x]\nkind = "cmd"\ncmd = "x"\nnot a line\n',
+    [CONFIG_LOCAL_TOML]: 'include = ["frag.toml", "missing.toml", 7]\n',
+  });
+  const detail = loadConfigDetail(root);
+  assert.equal(detail.data.cards.x.cmd, "x");
+  const warns = detail.warns.join("\n");
+  assert.match(warns, /frag\.toml: line 5/);
+  assert.match(warns, /frag\.toml: include is read only from hud\.local\.toml/);
+  assert.match(warns, /missing\.toml.*(absent|unreadable)/);
+  assert.match(warns, /include must list file paths/);
+});
+
+test("/api/config never serves [jobs] or include, whichever file they came from", () => {
+  const cfg = { ticket_url_template: "x", jobs: { run: ["a"] }, include: ["p.toml"], backup: { push: true }, remote: { url: "gs://b" } };
+  assert.deepEqual(servedConfig(cfg), { ticket_url_template: "x" });
+  assert.deepEqual(servedConfig({ jobs: { run: [] } }), {});
+});
+
+// ----------------------------------------------------------------- registry
+
+test("a loop job is its loop file; remote and serve are always declared; nothing runs unless listed", (t) => {
+  const root = tree(t, { "loops/reviews.json": LOOP, "loops/watch.json": LOOP });
+  const { jobs, run, errors } = loadJobs(root);
+  assert.deepEqual(errors, []);
+  assert.deepEqual([...jobs.keys()].sort(), ["remote", "reviews", "serve", "watch"]);
+  assert.equal(jobs.get("reviews").kind, "loop");
+  assert.equal(jobs.get("remote").kind, "sync");
+  assert.equal(jobs.get("serve").kind, "serve");
+  assert.deepEqual(run, [], "off by default");
+});
+
+test("[jobs] run names what this machine runs; a command job is checked field by field", (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    [CONFIG_LOCAL_TOML]: [
+      "[jobs]",
+      'run = ["reviews", "queue-board", "remote"]',
+      "[jobs.queue-board]",
+      'kind = "command"',
+      'every = "5m"',
+      'cmd = ["node", "producer.mjs"]',
+      'board = "reviews/queue"',
+      "[jobs.queue-board.hours]",
+      'from = "09:00"',
+      'to = "17:00"',
+      "days = [1, 2, 3, 4, 5]",
+    ].join("\n"),
+  });
+  const { jobs, run, errors } = loadJobs(root);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(run, ["reviews", "queue-board", "remote"]);
+  const q = jobs.get("queue-board");
+  assert.equal(q.kind, "command");
+  assert.equal(q.every, 5 * 60_000);
+  assert.deepEqual(q.cmd, ["node", "producer.mjs"]);
+  assert.deepEqual(q.board, { project: "reviews", name: "queue" });
+  assert.deepEqual(q.hours, { days: [1, 2, 3, 4, 5], from: "09:00", to: "17:00", tz: null });
+});
+
+test("a bad stanza is refused with its reason and the others keep their place", (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    [CONFIG_LOCAL_TOML]: [
+      "[jobs]",
+      'run = ["good", "bad-every", "typo", "nope"]',
+      "[jobs.good]",
+      'kind = "command"',
+      'every = "1h"',
+      'cmd = ["true"]',
+      "[jobs.bad-every]",
+      'kind = "command"',
+      'every = "soon"',
+      'cmd = ["true"]',
+      'board = "Not A Slug"',
+      "[jobs.typo]",
+      'kind = "comand"',
+      "[jobs.reviews]",
+      'kind = "loop"',
+      "[jobs.reviews.hours]",
+      'from = "09:00"',
+      'to = "17:00"',
+      "[jobs.Bad_Name]",
+      'kind = "command"',
+    ].join("\n"),
+  });
+  const { jobs, errors } = loadJobs(root);
+  assert.equal(jobs.get("good").kind, "command");
+  assert.match(jobs.get("bad-every").error, /every must look like "5m"/);
+  assert.match(jobs.get("bad-every").error, /board must be "<project>\/<name>"/);
+  assert.match(jobs.get("typo").error, /unknown kind "comand"/);
+  assert.match(jobs.get("reviews").error, /hours.*the loop owns its hours/);
+  assert.ok(errors.some((e) => /jobs\.Bad_Name: name must be/.test(e)));
+  assert.ok(errors.some((e) => /jobs\.run: "nope" is not a job/.test(e)));
+});
+
+test("a kind declared but not built yet is told apart from a typo", (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs.later]\nkind = "future"\n' });
+  const kinds = { ...KINDS, future: { status: "next", required: [] } };
+  const { jobs } = loadJobs(root, { kinds });
+  assert.match(jobs.get("later").error, /kind "future" is not built yet/);
+  for (const k of ["loop", "sync", "serve", "command"]) assert.equal(KINDS[k].status, "now", k);
+});
+
+test("a loop stanza needs its loop file; a command stanza cannot take a loop's name", (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    [CONFIG_LOCAL_TOML]: '[jobs.ghost]\nkind = "loop"\n[jobs.reviews]\nkind = "command"\nevery = "5m"\ncmd = ["true"]\n',
+  });
+  const { jobs } = loadJobs(root);
+  assert.match(jobs.get("ghost").error, /no loops\/ghost\.json/);
+  assert.match(jobs.get("reviews").error, /loops\/reviews\.json makes reviews a loop job/);
+});
+
+test("[jobs] from an include counts like the local file's", (t) => {
+  const root = tree(t, {
+    "private/jobs.toml": '[jobs.board]\nkind = "command"\nevery = "5m"\ncmd = ["true"]\n',
+    [CONFIG_LOCAL_TOML]: 'include = ["private/jobs.toml"]\n[jobs]\nrun = ["board"]\n',
+  });
+  const { jobs, run } = loadJobs(root);
+  assert.equal(jobs.get("board").kind, "command");
+  assert.deepEqual(run, ["board"]);
+});
+
+test("[jobs] in hud.toml is ignored and said: which jobs run is machine-local", (t) => {
+  const root = tree(t, { [CONFIG_TOML]: '[jobs]\nrun = ["remote"]\n' });
+  const { run, warnings } = loadJobs(root);
+  assert.deepEqual(run, []);
+  assert.ok(warnings.some((w) => /\[jobs\] in hud\.toml is ignored/.test(w)));
+});
+
+// ---------------------------------------------------------------- list, run
+
+test("hud job list says each job's kind, whether it runs here, and why a stanza was refused", async (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["reviews"]\n[jobs.typo]\nkind = "comand"\n',
+  });
+  const { code, out } = await cli(root, ["list"]);
+  assert.equal(code, 0);
+  assert.match(out, /^reviews\s+loop\s+runs here/m);
+  assert.match(out, /^remote\s+sync\s+-/m);
+  assert.match(out, /^typo\s+INVALID\s+.*unknown kind "comand"/m);
+});
+
+test("hud job run refuses a job this machine does not list, and an unknown or invalid one", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs.x]\nkind = "command"\nevery = "5m"\ncmd = ["true"]\n[jobs.bad]\nkind = "comand"\n' });
+  assert.match((await cli(root, ["run", "x", "--once"])).err, /x is not in \[jobs\] run in hud\.local\.toml/);
+  assert.match((await cli(root, ["run", "nope", "--once"])).err, /no job nope/);
+  assert.match((await cli(root, ["run", "bad", "--once"])).err, /unknown kind/);
+});
+
+test("a command job runs its command and writes a heartbeat: pid, started, last run and exit code", async (t) => {
+  const root = tree(t, {
+    [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["hello"]\n[jobs.hello]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "console.log(process.env.HUD_ROOT ? \'ok\' : \'no root\')"]\n',
+  });
+  const { jobs } = loadJobs(root);
+  const out = [];
+  await runJob(root, jobs.get("hello"), { once: true, stdout: (s) => out.push(s) });
+  const hb = readHeartbeat(root, "hello");
+  assert.equal(hb.name, "hello");
+  assert.equal(hb.kind, "command");
+  assert.equal(hb.pid, process.pid);
+  assert.ok(Date.parse(hb.started));
+  assert.equal(hb.last_run.exit, 0);
+  assert.ok(Date.parse(hb.last_run.at));
+  assert.match(out.join(""), /ok/);
+  assert.equal(heartbeatFile(root, "hello"), path.join(root, ".generated", "jobs", "hello.json"));
+});
+
+test("a failing command is recorded with its exit code and the first line of stderr", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["fail"]\n[jobs.fail]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "console.error(\'went wrong\'); process.exit(4)"]\n' });
+  const { jobs } = loadJobs(root);
+  await runJob(root, jobs.get("fail"), { once: true, stdout: () => {} });
+  const hb = readHeartbeat(root, "fail");
+  assert.equal(hb.last_run.exit, 4);
+  assert.equal(hb.last_run.error, "went wrong");
+});
+
+test("a loop job runs its loop pass by pass, and the heartbeat records each pass", async (t) => {
+  const root = tree(t, { "loops/reviews.json": LOOP, [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["reviews"]\n' });
+  const { jobs } = loadJobs(root);
+  await runJob(root, jobs.get("reviews"), { once: true, stdout: () => {} });
+  const hb = readHeartbeat(root, "reviews");
+  assert.equal(hb.kind, "loop");
+  assert.equal(hb.last_run.exit, 0);
+  assert.ok(fs.existsSync(path.join(root, "loops", "reviews", "state.json")), "the pass ran");
+});
+
+test("sync and serve jobs run their child and record its exit", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["remote", "serve"]\n' });
+  const { jobs } = loadJobs(root);
+  const seen = [];
+  const spawnChild = async (argv, env) => (seen.push([argv.slice(1).join(" "), env.HUD_ROOT, env.HUD_PORT]), 3);
+  await runJob(root, jobs.get("remote"), { once: true, spawnChild, stdout: () => {} });
+  await runJob(root, jobs.get("serve"), { once: true, spawnChild, stdout: () => {} });
+  assert.match(seen[0][0], /remote\/cli\.mjs run$/);
+  assert.equal(seen[0][1], root);
+  assert.match(seen[1][0], /server\.mjs$/);
+  assert.equal(seen[1][2], "4870", "the server's port comes from [serve], else the default");
+  assert.equal(readHeartbeat(root, "remote").last_run.exit, 3);
+});
