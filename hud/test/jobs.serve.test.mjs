@@ -30,7 +30,8 @@ async function setup(t) {
   const port = await freePort();
   const log = path.join(root, "jobs-calls.log");
   const fake = path.join(root, "fake-jobs.mjs");
-  fs.writeFileSync(fake, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");\nprocess.exit(process.argv[2] === "serves" ? 0 : 0);\n`);
+  // The fake refuses a start the way the job layer does with the port held.
+  fs.writeFileSync(fake, `import fs from "node:fs";\nfs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");\nif (process.argv[2] === "start") { process.stderr.write("not starting serve: port held by pid 1\\n"); process.exit(1); }\n`);
   // The old way: a backgrounded server this checkout started.
   const old = spawn(process.execPath, [path.join(MACHINERY, "server.mjs")], { env: { ...process.env, HUD_ROOT: root, HUD_PORT: String(port) }, stdio: "ignore" });
   t.after(() => {
@@ -50,14 +51,13 @@ async function setup(t) {
   return { old, env, calls };
 }
 
-test("hud start refuses to hand off to the serve job while an old server holds the port, and names its pid", { skip }, async (t) => {
-  const { old, env, calls } = await setup(t);
+test("hud start goes through the job layer's refusal and never reports serving from the old server", { skip }, async (t) => {
+  const { env, calls } = await setup(t);
   const r = await run(["start"], env);
   assert.equal(r.code, 1, r.stdout + r.stderr);
-  assert.match(r.stderr, new RegExp(`held by pid ${old.pid}`));
-  assert.match(r.stderr, /hud stop/);
+  assert.match(r.stderr, /not starting serve: port held/);
   assert.doesNotMatch(r.stdout, /serving/);
-  assert.deepEqual(calls(), ["serves"], "the job was not started");
+  assert.deepEqual(calls(), ["serves", "start serve"]);
 });
 
 test("hud stop stops the serve job and the old backgrounded server too", { skip }, async (t) => {

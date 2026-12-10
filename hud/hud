@@ -476,38 +476,11 @@ serve_is_job() {
     HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" serves
 }
 
-# Whether the server holding the port is the serve job's: its parent is the
-# runner whose pid the job's heartbeat records.
-serve_job_holds() {
-    local holder="$1" runner parent
-    runner="$(node -e 'try { process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).pid ?? "")) } catch {}' \
-        "$HUD_ROOT_R/.generated/jobs/serve.json" 2>/dev/null || true)"
-    parent="$(ps -o ppid= -p "$holder" 2>/dev/null | tr -d ' ' || true)"
-    [[ -n "$runner" && "$parent" == "$runner" ]]
-}
-
 cmd_start() {
     load_config
     if serve_is_job; then
-        # The port is checked before the job starts, as below: a server
-        # started the old way still answering would make "serving" true of
-        # the wrong process while the job's own server failed to bind.
-        local held
-        held="$(port_holder)"
-        if [[ -n "$held" ]]; then
-            if serve_job_holds "$held"; then
-                printf 'already serving %s (pid %s, the serve job)\n' "$URL" "$held"
-                return 0
-            fi
-            printf 'hud: port %s is held by pid %s, which the serve job did not start:\n\n' "$PORT" "$held" >&2
-            ps -o pid=,command= -p "$held" >&2 || true
-            if is_hud_server "$held"; then
-                printf "\nIt is a HUD server started the old way: 'hud stop' stops it, then 'hud start' starts the job.\n" >&2
-            else
-                printf '\nStop it yourself, or pick another port (HUD_PORT=... or [serve] port).\n' >&2
-            fi
-            exit 1
-        fi
+        # The job layer refuses a port held by anything but the job's own
+        # server, naming the pid, so every way of starting serve is checked.
         HUD_ROOT="$HUD_ROOT_R" node "$JOBS_JS" start serve || exit 1
         if wait_healthy; then printf 'serving %s\n' "$URL"; return 0; fi
         printf 'hud: the serve job started, but %s did not answer within 20s; see hud job logs serve\n' "$URL" >&2

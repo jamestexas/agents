@@ -211,3 +211,40 @@ test("an old unit stopped but still enabled refuses the start: it comes back at 
   const off = systemd(t, { "systemctl --user is-enabled hud-loop@reviews.service": { stdout: "disabled\n", status: 1 }, "systemctl --user is-active": { stdout: "inactive\n", status: 3 } });
   assert.equal((await cli(root, ["start", "reviews"], { manager: off.manager })).code, 0, "a disabled, stopped old unit does not refuse");
 });
+
+// ------------------------------------------- serve and the port
+
+import net from "node:net";
+
+async function holdPort(t) {
+  const s = net.createServer();
+  await new Promise((r) => s.listen(0, "127.0.0.1", r));
+  t.after(() => s.close());
+  return s.address().port;
+}
+
+test("hud job start and restart serve refuse while something else holds the port, and name its pid", async (t) => {
+  const port = await holdPort(t);
+  const root = tree(t, { "hud.toml": `[serve]\nport = ${port}\n`, "hud.local.toml": '[jobs]\nrun = ["serve"]\n' });
+  const s = systemd(t);
+  for (const verb of ["start", "restart"]) {
+    const r = await cli(root, [verb, "serve"], { manager: s.manager });
+    assert.equal(r.code, 1, verb);
+    assert.match(r.err, new RegExp(`port ${port} is held by pid ${process.pid}`), verb);
+    assert.match(r.err, /which the serve job did not start/);
+  }
+  assert.equal(s.calls.filter((c) => / (enable --now|restart) hud-job@/.test(c)).length, 0);
+});
+
+test("the serve job's own server holding the port is not a refusal: restarting it is what restart is for", async (t) => {
+  const port = await holdPort(t);
+  // This process holds the port; its parent stands for the job's runner.
+  const root = tree(t, {
+    "hud.toml": `[serve]\nport = ${port}\n`,
+    "hud.local.toml": '[jobs]\nrun = ["serve"]\n',
+    ".generated/jobs/serve.json": { name: "serve", kind: "serve", state: "running", pid: process.ppid },
+  });
+  const s = systemd(t);
+  const r = await cli(root, ["restart", "serve"], { manager: s.manager });
+  assert.equal(r.code, 0, r.err);
+});

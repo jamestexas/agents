@@ -66,7 +66,7 @@ with a new kind.
 | `loop` | `hud loop run <name>`, pass by pass | none here: the loop file is its config. A `[jobs.<name>]` for a loop may say only `kind = "loop"`; `hours` is refused because the loop owns its hours |
 | `sync` | `hud remote run` | none beyond `[remote]` |
 | `serve` | the HUD server | none beyond `[serve]` |
-| `command` | `cmd` every `every`, inside optional `hours` | `cmd` (argv, no shell, `~/` expanded, run from the tree with `HUD_ROOT` set), `every`, `hours` (as a loop's), `board` |
+| `command` | `cmd` every `every`, inside optional `hours` | `cmd` (argv, no shell, `~/` expanded, run from the tree with `HUD_ROOT` set), `every` (under 24 days: a longer wait overflows the timer), `hours` (as a loop's), `board`, `stop_grace` (default `10s`) |
 
 With `board = "<project>/<name>"`, a command's stdout must be a
 [hud.board/1](BOARDS.md) document. It is written through the same
@@ -129,7 +129,9 @@ else a runner started goes with it. A sync or serve runner passes the stop on
 to its child, so a server does not outlive its job and hold the port against
 the next start. A command job runs its command in its own process group and
 stops the whole group, so a restart never runs a fresh pass beside the last
-one's leftovers.
+one's leftovers: SIGTERM first, then SIGKILL after the job's `stop_grace`, on
+a stop and on a run that outlasts its `every` alike, so a command that ignores
+TERM cannot outlive its runner.
 
 ### What start and restart refuse
 
@@ -161,10 +163,12 @@ be a way round it.
 
 With `serve` in `[jobs] run` on a machine without launchd, `hud start` and
 `hud stop` are `hud job start|stop serve`, so one unit owns the server and the
-two verbs cannot start a second copy beside it. If a server started the old
-way still holds the port, `hud start` refuses and names its pid rather than
-report "serving" from the old process while the job's server fails to bind;
-`hud stop` stops the job and that old server both. On
+two verbs cannot start a second copy beside it. If anything but the job's own
+server holds the port (a server started the old way, say), starting `serve`
+is refused with the holder's pid, by `hud start`, `hud job start` and `hud
+job restart` alike, rather than report "serving" from the old process while
+the job's server fails to bind; `hud stop` stops the job and that old server
+both. On
 macOS the server keeps its launchd agent; a tree that does not list `serve`
 keeps the backgrounded `node server.mjs`.
 

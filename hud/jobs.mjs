@@ -25,7 +25,8 @@
 // cannot run is kept with its reason, said by `list` and `status`, and every
 // other job is unaffected.
 
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import net from "node:net";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -44,6 +45,13 @@ export const HEARTBEAT_SCHEMA = "hud.job-heartbeat/1";
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const BOARD = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9][a-z0-9-]{0,59})$/;
 const MIN = 60_000;
+/** The longest a Node timer can wait; past it, setTimeout fires after 1ms. */
+const MAX_TIMER = 2 ** 31 - 1;
+/** How long a stopped command has after SIGTERM before its group gets SIGKILL. */
+export const STOP_GRACE = 10_000;
+
+/** A duration for a message: whole seconds under a minute, else minutes. */
+const fmtDuration = (ms) => (ms < MIN ? `${Math.round(ms / 1000)}s` : `${Math.round(ms / MIN)}m`);
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const strList = (v) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof s === "string" && s !== "");
@@ -57,7 +65,7 @@ export const KINDS = Object.freeze({
   loop: Object.freeze({ status: "now", required: [], settings: [], runs: "hud loop run <name>: the loop file is the whole config" }),
   sync: Object.freeze({ status: "now", required: [], settings: [], runs: "hud remote run: configured by [remote]" }),
   serve: Object.freeze({ status: "now", required: [], settings: [], runs: "the HUD server: configured by [serve]" }),
-  command: Object.freeze({ status: "now", required: ["cmd", "every"], settings: ["cmd", "every", "hours", "board"], runs: "cmd every `every`, inside `hours`; with `board`, stdout is a hud.board/1 written through writeBoard" }),
+  command: Object.freeze({ status: "now", required: ["cmd", "every"], settings: ["cmd", "every", "hours", "board", "stop_grace"], runs: "cmd every `every`, inside `hours`; with `board`, stdout is a hud.board/1 written through writeBoard" }),
 });
 
 /** Jobs every machine can run without declaring them; a loop of the same name wins. */
@@ -147,6 +155,10 @@ function checkJob(name, raw, { kinds, loops }) {
     job.cmd = raw.cmd;
     job.every = parseDuration(raw.every);
     if (job.every === null) problems.push('every must look like "5m", "45s" or "2h"');
+    else if (job.every > MAX_TIMER) problems.push("every must be under 24 days: a longer wait overflows the timer and would run at once");
+    job.stop_grace = raw.stop_grace === undefined ? STOP_GRACE : parseDuration(raw.stop_grace);
+    if (job.stop_grace === null) problems.push('stop_grace must look like "10s" or "1m"');
+    else if (job.stop_grace > MAX_TIMER) problems.push("stop_grace must be under 24 days");
     job.hours = raw.hours === undefined ? null : checkHours(raw.hours, problems);
     if (raw.board !== undefined) {
       const m = typeof raw.board === "string" ? BOARD.exec(raw.board) : null;
@@ -215,7 +227,7 @@ function defaultSpawnChild(argv, env) {
  * and a command line can name something private, which is why [jobs] is not
  * served either. What the command printed goes to the job's log instead.
  */
-export const SAFE_ERROR = /^([\w.+-]+: (exit \d+|killed by SIG[A-Z0-9]+|not found|could not start|timed out after \d+m)|board not written: [a-z0-9 ./-]+|pass failed; see hud job logs [a-z0-9-]+)$/;
+export const SAFE_ERROR = /^([\w.+-]+: (exit \d+|killed by SIG[A-Z0-9]+|not found|could not start|timed out after \d+[sm])|board not written: [a-z0-9 ./-]+|pass failed; see hud job logs [a-z0-9-]+)$/;
 
 const MAX_OUT = 16 * 1024 * 1024;
 
@@ -235,12 +247,22 @@ function runCommand(root, job, { stderr, onChild }) {
     let timedOut = false;
     let failed = null;
     const child = spawn(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    const killGroup = (sig) => {
+    let closed = false;
+    let escalation = null;
+    const signalGroup = (sig) => {
       try {
         process.kill(-child.pid, sig);
       } catch {
         /* already gone */
       }
+    };
+    // SIGTERM first; a command that ignores it gets SIGKILL after the job's
+    // grace, so a stop or a timeout always ends it: under KillMode=process
+    // nothing else would.
+    const killGroup = (sig) => {
+      signalGroup(sig);
+      if (sig === "SIGKILL" || escalation) return;
+      escalation = setTimeout(() => closed || signalGroup("SIGKILL"), job.stop_grace ?? STOP_GRACE);
     };
     onChild(killGroup);
     child.stdout.on("data", (d) => {
@@ -254,13 +276,15 @@ function runCommand(root, job, { stderr, onChild }) {
     }, job.every);
     child.on("error", (e) => (failed = e));
     child.on("close", (code, signal) => {
+      closed = true;
       clearTimeout(timer);
+      clearTimeout(escalation);
       onChild(null);
       if (failed) {
         const missing = failed.code === "ENOENT";
         return resolve({ exit: missing ? 127 : 126, signal: null, stdout: "", error: `${name}: ${missing ? "not found" : "could not start"}` });
       }
-      if (timedOut) return resolve({ exit: null, signal: signal ?? "SIGTERM", stdout: out, error: `${name}: timed out after ${Math.round(job.every / MIN)}m` });
+      if (timedOut) return resolve({ exit: null, signal: signal ?? "SIGTERM", stdout: out, error: `${name}: timed out after ${fmtDuration(job.every)}` });
       if (signal) return resolve({ exit: null, signal, stdout: out, error: `${name}: killed by ${signal}` });
       resolve({ exit: code, signal: null, stdout: out, error: code ? `${name}: exit ${code}` : null });
     });
@@ -385,7 +409,7 @@ const USAGE = `usage: hud job list
  *     loop ticking within its `every`. Loop state lives in the synced tree, so
  *     two hosts running one loop would write one state file.
  */
-export async function startRefusal(root, job, manager, { now = Date.now() } = {}) {
+export async function startRefusal(root, job, manager, { now = Date.now(), env = process.env } = {}) {
   const old = await manager.legacy(job);
   if (old.length) {
     return old.map((o) => `${o.unit} is ${o.state} and runs the same work as job ${job.name}: stop it first (${o.fix}), then hud job start ${job.name}`).join("\n");
@@ -400,7 +424,59 @@ export async function startRefusal(root, job, manager, { now = Date.now() } = {}
       }
     }
   }
+  if (job.kind === "serve") {
+    const why = await servePortRefusal(root, env);
+    if (why) return why;
+  }
   return manager.needs();
+}
+
+/** Whether something listens on 127.0.0.1:port, by trying to listen there. */
+function portInUse(port) {
+  return new Promise((resolve) => {
+    const s = net.createServer();
+    s.once("error", (e) => resolve(e.code === "EADDRINUSE"));
+    s.listen(port, "127.0.0.1", () => s.close(() => resolve(false)));
+  });
+}
+
+/**
+ * The pid listening on a port, or null. `ss` first where there is one: a
+ * busybox `lsof` ignores its flags and lists every open file, so only a bare
+ * pid line from `lsof` is taken.
+ */
+export function portHolder(port) {
+  const ss = spawnSync("ss", ["-Hltnp", `sport = :${port}`], { encoding: "utf8" });
+  if (ss.status === 0) {
+    const m = /pid=(\d+)/.exec(ss.stdout);
+    return m ? Number(m[1]) : null;
+  }
+  const lsof = spawnSync("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-t"], { encoding: "utf8" });
+  const line = String(lsof.stdout ?? "").split("\n").find((l) => /^\d+$/.test(l));
+  return line ? Number(line) : null;
+}
+
+const psField = (pid, field) => String(spawnSync("ps", ["-o", `${field}=`, "-p", String(pid)], { encoding: "utf8" }).stdout ?? "").trim();
+
+/**
+ * Why the serve job must not start: its port is held by something it did not
+ * start. Checked here, not in `hud start`, so every way of starting serve
+ * (hud start, hud job start, hud job restart) gets it. Without it, a server
+ * started the old way still answering would make the HUD look served while
+ * the job's own server failed to bind and retried every minute. The job's
+ * own server, whose parent is the runner its heartbeat names, is not a
+ * refusal: restarting it is what restart is for.
+ */
+async function servePortRefusal(root, env) {
+  const port = Number(env.HUD_PORT || loadConfig(root).serve?.port || DEFAULT_PORT);
+  if (!(await portInUse(port))) return null;
+  const pid = portHolder(port);
+  const runner = readHeartbeat(root, "serve")?.pid;
+  if (pid && runner && Number(psField(pid, "ppid")) === runner) return null;
+  if (!pid) return `port ${port} is held by a process this machine would not name: stop it, or pick another port ([serve] port or HUD_PORT)`;
+  const command = psField(pid, "command");
+  const old = command.includes(path.join(MACHINERY, "server.mjs"));
+  return `port ${port} is held by pid ${pid} (${command || "unknown command"}), which the serve job did not start: ${old ? "it is a HUD server started the old way, which hud stop stops" : "stop it, or pick another port ([serve] port or HUD_PORT)"}`;
 }
 
 const realRoot = (root) => {
@@ -458,7 +534,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
         // restart is checked like start: systemctl restart starts a stopped
         // unit, so it is the natural retry after a refused start.
-        const why = await startRefusal(root, job, manager, { now: opts.now });
+        const why = await startRefusal(root, job, manager, { now: opts.now, env: opts.env ?? process.env });
         if (why) throw new Error(`not ${verb === "start" ? "starting" : "restarting"} ${job.name}: ${why}`);
         const env = opts.env ?? process.env;
         const step = async (what, p) => {

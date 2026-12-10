@@ -322,7 +322,6 @@ test("hud start and stop go through the serve job where it is safe, and keep the
     assert.match(body, /serve_is_job/, `${verb} asks first`);
     assert.match(body, new RegExp(`"\\$JOBS_JS" ${verb} serve`), `${verb} delegates to hud job ${verb} serve`);
   }
-  assert.match(start, /port_holder[\s\S]*"\$JOBS_JS" start serve/, "start checks the port before it hands off");
   assert.match(hud, /JOBS_JS="\$\{HUD_JOBS_JS:-\$MACHINERY_DIR\/jobs\.mjs\}"/);
   assert.match(hud, /serve_is_job\(\) \{[\s\S]*have_launchd && return 1[\s\S]*"\$JOBS_JS" serves/);
 });
@@ -387,4 +386,49 @@ test("a command killed by a signal is recorded as that signal; 127 is kept for a
   const m = readHeartbeat(missing.root, "missing").last_run;
   assert.equal(m.exit, 127);
   assert.equal(m.error, "tool: not found");
+});
+
+// ------------------------------------------- a command that ignores TERM
+
+const TRAPS_TERM = ["sh", "-c", "trap '' TERM; echo $$ > child.pid; while :; do sleep 0.1; done"];
+
+test("stop_grace and every are checked: durations, and nothing a timer cannot wait", (t) => {
+  const root = tree(t, {
+    [CONFIG_LOCAL_TOML]: '[jobs.a]\nkind = "command"\nevery = "30d"\ncmd = ["true"]\n[jobs.b]\nkind = "command"\nevery = "5m"\nstop_grace = "soon"\ncmd = ["true"]\n[jobs.c]\nkind = "command"\nevery = "24d"\nstop_grace = "2s"\ncmd = ["true"]\n',
+  });
+  const { jobs } = loadJobs(root);
+  assert.match(jobs.get("a").error, /every must be under 24 days/);
+  assert.match(jobs.get("b").error, /stop_grace must look like "10s"/);
+  assert.equal(jobs.get("c").every, 24 * 24 * 60 * 60_000);
+  assert.equal(jobs.get("c").stop_grace, 2000);
+  assert.equal(loadJobs(tree(t, { [CONFIG_LOCAL_TOML]: '[jobs.d]\nkind = "command"\nevery = "5m"\ncmd = ["true"]\n' })).jobs.get("d").stop_grace, 10_000, "10s unless the job says");
+});
+
+test("a stop that the command ignores is followed by SIGKILL after stop_grace, so nothing outlives the runner", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: `[jobs]\nrun = ["stubborn"]\n[jobs.stubborn]\nkind = "command"\nevery = "5m"\nstop_grace = "1s"\ncmd = ${JSON.stringify(TRAPS_TERM)}\n` });
+  const job = loadJobs(root).jobs.get("stubborn");
+  const signals = new EventEmitter();
+  const done = runJob(root, job, { stdout: () => {}, stderr: () => {}, signals });
+  const pidFile = path.join(root, "child.pid");
+  await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, "utf8").trim());
+  const sh = Number(fs.readFileSync(pidFile, "utf8"));
+  const t0 = Date.now();
+  signals.emit("SIGTERM");
+  assert.equal(await done, 143);
+  assert.ok(Date.now() - t0 >= 900, "TERM first, and a grace to act on it");
+  await until(() => !aliveNow(sh), 3000);
+  const last = readHeartbeat(root, "stubborn").last_run;
+  assert.equal(last.signal, "SIGKILL");
+  assert.equal(last.error, "sh: killed by SIGKILL");
+});
+
+test("a run past its every that ignores TERM is killed after stop_grace too", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: `[jobs]\nrun = ["slowpoke"]\n[jobs.slowpoke]\nkind = "command"\nevery = "1s"\nstop_grace = "1s"\ncmd = ${JSON.stringify(TRAPS_TERM)}\n` });
+  const job = loadJobs(root).jobs.get("slowpoke");
+  await runJob(root, job, { once: true, stdout: () => {}, stderr: () => {} });
+  const sh = Number(fs.readFileSync(path.join(root, "child.pid"), "utf8"));
+  await until(() => !aliveNow(sh), 3000);
+  const last = readHeartbeat(root, "slowpoke").last_run;
+  assert.equal(last.signal, "SIGKILL");
+  assert.equal(last.error, "sh: timed out after 1s");
 });
