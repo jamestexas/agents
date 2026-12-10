@@ -260,3 +260,64 @@ test("sync and serve jobs run their child and record its exit", async (t) => {
   assert.equal(seen[1][2], "4870", "the server's port comes from [serve], else the default");
   assert.equal(readHeartbeat(root, "remote").last_run.exit, 3);
 });
+
+// ------------------------------------------------------------ command, serve
+
+const BOARD_DOC = { schema: "hud.board/1", title: "Queue", generated: "2026-01-02T03:04:05Z", sources: [], columns: [], rows: [{ id: "a", label: "A" }], edges: [] };
+
+test("a board job writes its stdout through writeBoard, and an invalid document never replaces the last good board", async (t) => {
+  const root = tree(t, {
+    "producer.json": BOARD_DOC,
+    [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["queue"]\n[jobs.queue]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "process.stdout.write(require(\'fs\').readFileSync(\'producer.json\', \'utf8\'))"]\nboard = "reviews/queue"\n',
+  });
+  const { jobs } = loadJobs(root);
+  await runJob(root, jobs.get("queue"), { once: true, stdout: () => {} });
+  const file = path.join(root, "projects", "reviews", "boards", "queue.json");
+  const good = fs.readFileSync(file, "utf8");
+  assert.equal(JSON.parse(good).title, "Queue");
+  assert.equal(readHeartbeat(root, "queue").last_run.board, "reviews/queue");
+
+  fs.writeFileSync(path.join(root, "producer.json"), JSON.stringify({ ...BOARD_DOC, schema: "nope" }));
+  await runJob(root, jobs.get("queue"), { once: true, stdout: () => {} });
+  assert.equal(fs.readFileSync(file, "utf8"), good, "the last good board stands");
+  const hb = readHeartbeat(root, "queue");
+  assert.equal(hb.last_run.ok, false);
+  assert.match(hb.last_run.error, /board not written/);
+
+  fs.writeFileSync(path.join(root, "producer.json"), "not json");
+  await runJob(root, jobs.get("queue"), { once: true, stdout: () => {} });
+  assert.equal(fs.readFileSync(file, "utf8"), good);
+  assert.match(readHeartbeat(root, "queue").last_run.error, /board not written/);
+});
+
+test("a command job outside its hours does not run, and its heartbeat says it is waiting", async (t) => {
+  const marker = "ran.txt";
+  const root = tree(t, {
+    [CONFIG_LOCAL_TOML]: `[jobs]\nrun = ["night"]\n[jobs.night]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "require('fs').writeFileSync('${marker}', 'x')"]\n[jobs.night.hours]\nfrom = "00:00"\nto = "00:01"\ndays = [0]\n`,
+  });
+  const { jobs } = loadJobs(root);
+  const job = jobs.get("night");
+  // A Wednesday at noon is outside Sunday 00:00-00:01.
+  await runJob(root, job, { once: true, stdout: () => {}, now: () => new Date(2026, 5, 17, 12, 0) });
+  assert.equal(fs.existsSync(path.join(root, marker)), false);
+  assert.match(readHeartbeat(root, "night").waiting, /outside hours/);
+});
+
+test("hud job serves answers whether hud start should go through the serve job: only when serve runs here and systemd manages jobs", async (t) => {
+  const listed = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["serve"]\n' });
+  const unlisted = tree(t, {});
+  assert.equal((await cli(listed, ["serves"], { platform: "linux" })).code, 0);
+  assert.equal((await cli(listed, ["serves"], { platform: "darwin" })).code, 1, "macOS keeps the server's own launchd agent");
+  assert.equal((await cli(unlisted, ["serves"], { platform: "linux" })).code, 1);
+});
+
+test("hud start and stop go through the serve job where it is safe, and keep their old paths otherwise", () => {
+  const hud = fs.readFileSync(path.join(path.dirname(new URL(import.meta.url).pathname), "..", "hud"), "utf8");
+  const start = hud.slice(hud.indexOf("cmd_start() {"), hud.indexOf("cmd_stop() {"));
+  const stop = hud.slice(hud.indexOf("cmd_stop() {"), hud.indexOf("cmd_restart() {"));
+  for (const [body, verb] of [[start, "start"], [stop, "stop"]]) {
+    assert.match(body, /serve_is_job/, `${verb} asks first`);
+    assert.match(body, new RegExp(`jobs\\.mjs" ${verb} serve`), `${verb} delegates to hud job ${verb} serve`);
+  }
+  assert.match(hud, /serve_is_job\(\) \{[\s\S]*have_launchd && return 1[\s\S]*jobs\.mjs" serves/);
+});

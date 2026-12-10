@@ -253,10 +253,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  *
  * @returns {Promise<number>} the exit code the runner should end with
  */
-export async function runJob(root, job, { once = false, stdout = (s) => process.stdout.write(s), spawnChild = defaultSpawnChild, env = process.env } = {}) {
+export async function runJob(root, job, { once = false, stdout = (s) => process.stdout.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date() } = {}) {
   const started = new Date().toISOString();
   beat(root, job.name, { kind: job.kind, pid: process.pid, machine: machineId(), started, state: "running" });
-  const finish = (last) => beat(root, job.name, { last_run: last, runs: (readHeartbeat(root, job.name)?.runs ?? 0) + 1 });
+  const finish = (last) => beat(root, job.name, { last_run: last, waiting: null, runs: (readHeartbeat(root, job.name)?.runs ?? 0) + 1 });
   try {
     if (job.kind === "loop") {
       await runLoop(root, job.name, {
@@ -274,8 +274,8 @@ export async function runJob(root, job, { once = false, stdout = (s) => process.
       return code;
     }
     for (;;) {
-      if (inHours({ hours: job.hours })) finish(await commandPass(root, job, { stdout }));
-      else beat(root, job.name, { waiting: `outside hours since ${new Date().toISOString()}` });
+      if (inHours({ hours: job.hours }, now())) finish(await commandPass(root, job, { stdout }));
+      else beat(root, job.name, { waiting: `outside hours at ${now().toISOString()}` });
       if (once) return 0;
       await sleep(job.every);
     }
@@ -364,6 +364,11 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml, so this machine does not run it`);
         return await runJob(root, job, { once: flags.has("--once"), stdout: out, spawnChild: opts.spawnChild });
       }
+      // Whether `hud start` / `hud stop` should go through the serve job: only
+      // when this machine lists serve and jobs run under systemd. On macOS the
+      // server keeps its own launchd agent (install.sh), which works today.
+      case "serves":
+        return reg.run.includes("serve") && (opts.platform ?? process.platform) !== "darwin" ? 0 : 1;
       case "start":
       case "restart": {
         const job = pick();

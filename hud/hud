@@ -446,8 +446,25 @@ wait_healthy() {
 
 # ---------------------------------------------------------------- commands
 
+# Whether the server is a job on this machine: `serve` listed in [jobs] run in
+# hud.local.toml, and no launchd. Then `hud start` and `hud stop` are `hud job
+# start|stop serve`, so one unit owns the server and the two verbs cannot start
+# a second copy beside it. On macOS the server keeps the launchd agent
+# install.sh writes, as before; a tree that does not list serve keeps the
+# backgrounded `node server.mjs`.
+serve_is_job() {
+    have_launchd && return 1
+    HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/jobs.mjs" serves
+}
+
 cmd_start() {
     load_config
+    if serve_is_job; then
+        HUD_ROOT="$HUD_ROOT_R" node "$MACHINERY_DIR/jobs.mjs" start serve || exit 1
+        if wait_healthy; then printf 'serving %s\n' "$URL"; return 0; fi
+        printf 'hud: the serve job started, but %s did not answer within 20s; see hud job logs serve\n' "$URL" >&2
+        exit 1
+    fi
     local holder
     holder="$(port_holder)"
     if [[ -n "$holder" ]]; then
@@ -490,6 +507,9 @@ cmd_start() {
 
 cmd_stop() {
     load_config
+    if serve_is_job; then
+        HUD_ROOT="$HUD_ROOT_R" exec node "$MACHINERY_DIR/jobs.mjs" stop serve
+    fi
     if service_loaded; then
         # bootout, not kill: KeepAlive means launchd restarts anything killed,
         # so a kill is a restart with extra steps.
