@@ -11,7 +11,8 @@
 //
 // A pulled store is the directory <cache>/<name>/current, which readStores
 // treats like any other read store. The cache is $HUD_REMOTE_CACHE, else
-// $XDG_CACHE_HOME/hud/remote, else ~/.cache/hud/remote.
+// $XDG_CACHE_HOME/hud/remote, else <platform cache home>/hud/remote:
+// ~/Library/Caches on macOS, ~/.cache elsewhere (CACHE_HOME below).
 
 import fs from "node:fs";
 import os from "node:os";
@@ -23,10 +24,26 @@ import { hostPrefix } from "./sync.mjs";
 
 const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-export function remoteCacheBase(env = process.env) {
+// Where a platform keeps per-user caches when XDG_CACHE_HOME is unset. One
+// entry per platform that needs something other than ~/.cache, so a Linux
+// specific (or any other) is one line here.
+//
+//   darwin  ~/Library/Caches. Spotlight indexes ~/.cache, and every pull
+//           writes a whole new tree, so each pull had it re-record ~20k
+//           files; it skips ~/Library/Caches. (`.noindex` and
+//           .metadata_never_index inside ~/.cache did not stop it.)
+const CACHE_HOME = {
+  darwin: (home) => path.join(home, "Library", "Caches"),
+};
+
+export function platformCacheHome(home, platform = process.platform) {
+  return (CACHE_HOME[platform] ?? ((h) => path.join(h, ".cache")))(home);
+}
+
+export function remoteCacheBase(env = process.env, platform = process.platform) {
   if (env.HUD_REMOTE_CACHE) return env.HUD_REMOTE_CACHE;
-  const xdg = env.XDG_CACHE_HOME || path.join(env.HOME || os.homedir(), ".cache");
-  return path.join(xdg, "hud", "remote");
+  const base = env.XDG_CACHE_HOME || platformCacheHome(env.HOME || os.homedir(), platform);
+  return path.join(base, "hud", "remote");
 }
 
 /** The cache directory for one remote read store; `current` inside it is the tree. */
