@@ -46,6 +46,23 @@ async function eachLimit(items, limit, fn) {
   if (failed !== null) throw failed;
 }
 
+/**
+ * Check a download against the listing it came from. The host being read
+ * keeps pushing while this machine pulls (a loop's state file changes every
+ * tick), so an object can be rewritten between the listing and its download.
+ * A buffer that matches the object as it is now is that object at a newer
+ * version, and is kept: a pull was never a snapshot across files, since a
+ * push sends them one at a time. Bytes that match neither the listing nor
+ * the object now are refused.
+ */
+async function verify(backend, o, buf, verb) {
+  const got = md5(buf);
+  if (got === o.md5) return;
+  const now = (await backend.list(o.name)).find((x) => x.name === o.name);
+  if (now && got === now.md5) return;
+  throw new Error(`${verb}: md5 mismatch for ${o.name}`);
+}
+
 // Machine-private config: it is where the remote URL itself lives.
 const PRIVATE_FILES = new Set(["hud.local.toml"]);
 
@@ -187,7 +204,7 @@ async function pullUnlocked({ backend, host, cacheDir, dryRun = false, concurren
     }
     await eachLimit(fetch, concurrency, async ({ o, dest }) => {
       const buf = await backend.get(o.name);
-      if (md5(buf) !== o.md5) throw new Error(`pull: md5 mismatch for ${o.name}`);
+      await verify(backend, o, buf, "pull");
       fs.writeFileSync(dest, buf);
     });
   } catch (err) {
@@ -271,7 +288,7 @@ async function restoreUnlocked({ backend, host, dest, force = false, concurrency
   }
   await eachLimit(fetch, concurrency, async ({ o, staged }) => {
     const buf = await backend.get(o.name);
-    if (md5(buf) !== o.md5) throw new Error(`restore: md5 mismatch for ${o.name}`);
+    await verify(backend, o, buf, "restore");
     fs.mkdirSync(path.dirname(staged), { recursive: true });
     fs.writeFileSync(staged, buf);
   });
