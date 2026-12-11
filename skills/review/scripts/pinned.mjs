@@ -36,6 +36,12 @@
 //       field was obtained, `pinned.live_only` lists the withheld ones.
 //   pinned.mjs title <resolution.json> <history.json>
 //       Prints the title as of the cutoff, or nothing when it cannot be rebuilt.
+//   pinned.mjs base --repo-dir D --ref REF --cutoff TIME
+//       Prints {sha, ref, cutoff, method}: the base branch as it was at the
+//       cutoff, the last first-parent commit of REF committed at or before
+//       TIME. Exits 127 with the reason when none is in D, so the evidence
+//       script records the base-relative probes as unavailable rather than
+//       compute them against today's base.
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -217,6 +223,19 @@ export function pinContext(ctx, pin, history = null) {
   return out;
 }
 
+// The base branch as it stood at the cutoff. First-parent history is the
+// branch's own sequence of merges, so the last of its commits made by the
+// cutoff is where the branch pointed then (to the precision of committer
+// dates). Anything the branch gained later (a sibling merging, a rule file
+// changing) would leak into the replay through merge-base, base drift and
+// the files read at the base.
+export function baseAt({ repoDir, ref, cutoff }) {
+  if (!cutoff) return { ok: false, reason: 'no cutoff to resolve the base at' };
+  const r = git(repoDir, 'rev-list', '-1', '--first-parent', `--before=${cutoff}`, ref);
+  if (!r.ok || !/^[0-9a-f]{40}$/.test(r.out)) return { ok: false, reason: `no commit of ${ref} at or before ${cutoff} in this clone` };
+  return { ok: true, sha: r.out, ref, cutoff, method: `git rev-list -1 --first-parent --before=<cutoff> ${ref}` };
+}
+
 function main(argv) {
   const [cmd, ...rest] = argv;
   if (cmd === 'resolve') {
@@ -262,7 +281,15 @@ function main(argv) {
     if (t.value !== null) console.log(t.value);
     return;
   }
-  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] [--as-of TIME] [--remote NAME] | history --repo OWNER/NAME --pr N | context <context.json> <resolution.json> [history.json] | title <resolution.json> <history.json>');
+  if (cmd === 'base') {
+    const opt = (n) => { const i = rest.indexOf(`--${n}`); return i >= 0 ? rest[i + 1] : undefined; };
+    const r = baseAt({ repoDir: opt('repo-dir') ?? '.', ref: opt('ref'), cutoff: opt('cutoff') });
+    if (!r.ok) { console.error(r.reason); process.exit(127); }
+    const { ok, ...res } = r;
+    console.log(JSON.stringify(res));
+    return;
+  }
+  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] [--as-of TIME] [--remote NAME] | history --repo OWNER/NAME --pr N | context <context.json> <resolution.json> [history.json] | title <resolution.json> <history.json> | base --repo-dir D --ref REF --cutoff TIME');
   process.exit(2);
 }
 

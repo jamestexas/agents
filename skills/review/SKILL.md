@@ -518,8 +518,14 @@ head the PR never moved past is refused outright.
   `pr/context.json` are the pinned head's (`target.json` says how it was
   resolved and where the context was cut); a re-review flag (`--since`,
   `--engage`) does not combine with it.
-- **What it cannot see.** The base is the base branch as it is now, so the
-  merge-base can differ from the one the PR had then. The PR body and title
+- **What it cannot see.** The base is the base branch as it stood at the
+  cutoff (its last first-parent commit by then, `target.json` `base_as_of`),
+  so merge-base, staleness, base drift, CODEOWNERS, rule files and repo
+  packs read that; when it cannot be resolved, staleness and base drift are
+  withheld and the rest read today's base (`base_note`). The author's other
+  open PRs are withheld: only today's list exists. Check runs count only if
+  started by the cutoff, and one that finished after it reads pending.
+  Site and HUD packs run as they would today. The PR body and title
   are rebuilt as of the pinned head from their edit history, and withheld
   when that is not possible. Claims, linked tickets, similar PRs and thread
   resolution are withheld, since only today's values exist and text added
