@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# Offline --at: a local bare repo stands in for GitHub and a fake `gh` answers
+# the PR's shas and history. A pinned run reviews an earlier head in its own
+# worktree, refuses a sha the PR never had, and reaches a head a force-push
+# replaced by fetching it by sha.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+EV="$HERE/../scripts/review-evidence.sh"
+tmp="$(mktemp -d)"
+cleanup_tmp() {
+    git -C "$tmp/clone" worktree prune 2>/dev/null || true
+    rm -rf "$tmp"
+}
+trap cleanup_tmp EXIT
+
+# ---- the "GitHub" side: main, a PR of two commits, a stray commit ----------
+src="$tmp/src"; mkdir -p "$src"; cd "$src"
+git init -q -b main; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+echo base > a.txt; git add a.txt; git commit -qm base
+git checkout -qb pr1
+echo one > a.txt; GIT_COMMITTER_DATE=2026-01-02T00:00:00Z git commit -qam c1; c1="$(git rev-parse HEAD)"
+echo two > a.txt; GIT_COMMITTER_DATE=2026-01-03T00:00:00Z git commit -qam c2; c2="$(git rev-parse HEAD)"
+git checkout -q main; git checkout -qb gone
+echo old > a.txt; git commit -qam "a head a force-push replaced"; gone="$(git rev-parse HEAD)"
+git checkout -q main
+remote="$tmp/gh/acme/widget"; mkdir -p "$(dirname "$remote")"
+git clone -q --bare "$src" "$remote"
+git -C "$remote" update-ref refs/pull/1/head "$c2"
+git -C "$remote" update-ref -d refs/heads/gone
+git -C "$remote" update-ref refs/keep/gone "$gone"   # still on the server, under no ref a clone fetches
+git -C "$remote" config uploadpack.allowAnySHA1InWant true
+
+clone="$tmp/clone"
+git clone -q --no-local "$remote" "$clone"   # a local clone would hard-link every object, the replaced head too
+git -C "$clone" remote rename origin upstream
+git -C "$clone" rev-parse --verify -q "$gone^{commit}" >/dev/null && { echo "the clone must not have the replaced head yet"; exit 1; }
+
+bin="$tmp/bin"; mkdir -p "$bin"
+cat > "$bin/gh" <<'EOF'
+#!/usr/bin/env bash
+if [ "$1 $2" = "api graphql" ]; then
+    case "$*" in
+    *timelineItems*)
+        printf '{"commits":[{"oid":"%s","at":"2026-01-02T00:00:00Z"},{"oid":"%s","at":"2026-01-03T00:00:00Z"}],"pushes":[{"before":"%s","after":"%s","at":"2026-01-01T12:00:00Z"}]}\n' "$C1" "$C2" "$GONE" "$C1"
+        exit 0 ;;
+    esac
+    head="$(git -C "$FAKE_REMOTE" rev-parse refs/pull/1/head)"; base="$(git -C "$FAKE_REMOTE" rev-parse main)"
+    printf '{"data":{"repository":{"pullRequest":{"number":1,"title":"t","state":"OPEN","author":{"login":"alice"},"headRefOid":"%s","baseRefOid":"%s","baseRefName":"main","headRefName":"pr1"}}}}\n' "$head" "$base"
+    exit 0
+fi
+case "$*" in *check-runs*) echo '[{"name":"build","state":"FAILURE","link":"x","workflow":""}]'; exit 0 ;; esac
+[ "$1 $2" = "pr list" ] && { echo '[]'; exit 0; }
+echo "fake gh: $* not supported" >&2; exit 1
+EOF
+chmod +x "$bin/gh"
+export PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" C1="$c1" C2="$c2" GONE="$gone"
+st() { jq -r --arg n "$2" '.probes[] | select(.name==$n) | .status' "$1/evidence/manifest.json"; }
+
+# 1. --at an earlier commit: its own worktree on that commit, target.json says so
+run1="$tmp/run1"
+bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "${c1:0:10}" --out "$run1" 2>/dev/null
+t="$run1/evidence/target.json"
+[ "$(jq -r .head "$t")" = "$c1" ] && [ "$(jq -r .pinned "$t")" = "$c1" ] && [ "$(jq -r .live_head "$t")" = "$c2" ] \
+    || { echo "target.json must pin c1 with c2 as the live head: $(cat "$t")"; exit 1; }
+[ "$(jq -r .cutoff "$t")" = 2026-01-03T00:00:00Z ] || { echo "cutoff must be c2's date: $(jq -r .cutoff "$t")"; exit 1; }
+wt="$(jq -r .worktree "$t")"
+case "$wt" in *-at-"${c1:0:12}") ;; *) echo "a pinned run needs its own worktree, got $wt"; exit 1 ;; esac
+[ "$(cat "$wt/a.txt")" = one ] || { echo "the worktree must sit on the pinned head"; exit 1; }
+grep -q '^+one$' "$run1/evidence/git/diff.patch" || { echo "the diff must be the pinned head's"; exit 1; }
+[ "$(jq -r '.[0].name' "$run1/evidence/probes/core/pr-checks.out")" = build ] || { echo "pr-checks must come from the pinned head's check runs"; exit 1; }
+bash "$EV" --cleanup "$run1" 2>/dev/null
+[ ! -d "$wt" ] || { echo "cleanup must remove the pinned worktree"; exit 1; }
+
+# 2. a sha the PR never had stops the run with the reason
+stray="$(git -C "$clone" rev-parse main)"
+if out="$(bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$stray" --out "$tmp/run2" 2>&1)"; then
+    echo "--at a commit the PR never had must fail"; exit 1
+fi
+grep -q "not a commit of this pull request" <<<"$out" || { echo "the refusal must say why: $out"; exit 1; }
+
+# 3. a head a force-push replaced is fetched by its full sha and resolves
+run3="$tmp/run3"
+bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$gone" --out "$run3" 2>/dev/null
+[ "$(st "$run3" core/fetch-pinned)" = RAN ] || { echo "fetch-pinned: $(st "$run3" core/fetch-pinned)"; exit 1; }
+[ "$(jq -r .pinned_how "$run3/evidence/target.json")" = force-pushed ] || { echo "how: $(jq -r .pinned_how "$run3/evidence/target.json")"; exit 1; }
+bash "$EV" --cleanup "$run3" 2>/dev/null
+
+# 4. --at belongs to PR mode
+if bash "$EV" --path "$clone" --base main --head main --at "$c1" --out "$tmp/run4" 2>/dev/null; then
+    echo "--at with --path must be refused"; exit 1
+fi
+echo ok

@@ -44,10 +44,11 @@ const apply = {
   'init-pending'(s, d, at) {
     Object.assign(s, { repo: d.repo ?? null, pr: d.pr ?? null, mode: d.mode ?? 'default', started: at });
     if (d.owner) s.owner = d.owner;
+    if (d.pinned) s.pinned = d.pinned;
     open(s, 'pending', at);
   },
   init(s, d, at) {
-    for (const k of ['title', 'author', 'mode', 'head', 'base', 'probes', 'viewer']) if (d[k] !== undefined) s[k] = d[k];
+    for (const k of ['title', 'author', 'mode', 'head', 'base', 'probes', 'viewer', 'pinned', 'live_head']) if (d[k] !== undefined) s[k] = d[k];
     if (d.repo !== undefined && s.repo === null) s.repo = d.repo;
     if (d.pr !== undefined && s.pr === null) s.pr = d.pr;
     if (d.review_state) s.review_state = d.review_state;

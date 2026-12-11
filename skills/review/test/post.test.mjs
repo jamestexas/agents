@@ -123,6 +123,7 @@ test('stage: cap_if_automerge still caps when auto-merge is on or unknown', () =
 test('stage: refuses, naming every reason', () => {
   const cases = [
     [{ state: { verdict: 'PRELIMINARY', mode: 'fast' } }, /PRELIMINARY/],
+    [{ state: { pinned: 'a'.repeat(40) } }, /pinned to an earlier head/],
     [{ state: { phase: 'teach' } }, /has not rendered/],
     [{ state: { posted: { url: 'u', state: 'APPROVED' } } }, /already posted/],
     [{ fresh: { head: { then: HEAD, now: 'def456', moved: true } } }, /head moved/],

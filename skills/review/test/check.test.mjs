@@ -236,3 +236,13 @@ test('a RAN claim may cite several recordings in one source, as an array or a li
   assert.match(missing.stdout, /observe: claim c1 cites work\/observe\/b\.json, which is not an observe\.sh recording/);
   assert.doesNotMatch(missing.stdout, /cites work\/observe\/a\.json/);
 });
+
+test('a pinned run fails with a pinned line even though the three gates pass', () => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-check-')), 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
+  assert.equal(runDir(dir).status, 0, 'the good fixture is postable before it is pinned');
+  fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ mode: 'default', pinned: 'a'.repeat(40) }));
+  const r = runDir(dir);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /^pinned: aaaaaaaaaaaa — a replay at an earlier head, not postable$/m);
+});
