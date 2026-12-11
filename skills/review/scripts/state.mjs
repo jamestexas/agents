@@ -24,6 +24,9 @@
 //          viewer is the operator's login (`gh api user` when not given);
 //          with pr/context.json present, init and finish also write
 //          review_state: who has reviewed, and who is waiting on whom.
+//          It also records `models`, each phase's model and effort as
+//          stage-models.mjs resolves them, so runs can be compared; a bad
+//          REVIEW_MODEL_*/REVIEW_EFFORT_* value exits 2 before the run starts.
 //          A target.json with `pinned` (review-evidence.sh --at) makes a
 //          pinned run: state.json carries `pinned` and `live_head`, `posted`
 //          is refused, a stale run resumes against the pinned head, and its
@@ -76,6 +79,7 @@ import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } fro
 import { removeRunWorktree } from './worktree.mjs';
 import { SHAPES, diffStat } from './taxonomy.mjs';
 import { isBot } from './bots.mjs';
+import { resolveAll } from './stage-models.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
 const usage = () => { console.error('usage: state.mjs <run> init [--pending pr=<owner/repo#N>]|phase <name>|output <phase>|early|finish|posted|abandon|fail [k=v ...]'); process.exit(2); };
@@ -337,6 +341,8 @@ const ops = {
       return;
     }
     const { mode, viewer: viewerArg } = kv(['mode', 'viewer']);
+    let models;
+    try { models = resolveAll(); } catch (err) { console.error(`state.mjs init: ${err.message}`); process.exit(2); }
     const target = jsonIf(ev('target.json'));
     if (!target) { console.error(`state.mjs init: ${ev('target.json')} missing or not JSON`); process.exit(1); }
     const manifest = jsonIf(ev('manifest.json'));
@@ -355,7 +361,7 @@ const ops = {
       title: shas?.title ?? ctx?.title ?? null, author: shas?.author?.login ?? ctx?.author ?? null,
       mode: mode ?? prior?.mode ?? 'default', head: target.head ?? null, base: target.base ?? null,
       probes: { total: probes.length, ran: count('RAN'), failed: count('FAILED'), unavailable: count('UNAVAILABLE') },
-      viewer, evidence_started: starts[0] ?? null,
+      viewer, evidence_started: starts[0] ?? null, models,
       ...(target.pinned ? { pinned: target.pinned, live_head: target.live_head ?? null } : {}),
       ...(context ? { review_state: reviewState(context, viewer, target.head ?? null) } : {}),
     };

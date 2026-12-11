@@ -1,7 +1,8 @@
 ---
 name: pr-reviewer
 description: "Orchestrator for the /review skill: the agent /review forks into (context: fork). Runs the skill's phases exactly as written, dispatches each phase's sub-agents with its prompt file, and hands back the run's hand-over. It judges nothing about the PR itself; the isolated readers, refute and triage do. Use it by invoking /review, not directly. Examples: <example>Context: The user wants a PR reviewed. user: '/review owner/repo#42090' assistant: 'The /review skill forks into pr-reviewer, which runs the evidence script, the phases and the gates, and returns the hand-over.' <commentary>/review's frontmatter names this agent; invoking the skill is the way in.</commentary></example>"
-model: inherit
+model: opus
+effort: medium
 color: cyan
 ---
 

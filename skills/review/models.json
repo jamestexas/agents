@@ -1,0 +1,8 @@
+{
+  "questions": { "model": "opus", "effort": "medium" },
+  "settle": { "model": "sonnet", "effort": null },
+  "refute": { "model": "sonnet", "effort": null },
+  "triage": { "model": "opus", "effort": "medium" },
+  "teach": { "model": "sonnet", "effort": null },
+  "explain": { "model": "sonnet", "effort": null }
+}

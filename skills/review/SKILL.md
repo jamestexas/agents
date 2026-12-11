@@ -93,6 +93,24 @@ knowledge reaches a phase as a skill ("apply the <skill> skill to these
 rows"), never as the agent type.
 No phase reads another phase's chat reply.
 
+**Model and effort per stage.** Before every phase dispatch (and the explain
+pass), run `node $SKILL/scripts/stage-models.mjs <stage>`, with `<stage>`
+one of `questions`, `settle` (each reader), `refute`, `triage`, `teach`,
+`explain`. It prints `{"stage","model","effort"}`. Pass `model` and `effort`
+to that Agent call as printed, and leave out a field that is `null` so the
+sub-agent inherits it. Don't read the environment yourself; the script does.
+The defaults in `models.json` put the stages that decide what to ask and what
+counts (questions, triage) on opus at medium effort, and the stages that do
+one scoped job against files (readers, teach, explain) on sonnet. Refute is
+on sonnet too, but it is adversarial judgment, so it is the stage to compare
+first in an eval. Overrides: `REVIEW_MODEL_<STAGE>=opus|sonnet|haiku|inherit`,
+`REVIEW_EFFORT_<STAGE>=low|medium|high|xhigh|max|default`, and
+`REVIEW_MODELS=inherit` for the session's model everywhere. `state.mjs init`
+records the resolved table as `models` in `state.json` and refuses a bad
+value. You, the orchestrator, run as `pr-reviewer`, whose definition sets
+opus at medium effort; a headless run can set the session with
+`claude --model opus --effort medium -p "/review ..."`.
+
 Two lenses look at the same evidence and never read each other. The review
 phases falsify: for each question, what would make this true, and did it
 hold? The explain pass constructs: what does this change do, and which parts

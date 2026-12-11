@@ -60,7 +60,7 @@ test('init writes the HUD schema from target.json and manifest.json', () => {
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const s = read(dir);
   assert.deepEqual(Object.keys(s), ['version', 'repo', 'pr', 'title', 'author', 'mode', 'head', 'base', 'phase', 'phases',
-    'started', 'ended', 'verdict', 'gates', 'probes', 'findings', 'note', 'posted', 'viewer']);
+    'started', 'ended', 'verdict', 'gates', 'probes', 'findings', 'note', 'posted', 'viewer', 'models']);
   assert.equal(s.viewer, null, 'no gh on PATH and no viewer= given');
   assert.equal(s.version, 1);
   assert.equal(s.repo, 'owner/repo');
