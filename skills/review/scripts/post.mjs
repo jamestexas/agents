@@ -67,6 +67,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
 
@@ -265,6 +266,15 @@ export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
+  // Posted by hand since staging (the web UI, gh api): a second review at the
+  // same head would duplicate it. Record it instead, so the run shows posted.
+  const mine = postedAtHead(now.reviews, payload.viewer ?? s.viewer, payload.head);
+  if (mine) {
+    // `gh pr view` carries no review url; the PR's page is the link then.
+    const url = mine.url ?? `https://github.com/${payload.repo}/pull/${payload.pr}`;
+    record(run, url, mine.state);
+    return { ok: false, reasons: [`you already posted ${mine.state} at this head: ${url}; recorded it on the run, nothing sent`] };
+  }
   if (payload.approved_over_failing && now.autoMergeRequest !== null) reasons.push('auto-merge is on now (or unreadable), and this approval was staged over failing checks; stage again');
   // A review that landed after staging was seen by no one who okayed this post.
   if (payload.staged_at) {

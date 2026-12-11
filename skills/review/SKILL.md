@@ -851,7 +851,11 @@ asks to post. Freshness below still refuses if the head moved. With no
 ended run, `--post` reviews first and posts at the end, as before.
 
 Read `$HUD_ROOT/review-policy.md`. If absent, print "no posting policy; not
-posting" and stop. Otherwise, re-run `review-evidence.sh --pr ... --core-only
+posting" and stop. Then run `node $SKILL/scripts/posted-at-head.mjs <run>
+--record`: a review the operator already posted at this head by hand (the
+web UI, `gh api`) is the decision already made, so it is recorded on the run
+and nothing is posted again. `post.mjs send` checks the same way before it
+sends. Otherwise, re-run `review-evidence.sh --pr ... --core-only
 --out <run>/recheck` (core probes only: head, checks and threads, in
 seconds, with no second round of builds and tests), then:
 

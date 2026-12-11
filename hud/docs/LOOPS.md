@@ -62,8 +62,9 @@ A loop is content, so it lives in the tree beside everything else:
   },
   "done": {
     "file": "projects/*/prs/PR-{number}/raw/state.json",
-    "equals": { "head": "{head}", "phase": "rendered" },
+    "equals": { "head": "{head}", "phase": ["rendered", "posted"] },
     "not": { "verdict": "PRELIMINARY" },
+    "awaiting": { "equals": { "phase": "rendered" }, "reason": "rendered {verdict} at {head}, not posted" },
     "stores": true
   }
 }
@@ -92,6 +93,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have; a list accepts any of its values (a mark that moves on after the act, as `["rendered", "posted"]`, stays done) | none |
+| `done.awaiting` | `{ equals, reason?, hold_kind? }`: a done mark that also matches `equals` means the act finished but its result waits on the operator (a verdict rendered, not posted). The item is `held` with `reason` (filled from the mark's fields, then the item's) and `hold_kind` (default `you`, so `notify` can name it), never re-run, and a request for it stands until the mark moves on. Items recorded `done` are checked again each pass, so a result that only rendered comes back into view | off |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
 | `notify.cmd`, `notify.hold_kinds`, `notify.attention_kinds`, `notify.outcomes` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`), or gets new attention of one of the named `attention_kind`s (`["blocking"]`: your changes-requested review stands at an older head), or an act ends in one of the named `outcomes` (`["deadletter"]`: the loop gave up on an item after its attempts, so work does not vanish silently; add `"failed"` to hear of each failed attempt too). At least one list. Filled with `{id}`, `{url}`, `{title}`, `{text}`, `{hold_kind}` and `{kind}` (the hold or attention kind, or the outcome). Fire and forget: a failure is an `error` event | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |

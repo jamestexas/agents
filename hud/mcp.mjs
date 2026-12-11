@@ -105,6 +105,10 @@ export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.h
     fs.rmSync(recheck, { recursive: true, force: true });
     const ev = exec('bash', [path.join(SCRIPTS, 'review-evidence.sh'), '--pr', args.pr, '--core-only', '--out', recheck], { env, cwd: target?.repo_dir || undefined });
     if (ev.status !== 0) return { text: `could not recheck the live PR:\n${ev.out.split('\n').slice(-5).join('\n')}`, isError: true };
+    // A review posted by hand at this head is the operator's decision already:
+    // record it, and stage then reports the run as posted instead of offering
+    // a second review.
+    node('posted-at-head.mjs', '--record');
     const fresh = node('freshness.mjs', recheck);
     node('postable.mjs');
     const staged = node('post.mjs', 'stage');
