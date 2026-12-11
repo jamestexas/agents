@@ -870,6 +870,11 @@ evidence never finished, the worktree is gone, `gh` cannot read the head,
 or the run is `--fast` (cheaper to rerun). Pass `--fresh` after `--new`
 (`init --pending --new --fresh pr=...`) to abandon a resumable run anyway.
 
+Across runs, `scripts/review-queue.mjs write|print` builds the HUD's
+review-queue board from the loop's rows, every run's `state.json` and the
+asks ledger, counting a review posted by hand as posted
+(`docs/review-queue.md`).
+
 ## Phase 7 — Post (`--post` only)
 
 **Post-only.** `/review <pr> --post` on a PR whose run already ended at
