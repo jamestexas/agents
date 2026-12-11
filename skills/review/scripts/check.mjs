@@ -23,6 +23,11 @@
 //                was not run here (read, or `unavailable`: a tool or service
 //                this machine lacks) is named as `row N` under **Unverified**
 //                in summary.md, so a summary never presents it as checked
+//   3d. rules:   only when a ledger row asks about a rule file (`(rule <path>)`)
+//                — each such row is settled violates, complies or unclear; an
+//                APPROVE may not stand over a violation without a Blocking
+//                finding citing it or an operator waiver (<run>/waivers.json);
+//                an unclear row is named under **Unverified**
 //   4. outputs:  only for a run with events.jsonl — every phase the run
 //                entered recorded an output (state.mjs output) or was skipped
 //   5. observe:  only for a run whose claims use observations — every RAN
@@ -257,6 +262,52 @@ if (classified?.some((f) => f.disposition !== 'post')) {
       if (resting.length && resting.every((f) => f.disposition !== 'post')) { bad = true; fail(`the verdict turns on ledger row ${n}, which only reviewer-only or already-raised findings rest on`); }
     }
     if (!bad) pass(counts(classified));
+  });
+}
+
+// 3d. rules: a ledger row about a repo rule file (its Question starts
+// `(rule <path>[:line])`, rules.json's copy) is settled **violates**,
+// **complies** or **unclear** (Unresolved counts as unclear). The verdict
+// stays the run's own, but it may not approve over a recorded violation
+// unless a Blocking finding rests on that row or names the rule, or the
+// operator waived it in <run>/waivers.json ([{rule, reason}]). An unclear
+// row is a gap, so **Unverified** must name it. Silent when no row asks
+// about a rule.
+const RULE_Q = /^\*{0,2}\(rule\s+`?(?:rules\/)?([^`)\s:]+)(?::\d+)?`?\)/i;
+const RULE_D = /^\*{0,2}(violates|complies|unclear|unresolved)\b/i;
+const ruleRows = (ledger ?? []).map((r) => ({ n: Number(r[0]), rule: (r[1] ?? '').match(RULE_Q)?.[1], decision: r[3] ?? '' })).filter((r) => r.rule);
+if (ruleRows.length) {
+  gate('rules', (fail, pass) => {
+    let bad = false;
+    const kinds = { violates: [], complies: [], unclear: [] };
+    for (const r of ruleRows) {
+      const k = r.decision.trim().match(RULE_D)?.[1].toLowerCase();
+      if (!k) { bad = true; fail(`row ${r.n} asks about ${r.rule} but its decision does not start with violates, complies or unclear`); continue; }
+      kinds[k === 'unresolved' ? 'unclear' : k].push(r);
+    }
+    const summary = read('summary.md') ?? '';
+    const verdictLine = summary.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    if (/\bAPPROVE\b/.test(verdictLine) && kinds.violates.length) {
+      const findings = tryJSON(read('findings.json') ?? '[]');
+      const blocking = Array.isArray(findings) ? findings.filter((f) => f.tag === 'Blocking') : [];
+      const wPath = path.join(run, 'waivers.json');
+      const waivers = fs.existsSync(wPath) ? tryJSON(fs.readFileSync(wPath, 'utf8')) : [];
+      if (!Array.isArray(waivers)) { bad = true; fail('waivers.json is not a JSON array of {rule, reason}'); }
+      for (const r of kinds.violates) {
+        const cited = blocking.some((f) => (f.rows || []).map(Number).includes(r.n) || [f.title, f.file_line, f.blast].some((s) => String(s ?? '').includes(r.rule)));
+        if (cited) continue;
+        const w = Array.isArray(waivers) ? waivers.find((x) => String(x?.rule ?? '').replace(/^rules\//, '') === r.rule) : null;
+        if (w && String(w.reason ?? '').trim()) { console.log(`rules: row ${r.n} violates ${r.rule}, waived by the operator: ${String(w.reason).trim()}`); continue; }
+        bad = true;
+        fail(w ? `waivers.json entry for ${r.rule} gives no reason` : `row ${r.n} settles that the change violates ${r.rule}, but the verdict approves with no Blocking finding citing it and no operator waiver in waivers.json`);
+      }
+    }
+    if (kinds.unclear.length) {
+      const section = summary.split(/\*\*Unverified\*\*/)[1]?.split(/\n\*\*[A-Z][^*]*\*\*/)[0] ?? '';
+      const named = new Set([...section.matchAll(/\brows?\s+([\d,\s and]+)/gi)].flatMap((m) => m[1].match(/\d+/g) ?? []).map(Number));
+      for (const r of kinds.unclear.filter((r) => !named.has(r.n))) { bad = true; fail(`row ${r.n} (${r.rule}) is unclear but **Unverified** does not name it`); }
+    }
+    if (!bad) pass(`${ruleRows.length} rule row(s): ${kinds.violates.length} violates, ${kinds.complies.length} complies, ${kinds.unclear.length} unclear`);
   });
 }
 

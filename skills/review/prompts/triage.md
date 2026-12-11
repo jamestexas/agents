@@ -35,6 +35,11 @@ once a second row exists" reaches whoever runs the rollback, so it is a
 finding; "the dev script leaves a temp dir behind" stays with the author, so
 it is mitigated.
 
+A ledger row settled **violates** stays Blocking unless the code at this
+head no longer breaks the rule: `check.mjs` refuses an APPROVE over it
+without a Blocking finding that cites the row or the rule, and only the
+operator can waive one.
+
 When a rule in `rules.json` forbids a hazard, existing code with the same
 shape does not mitigate it and is not a "status quo" drop: the precedent may
 predate the rule, may have been let through, or may be a defect itself. Rank

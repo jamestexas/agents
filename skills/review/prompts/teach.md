@@ -51,7 +51,9 @@ Write four files:
   <what it claims> — <what would settle it>` (for example "a `_MySQL` test
   run against MySQL 8.0"). These rows never appear among the things the
   TL;DR says checked out; when one is load-bearing, the TL;DR names it as
-  unverified. `check.mjs` refuses a summary that leaves one out.
+  unverified. A ledger row about a rule file settled **unclear** (or
+  Unresolved) goes in the same list. `check.mjs` refuses a summary that
+  leaves one out.
   `**What to do next**` covers only the posted findings. After it, when
   `postable.json` holds any, add `**For you only**` (the reviewer-only
   findings, as an FYI for the operator's planning) and `**Already raised**`
