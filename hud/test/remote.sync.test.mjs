@@ -183,6 +183,26 @@ test("pull rejects a download whose bytes do not match the listed md5", async (t
   await assert.rejects(pull({ backend: lying, host: "h", cacheDir: cache }), /md5 mismatch/);
 });
 
+test("an object rewritten between the listing and its download is taken at its newer version", async (t) => {
+  // The other machine keeps pushing while this one pulls: a loop's state file
+  // changes every tick. A download that matches the object as it is now is
+  // the object, newer than the listing, not a corrupt one.
+  const { backend } = setup(t);
+  await backend.put("hosts/h/state.json", Buffer.from("tick 1"));
+  await backend.put("hosts/h/a.md", Buffer.from("steady"));
+  const racing = {
+    list: (p) => backend.list(p),
+    get: async (name) => {
+      if (name === "hosts/h/state.json") await backend.put(name, Buffer.from("tick 2"));
+      return backend.get(name);
+    },
+  };
+  const cache = tmp(t, "cache");
+  const r = await pull({ backend: racing, host: "h", cacheDir: cache });
+  assert.equal(r.fetched, 2);
+  assert.deepEqual(read(path.join(cache, "current")), { "state.json": "tick 2", "a.md": "steady" });
+});
+
 test("pull of a host that never pushed is an error, not an empty store", async (t) => {
   const { backend } = setup(t);
   const cache = tmp(t, "cache");

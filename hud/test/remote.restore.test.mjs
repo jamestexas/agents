@@ -127,6 +127,23 @@ test("restore refuses an object name that would escape the target", async (t) =>
   await assert.rejects(restore({ backend: evil, host: "w", dest: tmp(t, "dest") }), /unsafe object name/);
 });
 
+test("restore takes an object rewritten mid-restore at its newer version, and refuses bytes that match nothing", async (t) => {
+  const { backend } = await pushed(t, { "state.json": "tick 1", "a.md": "a" });
+  const racing = {
+    list: (p) => backend.list(p),
+    get: async (n) => {
+      if (n === "hosts/w/state.json") await backend.put(n, Buffer.from("tick 2"));
+      return backend.get(n);
+    },
+  };
+  const dest = path.join(tmp(t, "dest"), "hud");
+  await restore({ backend: racing, host: "w", dest });
+  assert.deepEqual(read(dest), { "state.json": "tick 2", "a.md": "a" });
+
+  const lying = { list: (p) => backend.list(p), get: async () => Buffer.from("tampered") };
+  await assert.rejects(restore({ backend: lying, host: "w", dest: path.join(tmp(t, "dest2"), "hud") }), /restore: md5 mismatch/);
+});
+
 // ------------------------------------------------------------------ the verb
 
 function hud(root, args, env = {}) {
