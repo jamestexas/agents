@@ -138,3 +138,86 @@ test("with the PR's commit list, a commit merged into the base still resolves; o
   assert.equal(base.ok, false);
   assert.match(base.reason, /not a commit of this pull request/);
 });
+
+// Body and title as of the pinned head. GitHub's userContentEdits list each
+// saved version's full text (newest first); RENAMED_TITLE_EVENTs carry the
+// title before each rename.
+const history = (over = {}) => ({
+  commits: [], pushes: [],
+  body: 'today: the rollback caveat the review asked for',
+  title: 'today title',
+  body_edits: { total: 2, items: [
+    { at: '2026-01-04T00:00:00Z', text: 'today: the rollback caveat the review asked for' },
+    { at: '2026-01-01T00:00:00Z', text: 'as opened' },
+  ] },
+  renames: { total: 0, items: [] },
+  ...over,
+});
+const pin = { sha: 'c1', cutoff: '2026-01-03T00:00:00Z', cutoff_basis: 'next commit' };
+
+test('a body edited after the cutoff is served as it was at the cutoff', () => {
+  const out = pinContext(context(), pin, history());
+  assert.equal(out.pr.body, 'as opened');
+  assert.equal(out.pinned.fields['pr.body'], 'reconstructed');
+  assert.ok(!out.pinned.live_only.includes('pr.body'));
+});
+
+test('a body never edited is the original', () => {
+  const out = pinContext(context(), pin, history({ body: 'only version', body_edits: { total: 0, items: [] } }));
+  assert.equal(out.pr.body, 'only version');
+  assert.equal(out.pinned.fields['pr.body'], 'original');
+});
+
+test('a body whose version at the cutoff is unknown is withheld, never served as today', () => {
+  // every saved version is newer than the cutoff and the list is truncated
+  const out = pinContext(context(), pin, history({ body_edits: { total: 150, items: [{ at: '2026-01-04T00:00:00Z', text: 'today' }] } }));
+  assert.equal(out.pr.body, null);
+  assert.match(out.pr.body_note, /unavailable at pinned head/);
+  assert.equal(out.pinned.fields['pr.body'], 'withheld');
+  assert.ok(out.pinned.live_only.includes('pr.body'));
+  // no history at all: withheld too
+  const none = pinContext(context(), pin, null);
+  assert.equal(none.pr.body, null);
+  assert.equal(none.pr.title, null);
+});
+
+test('a truncated history still serves a version it holds at the cutoff', () => {
+  // missing versions are older than every fetched one, so the newest fetched
+  // version at or before the cutoff is still the right one
+  const out = pinContext(context(), pin, history({ body_edits: { total: 150, items: [
+    { at: '2026-01-04T00:00:00Z', text: 'today' }, { at: '2026-01-02T00:00:00Z', text: 'at the cutoff' },
+  ] } }));
+  assert.equal(out.pr.body, 'at the cutoff');
+});
+
+test('a title renamed after the cutoff is the title it had before the rename', () => {
+  const out = pinContext(context(), pin, history({ renames: { total: 2, items: [
+    { at: '2026-01-05T00:00:00Z', previous: 'second', current: 'today title' },
+    { at: '2026-01-04T00:00:00Z', previous: 'first', current: 'second' },
+  ] } }));
+  assert.equal(out.pr.title, 'first');
+  assert.equal(out.pinned.fields['pr.title'], 'reconstructed');
+});
+
+test('fields a pinned run cannot rebuild are withheld from the readers', () => {
+  const ctx = context();
+  ctx.claims = { status: 'ok', reason: '', items: [{ text: 'from today\'s body' }] };
+  ctx.linked_tickets = { status: 'ok', reason: '', items: [{ id: 'T-1' }] };
+  const out = pinContext(ctx, pin, history());
+  for (const k of ['claims', 'linked_tickets', 'similar_prs']) {
+    assert.equal(out[k].status, 'unavailable');
+    assert.deepEqual(out[k].items, []);
+    assert.equal(out.pinned.fields[k], 'withheld');
+    assert.ok(out.pinned.live_only.includes(k));
+  }
+});
+
+test('a run at the current head keeps today\'s body, title and sections', () => {
+  const ctx = context();
+  ctx.linked_tickets = { status: 'ok', reason: '', items: [{ id: 'T-1' }] };
+  const out = pinContext(ctx, { sha: 'c3', cutoff: null, cutoff_basis: 'the current head' }, history());
+  assert.equal(out.pr.body, 'b');
+  assert.equal(out.pr.title, 't');
+  assert.equal(out.linked_tickets.items.length, 1);
+  assert.deepEqual(out.pinned.live_only, []);
+});

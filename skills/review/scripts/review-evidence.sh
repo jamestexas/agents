@@ -70,6 +70,16 @@ is_worktree_of() {
 }
 
 status_of()   { jq -r --arg n "$1" '.probes[]|select(.name==$n)|.status' "$MANIFEST"; }
+# redact_probe <pack/name> <replacement> <why>: a pinned replay replaces a
+# probe's output that carries text from after the pinned head, and the
+# manifest records the new hash and why.
+redact_probe() {
+    local file="$OUTDIR/probes/$1.out" tmp
+    cp "$2" "$file"
+    tmp="$(mktemp "$MANIFEST.XXXXXX")"
+    jq --arg n "$1" --arg sha "$(sha256_stdin < "$file")" --arg why "$3" \
+       '(.probes[] | select(.name == $n)) |= (.sha256 = $sha | .redacted = $why)' "$MANIFEST" > "$tmp" && mv "$tmp" "$MANIFEST"
+}
 require_ran() { [ "$(status_of "$1")" = RAN ] || die "probe $1 is $(status_of "$1"), cannot continue; see $MANIFEST"; }
 
 remove_worktree() {  # <run>: remove the worktree that run created, if it owns one
@@ -98,7 +108,7 @@ cleanup() {
     exit 0
 }
 
-MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" LIVE_HEAD="" PIN=""
+MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" LIVE_HEAD="" PIN="" TEXT_HISTORY=""
 ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -182,6 +192,25 @@ if [ "$MODE" = pr ]; then
                 -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR" \
                 --jq '.data.repository.pullRequest | {commits: [.commits.nodes[].commit | {oid, at: .committedDate}], pushes: [.timelineItems.nodes[] | {before: .beforeCommit.oid, after: .afterCommit.oid, at: .createdAt}]}'
             HISTORY=""; [ "$(status_of core/pr-history)" = RAN ] && HISTORY="$OUTDIR/probes/core/pr-history.out"
+            # The body's saved versions and the title's renames, to rebuild both
+            # as of the pinned head. Versions after it would hand the replay its
+            # answer, so the text leaves the evidence directory at once: it is
+            # kept in a temp file until the context is built, and the probe's
+            # output is replaced by a note (redact_probe).
+            # shellcheck disable=SC2016  # GraphQL variables, not shell ones
+            probe core pr-text-history --needs gh -- gh api graphql \
+                -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){title body userContentEdits(first:100){totalCount nodes{editedAt diff}} renames: timelineItems(first:100,itemTypes:[RENAMED_TITLE_EVENT]){totalCount nodes{... on RenamedTitleEvent{createdAt previousTitle currentTitle}}}}}}' \
+                -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR" \
+                --jq '.data.repository.pullRequest | {title, body, body_edits: {total: .userContentEdits.totalCount, items: [.userContentEdits.nodes[] | {at: .editedAt, text: .diff}]}, renames: {total: .renames.totalCount, items: [.renames.nodes[] | {at: .createdAt, previous: .previousTitle, current: .currentTitle}]}}'
+            TEXT_HISTORY="$(mktemp "${TMPDIR:-/tmp}/review-pr-text.XXXXXX")"
+            if [ "$(status_of core/pr-text-history)" = RAN ]; then
+                cp "$OUTDIR/probes/core/pr-text-history.out" "$TEXT_HISTORY"
+            else
+                : > "$TEXT_HISTORY"
+            fi
+            echo '{"redacted":"the PR text history rebuilt the body and title as of the pinned head; it is not kept, since versions after that head would leak into the replay"}' > "$TEXT_HISTORY.note"
+            redact_probe core/pr-text-history "$TEXT_HISTORY.note" "pinned replay: text versions after the pinned head removed"
+            rm -f "$TEXT_HISTORY.note"
             # a head a force-push replaced is in no ref the fetch brought in
             if [[ "$AT" =~ ^[0-9a-f]{40}$ ]] && ! git -C "$REPO_DIR" rev-parse --verify -q "$AT^{commit}" >/dev/null; then
                 probe core fetch-pinned -- git -C "$REPO_DIR" fetch -q "$REMOTE" "+$AT:refs/review-at/$PR"
@@ -228,11 +257,24 @@ if [ "$MODE" = pr ]; then
     probe core pr-context --needs gh -- "$PR_CONTEXT" --pr "$REPO#$PR" --similar 3
     if [ "$(status_of core/pr-context)" = RAN ]; then
         if [ -n "$PIN" ]; then
-            # what was said after the PR moved past the pinned head is cut out
-            node "$HERE/pinned.mjs" context "$OUTDIR/probes/core/pr-context.out" "$PIN" > "$OUTDIR/pr/context.json"
+            # what was said after the PR moved past the pinned head is cut out,
+            # and the body and title are the ones it had then (or withheld)
+            node "$HERE/pinned.mjs" context "$OUTDIR/probes/core/pr-context.out" "$PIN" ${TEXT_HISTORY:+"$TEXT_HISTORY"} > "$OUTDIR/pr/context.json"
+            redact_probe core/pr-context "$OUTDIR/pr/context.json" "pinned replay: today's body, title and live-only sections removed (pr/context.json)"
         else
             cp "$OUTDIR/probes/core/pr-context.out" "$OUTDIR/pr/context.json"
         fi
+    fi
+    if [ -n "$PIN" ]; then
+        # pr-shas carries today's title; give it the pinned one, or none
+        if [ "$(status_of core/pr-shas)" = RAN ]; then
+            title="$(node "$HERE/pinned.mjs" title "$PIN" "${TEXT_HISTORY:-/dev/null}" 2>/dev/null || true)"
+            jq --arg t "${title:-(title unavailable at the pinned head)}" '.data.repository.pullRequest.title = $t' \
+               "$OUTDIR/probes/core/pr-shas.out" > "$OUTDIR/probes/core/pr-shas.pinned"
+            redact_probe core/pr-shas "$OUTDIR/probes/core/pr-shas.pinned" "pinned replay: title as of the pinned head"
+            rm -f "$OUTDIR/probes/core/pr-shas.pinned"
+        fi
+        [ -z "$TEXT_HISTORY" ] || rm -f "$TEXT_HISTORY"
     fi
     if [ -n "$PIN" ]; then
         # `gh pr checks` reads the live head; a pinned run reads the check

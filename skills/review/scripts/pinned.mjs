@@ -15,12 +15,15 @@
 //       `cutoff` is when the PR moved past SHA: the committer date of the next
 //       PR commit, or the force-push's time. That is an approximation (a
 //       commit is pushed after it is made), and it is null at the current head.
-//   pinned.mjs context <context.json> <resolution.json>
+//   pinned.mjs context <context.json> <resolution.json> [history.json]
 //       Prints the PR context cut to what existed by the cutoff: reviews,
-//       comments, threads and bot findings after it are dropped. Fields that only
-//       describe the PR as it is now (body, claims, tickets, similar PRs, file
-//       list, thread resolution) are kept or removed as listed in
-//       `pinned.live_only`.
+//       comments, threads and bot findings after it are dropped. The body and
+//       title are rebuilt as of the cutoff from history.json (the pr-history
+//       probe); claims, tickets, similar PRs, thread resolution and anything
+//       that cannot be rebuilt are withheld. `pinned.fields` says how each
+//       field was obtained, `pinned.live_only` lists the withheld ones.
+//   pinned.mjs title <resolution.json> <history.json>
+//       Prints the title as of the cutoff, or nothing when it cannot be rebuilt.
 import fs from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -56,9 +59,38 @@ export function resolvePinned({ repoDir, at, live, base, commits = null, pushes 
   return { ok: false, reason: `--at ${at}: ${sha.slice(0, 12)} is not a commit of this pull request (not reachable from its head, and no force-push replaced it)` };
 }
 
-const LIVE_ONLY = ['pr.body', 'pr.title', 'claims', 'linked_tickets', 'similar_prs', 'threads[].resolved'];
+// Body and title are rebuilt as of the cutoff from the PR's edit history;
+// what cannot be rebuilt is withheld, never served as today's value, since
+// text added after the pinned head (often in answer to a review) would hand
+// a replay its answer.
+const WITHHELD = ['claims', 'linked_tickets', 'similar_prs'];
 
-export function pinContext(ctx, pin) {
+// history.body_edits: {total, items: [{at, text}]}, GitHub's userContentEdits,
+// each item the full text of one saved version. Missing items are older than
+// every fetched one, so the newest fetched version at or before the cutoff is
+// right even when the list is truncated.
+export function bodyAt(history, cutoff) {
+  if (!history || typeof history.body !== 'string') return { value: null, how: 'withheld', reason: 'no edit history' };
+  const edits = history.body_edits?.items ?? [];
+  const total = history.body_edits?.total ?? edits.length;
+  if (total === 0) return { value: history.body, how: 'original', reason: 'never edited' };
+  const at = edits.filter((e) => e.at && e.at <= cutoff && typeof e.text === 'string').sort((a, b) => (a.at < b.at ? 1 : -1))[0];
+  if (at) return { value: at.text, how: 'reconstructed', reason: `the version saved at ${at.at}` };
+  return { value: null, how: 'withheld', reason: 'no saved version at or before the cutoff' };
+}
+
+// history.renames: {total, items: [{at, previous, current}]}; the first rename
+// after the cutoff names the title the PR had at it.
+export function titleAt(history, cutoff) {
+  if (!history || typeof history.title !== 'string') return { value: null, how: 'withheld', reason: 'no rename history' };
+  const items = history.renames?.items ?? [];
+  if ((history.renames?.total ?? items.length) > items.length) return { value: null, how: 'withheld', reason: 'rename history truncated' };
+  const after = items.filter((r) => r.at > cutoff).sort((a, b) => (a.at < b.at ? -1 : 1))[0];
+  if (after) return { value: after.previous, how: 'reconstructed', reason: `the title before the rename at ${after.at}` };
+  return { value: history.title, how: items.length ? 'unchanged since the cutoff' : 'original', reason: '' };
+}
+
+export function pinContext(ctx, pin, history = null) {
   const out = structuredClone(ctx);
   const by = (t) => pin.cutoff === null || (t != null && t <= pin.cutoff);
   const cut = (sec, keep, map = (x) => x) => {
@@ -74,11 +106,31 @@ export function pinContext(ctx, pin) {
     (t) => by(t.comments?.[0]?.at),
     (t) => (pin.cutoff === null ? t : { ...t, comments: (t.comments ?? []).filter((c) => by(c.at)), resolved: null, state: 'unknown at the pinned head' }),
   );
-  if (pin.cutoff !== null && out.pr) {
-    // the PR's file list and size are today's; git/files has the pinned head's
-    for (const k of ['files', 'additions', 'deletions', 'changed_files']) delete out.pr[k];
+  if (pin.cutoff === null) {
+    out.pinned = { sha: pin.sha, cutoff: null, cutoff_basis: pin.cutoff_basis, fields: {}, live_only: [] };
+    return out;
   }
-  out.pinned = { sha: pin.sha, cutoff: pin.cutoff, cutoff_basis: pin.cutoff_basis, live_only: pin.cutoff === null ? [] : LIVE_ONLY };
+  const fields = {};
+  const reasons = {};
+  out.pr = out.pr ?? {};
+  // the PR's file list and size are today's; git/files has the pinned head's
+  for (const k of ['files', 'additions', 'deletions', 'changed_files']) delete out.pr[k];
+  const body = bodyAt(history, pin.cutoff);
+  out.pr.body = body.value;
+  if (body.value === null) out.pr.body_note = 'unavailable at pinned head';
+  fields['pr.body'] = body.how;
+  reasons['pr.body'] = body.reason;
+  const title = titleAt(history, pin.cutoff);
+  out.pr.title = title.value;
+  fields['pr.title'] = title.how;
+  reasons['pr.title'] = title.reason;
+  for (const k of WITHHELD) {
+    out[k] = { status: 'unavailable', reason: "withheld in a pinned replay: today's value, not the pinned head's", items: [] };
+    fields[k] = 'withheld';
+  }
+  fields['threads[].resolved'] = 'withheld';
+  const liveOnly = Object.entries(fields).filter(([, how]) => how === 'withheld').map(([k]) => k);
+  out.pinned = { sha: pin.sha, cutoff: pin.cutoff, cutoff_basis: pin.cutoff_basis, fields, reasons, live_only: liveOnly };
   return out;
 }
 
@@ -97,13 +149,27 @@ function main(argv) {
     return;
   }
   if (cmd === 'context') {
-    const [ctxFile, pinFile] = rest;
+    const [ctxFile, pinFile, historyFile] = rest;
     const ctx = JSON.parse(fs.readFileSync(ctxFile, 'utf8'));
     const pin = JSON.parse(fs.readFileSync(pinFile, 'utf8'));
-    console.log(JSON.stringify(pinContext(ctx, pin), null, 2));
+    let history = null;
+    if (historyFile) {
+      try { history = JSON.parse(fs.readFileSync(historyFile, 'utf8')); } catch { history = null; }
+    }
+    console.log(JSON.stringify(pinContext(ctx, pin, history), null, 2));
     return;
   }
-  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] | context <context.json> <resolution.json>');
+  if (cmd === 'title') {
+    // the title as of the cutoff, or nothing when it cannot be rebuilt
+    const [pinFile, historyFile] = rest;
+    const pin = JSON.parse(fs.readFileSync(pinFile, 'utf8'));
+    let history = null;
+    try { history = JSON.parse(fs.readFileSync(historyFile, 'utf8')); } catch { history = null; }
+    const t = pin.cutoff === null ? { value: history?.title ?? null } : titleAt(history, pin.cutoff);
+    if (t.value !== null) console.log(t.value);
+    return;
+  }
+  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] | context <context.json> <resolution.json> [history.json] | title <resolution.json> <history.json>');
   process.exit(2);
 }
 
