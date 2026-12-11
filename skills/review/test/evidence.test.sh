@@ -14,6 +14,7 @@ mkdir -p .github mod/a && printf '*\t@org/all\n/mod/\t@org/mod\n' > .github/CODE
 printf 'module example.com/a\n\ngo 1.22\n' > mod/a/go.mod
 printf 'package a\n\nfunc A() int { return 1 }\n' > mod/a/a.go
 echo "# readme" > README.md
+echo "mod rule: keep the old index one release" > mod/AGENTS.md
 git add -A && git commit -qm base
 git checkout -qb feature
 printf 'package a\n\nfunc A() int { return 2 }\n' > mod/a/a.go
@@ -22,6 +23,8 @@ printf 'package a\n\nfunc A() int { return 2 }\n' > mod/a/a.go
 echo zz > zz.md; git add zz.md
 # the PR rewrites CODEOWNERS to claim everything: owners must still come from base
 printf '*\t@attacker\n' > .github/CODEOWNERS
+# and relaxes a rule file: the rule must still come from base
+echo "mod rule: anything goes" > mod/AGENTS.md
 git commit -qam change
 git checkout -q main && echo more >> README.md && git commit -qam "main moved"
 git checkout -q feature
@@ -75,6 +78,10 @@ st() { jq -r --arg n "$1" '.probes[] | select(.name==$n) | .status' "$m"; }
 [ "$(st core/merge-base)" = RAN ]    || { echo "merge-base"; exit 1; }
 [ "$(st core/staleness)" = RAN ]     || { echo "staleness"; exit 1; }
 [ "$(st core/owners)" = RAN ]        || { echo "owners"; exit 1; }
+[ "$(st core/rule-files)" = RAN ]    || { echo "rule-files: $(st core/rule-files)"; exit 1; }
+jq -e '.rules | any(.path == "mod/AGENTS.md" and .at == "base" and .changed_in_pr and (.applies_to | index("mod/a/a.go")))' "$out/evidence/rules.json" >/dev/null || { echo "rules.json: $(cat "$out/evidence/rules.json")"; exit 1; }
+grep -q "one release" "$out/evidence/rules/mod/AGENTS.md" || { echo "rule must come from the base ref"; exit 1; }
+grep -q "anything goes" "$out/evidence/rules/head/mod/AGENTS.md" || { echo "the PR's edit must sit beside the base rule"; exit 1; }
 [ "$(st core/pr-context)" = UNAVAILABLE ] || { echo "pr-context must be UNAVAILABLE without gh, got $(st core/pr-context)"; exit 1; }
 [ "$(st go-graph/build)" = UNAVAILABLE ]  || { echo "go-graph/build must be UNAVAILABLE without go, got $(st go-graph/build)"; exit 1; }
 grep -q 'return 2' "$out/evidence/git/diff.patch"                 || { echo "diff content"; exit 1; }

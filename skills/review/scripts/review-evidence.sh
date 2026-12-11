@@ -375,6 +375,20 @@ else
     probe core owners --env "BASE=$BASE" -- bash -c 'echo "no CODEOWNERS file at $BASE" >&2; exit 127'
 fi
 
+# ---- rule files -----------------------------------------------------------
+# The AGENTS.md / CLAUDE.md in every directory from the root down to each
+# changed file: the repo's own rules for the code this change touches. Read
+# from the trusted clone at BASE, like CODEOWNERS; a PR's edit to a rule file
+# is copied beside the base one (rules/head/) and flagged, never in its place.
+# Run inside OUTDIR with relative paths so the manifest hash stays equal
+# across run dirs of the same target.
+# shellcheck disable=SC2016  # $OUTDIR, $REPO_DIR and $1 expand inside the probe's bash, by design
+probe core rule-files --env "OUTDIR=$OUTDIR" --env "REPO_DIR=$REPO_DIR" --env "BASE=$BASE" --env "HEAD=$HEAD" -- \
+    bash -c 'cd "$OUTDIR" && rm -rf rules && node "$1" "$REPO_DIR" "$BASE" "$HEAD" < git/files' _ "$HERE/rule-files.mjs"
+if [ "$(status_of core/rule-files)" = RAN ]; then
+    cp "$OUTDIR/probes/core/rule-files.out" "$OUTDIR/rules.json"
+fi
+
 # ---- packs ----------------------------------------------------------------
 PACK_FILES=("$SKILL_DIR/packs.yaml")
 HUD="${HUD_ROOT:-$HOME/hud}"

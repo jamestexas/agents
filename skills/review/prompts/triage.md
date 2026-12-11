@@ -24,6 +24,17 @@ finding constrains that caller, so raise it as an `Observation` addressed
 to that follow-up instead of dropping it, and cite the line that announces
 the caller.
 
+A hazard the PR body or a code comment discloses is mitigated only if its
+harm stays with the operator or author, because disclosure warns only the
+people who read the PR. If its failure can reach anyone else (customers,
+on-call, other teams, a rollback or deploy someone else runs, a shared
+environment), it is a finding that says who would see it and how. This holds
+with no rule file in scope; when one in `rules.json` forbids the hazard, cite
+it as `<rule path>:<line>`. Example: "rolling back past this release fails
+once a second row exists" reaches whoever runs the rollback, so it is a
+finding; "the dev script leaves a temp dir behind" stays with the author, so
+it is mitigated.
+
 Write `{{WORK}}/triage.md` in the skill's table format with the header
 `## Triage — N candidates in, N dispositions out` and the counted footer.
 The `#` cell is a bare integer: the candidate's position in the list above

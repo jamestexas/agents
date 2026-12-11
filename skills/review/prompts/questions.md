@@ -110,7 +110,17 @@ Rules:
     `probes/go-graph/modmap-impact.out` or `probes/structure-*/paths.out`
     when present. This row makes the skip a decision rather than an
     omission.
-11. Escape `|` inside a cell as `\|`.
-12. End with: `Questions asked: N.`
+11. When the PR body or a code comment discloses a hazard, write one row
+    asking who its failure reaches and how they would see it, since saying
+    so only protects the operator and author. The settler is the disclosing
+    line plus the code that decides who meets the failure.
+12. When `rules.json` lists rule files (`AGENTS.md`, `CLAUDE.md`, copied
+    under `rules/` at the base ref), write one row per rule the diff
+    plausibly touches, asking whether the change obeys it, citing
+    `rules/<path>` line N and the hunk. A rule file the PR edits or adds
+    (under `rules/head/`) gets one row asking whether the edit relaxes a
+    rule this change would otherwise break.
+13. Escape `|` inside a cell as `\|`.
+14. End with: `Questions asked: N.`
 
 Write nothing else. Do not answer, do not review.
