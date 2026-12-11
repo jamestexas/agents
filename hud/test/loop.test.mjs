@@ -8,7 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { BACKOFF_BASE, lastJsonObject, stillRunning, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
+import { BACKOFF_BASE, awaitingFor, lastJsonObject, stillRunning, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
 
@@ -446,6 +446,80 @@ test("done.equals takes a list: a mark that moves on after the act stays done", 
   assert.ok(!isDone(root, { done: { ...d.done, equals: { head: ["{head}"], phase: "posted" } } }, { number: 2, head: "x" }), "list values are filled too");
   assert.ok(isDone(root, { done: { ...d.done, equals: { head: ["{head}"], phase: "posted" } } }, { number: 2, head: "h" }));
   assert.ok(validateDef({ ...RAW, done: { file: "x", equals: { phase: [] } } }, "example").errors.some((e) => e.includes("done.equals")), "an empty list matches nothing");
+});
+
+test("done.awaiting: a mark that is done but waits on the operator is held, not done, and not dispatched again", () => {
+  const d = def({ done: { file: "out/{number}.json", equals: { gen: "{generation}" }, awaiting: { equals: { phase: "rendered" }, reason: "rendered {verdict} at {generation}, not posted" } } });
+  assert.deepEqual(d.done.awaiting, { equals: { phase: "rendered" }, reason: "rendered {verdict} at {generation}, not posted", hold_kind: "you" });
+  const awaiting = () => ({ awaiting: "rendered APPROVE at g1, not posted", hold_kind: "you" });
+  const p = plan(d, null, [item("a")], NOW, { doneAlready: awaiting });
+  assert.equal(p.dispatch.length, 0, "an awaiting mark is never re-run");
+  assert.equal(p.state.items.a.status, "held");
+  assert.equal(p.state.items.a.reason, "rendered APPROVE at g1, not posted");
+  assert.equal(p.state.items.a.hold_kind, "you");
+  assert.deepEqual(p.notices.map((n) => [n.kind, n.hold_kind, n.text]), [["hold", "you", "rendered APPROVE at g1, not posted"]]);
+  // The next pass, still awaiting: no second announcement.
+  const again = plan(d, p.state, [item("a")], NOW, { doneAlready: awaiting });
+  assert.equal(again.dispatch.length, 0);
+  assert.deepEqual(again.notices, []);
+  // Posted: the mark now matches equals and not awaiting, so the item is done.
+  const posted = plan(d, again.state, [item("a")], NOW, { doneAlready: () => true });
+  assert.equal(posted.state.items.a.status, "done");
+  assert.equal(posted.state.items.a.awaiting ?? null, null);
+});
+
+test("done.awaiting re-checks an item recorded done, so a run that only rendered resurfaces; a done item whose mark is gone stays done", () => {
+  const d = def({ done: { file: "out/{number}.json", equals: { gen: "{generation}" }, awaiting: { equals: { phase: "rendered" } } } });
+  const prev = plan(d, null, [item("a"), item("b")], NOW, { doneAlready: () => true }).state;
+  assert.equal(prev.items.a.status, "done");
+  const p = plan(d, prev, [item("a"), item("b")], NOW, { doneAlready: (it) => (it.id === "a" ? { awaiting: "the act finished; its result waits on you", hold_kind: "you" } : false) });
+  assert.equal(p.state.items.a.status, "held");
+  assert.equal(p.state.items.b.status, "done", "a mark that cannot be read is not new work");
+  assert.equal(p.dispatch.length, 0);
+});
+
+test("done.awaiting is checked: equals must be a non-empty object, reason and hold_kind strings", () => {
+  const bad = (awaiting) => validateDef({ ...RAW, done: { file: "x", awaiting } }, "example").errors.some((e) => e.includes("done.awaiting"));
+  assert.ok(bad({}));
+  assert.ok(bad({ equals: {} }));
+  assert.ok(bad({ equals: { phase: "rendered" }, reason: 3 }));
+  assert.ok(bad({ equals: { phase: "rendered" }, hold_kind: "" }));
+  assert.ok(!bad({ equals: { phase: ["rendered"] }, reason: "r", hold_kind: "you" }));
+  assert.equal(def().done.awaiting, null, "off unless named");
+});
+
+test("awaitingFor fills the reason from the mark and the item; a mark outside awaiting.equals is plain done", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "runs"), { recursive: true });
+  const d = { done: { file: "runs/{number}.json", equals: { head: "{head}", phase: ["rendered", "posted"] }, not: {}, awaiting: { equals: { phase: "rendered" }, reason: "rendered {verdict} at {head}, not posted", hold_kind: "you" } } };
+  fs.writeFileSync(path.join(root, "runs/1.json"), JSON.stringify({ head: "h", phase: "rendered", verdict: "APPROVE" }));
+  fs.writeFileSync(path.join(root, "runs/2.json"), JSON.stringify({ head: "h", phase: "posted", verdict: "APPROVE" }));
+  assert.deepEqual(awaitingFor(root, d, { number: 1, head: "h" }), { awaiting: "rendered APPROVE at h, not posted", hold_kind: "you" });
+  assert.equal(awaitingFor(root, d, { number: 2, head: "h" }), null);
+  assert.equal(awaitingFor(root, d, { number: 3, head: "h" }), null, "no mark, nothing awaits");
+  const plain = { done: { ...d.done, awaiting: { equals: { phase: "rendered" }, reason: null, hold_kind: "you" } } };
+  assert.match(awaitingFor(root, plain, { number: 1, head: "h" }).awaiting, /waits on you/);
+});
+
+test("a request for an item whose result awaits the operator is not settled until it is posted", async (t) => {
+  const root = loopTree(t, {
+    request: ["node", "-e", "0", "{ref}"],
+    done: { file: "out/{number}.json", equals: { gen: "{generation}", phase: ["rendered", "posted"] }, awaiting: { equals: { phase: "rendered" } } },
+  });
+  fs.mkdirSync(path.join(root, "out"), { recursive: true });
+  fs.writeFileSync(path.join(root, "out/5.json"), JSON.stringify({ gen: "g1", phase: "rendered" }));
+  addRequest(root, "example", "o/r#5");
+  const one = async () => [item("o/r#5", { number: 5 })];
+  await tick(root, "example", { discover: one, discoverOne: one });
+  let s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items["o/r#5"].status, "held");
+  assert.equal(readRequests(root, "example").length, 1, "the request stands while the result waits");
+  fs.writeFileSync(path.join(root, "out/5.json"), JSON.stringify({ gen: "g1", phase: "posted" }));
+  await tick(root, "example", { discover: one, discoverOne: one });
+  s = JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
+  assert.equal(s.items["o/r#5"].status, "done");
+  assert.equal(readRequests(root, "example").length, 0, "settled once posted");
 });
 
 test("discover output is one JSON array or one object per line", () => {

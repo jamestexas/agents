@@ -191,6 +191,23 @@ test('send: refuses a head other than the staged one, a moved or closed PR, an o
   assert.match(send(run, HEAD, { runGh: never }).reasons.join(), /nothing staged/);
 });
 
+test('send: a review the operator already posted by hand at this head is recorded, not sent again', () => {
+  const recorded = [];
+  const reviews = [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2099-01-01T00:00:00Z', commit: { oid: HEAD } }];
+  const gh = fakeGh({ reviews });
+  const r = send(staged(), HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /you already posted APPROVED at this head: https:\/\/github.com\/owner\/repo\/pull\/1; recorded/);
+  assert.equal(gh.calls.filter((c) => c.args[0] === 'api').length, 0, 'nothing is posted');
+  assert.deepEqual(recorded[0].slice(1), ['https://github.com/owner/repo/pull/1', 'APPROVED']);
+});
+
+test('send: a review of mine at an older head does not stop the post', () => {
+  const reviews = [{ author: { login: 'me' }, state: 'COMMENTED', submittedAt: '2000-01-01T00:00:00Z', commit: { oid: 'older' } }];
+  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
 test('send: a refused review is reported and not recorded', () => {
   const recorded = [];
   const r = send(staged(), HEAD, { runGh: fakeGh({ post: null }), record: (...a) => recorded.push(a) });

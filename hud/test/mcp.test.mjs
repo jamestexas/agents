@@ -37,14 +37,15 @@ test("findRun: the newest run of that repo and number, not another repo's", () =
   assert.equal(findRun(root, "not a ref"), null);
 });
 
-test("review_preview rechecks from the review's repo, then freshness, postable and stage", () => {
+test("review_preview rechecks from the review's repo, records a review posted by hand, then freshness, postable and stage", () => {
   const root = tree();
   const run = stub();
   const r = call("review_preview", { pr: "o/r#7" }, { root, run });
   assert.equal(r.isError, false);
-  assert.deepEqual(run.calls.map((c) => path.basename(c.args[0])), ["review-evidence.sh", "freshness.mjs", "postable.mjs", "post.mjs"]);
+  assert.deepEqual(run.calls.map((c) => path.basename(c.args[0])), ["review-evidence.sh", "posted-at-head.mjs", "freshness.mjs", "postable.mjs", "post.mjs"]);
   assert.equal(run.calls[0].cwd, "/repo");
-  assert.deepEqual(run.calls[3].args.slice(-1), ["stage"]);
+  assert.deepEqual(run.calls[1].args.slice(-1), ["--record"]);
+  assert.deepEqual(run.calls[4].args.slice(-1), ["stage"]);
 });
 
 test("review_preview reports a refused stage as an error", () => {

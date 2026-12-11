@@ -135,6 +135,19 @@ export function validateDef(raw, name) {
   if (done && done.equals !== undefined && !(isObject(done.equals) && Object.values(done.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push("done.equals must be an object of field: value or field: [values]");
   if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
   if (done && done.not !== undefined && !isObject(done.not)) errors.push("done.not must be an object of field: value");
+  const awaiting = done && done.awaiting !== undefined ? done.awaiting : undefined;
+  if (
+    awaiting !== undefined &&
+    !(
+      isObject(awaiting) &&
+      isObject(awaiting.equals) &&
+      Object.keys(awaiting.equals).length > 0 &&
+      Object.values(awaiting.equals).every((v) => !Array.isArray(v) || v.length > 0) &&
+      (awaiting.reason === undefined || typeof awaiting.reason === "string") &&
+      (awaiting.hold_kind === undefined || (typeof awaiting.hold_kind === "string" && awaiting.hold_kind))
+    )
+  )
+    errors.push("done.awaiting must be { equals: {field: value or [values]}, reason?: string, hold_kind?: string }");
   return {
     errors,
     def: {
@@ -154,7 +167,17 @@ export function validateDef(raw, name) {
         ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [], outcomes: strList(notify.outcomes) ? notify.outcomes : [] }
         : null,
       act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null },
-      done: done ? { file: done.file, equals: done.equals ?? {}, not: done.not ?? {}, stores: done.stores === true } : null,
+      done: done
+        ? {
+            file: done.file,
+            equals: done.equals ?? {},
+            not: done.not ?? {},
+            stores: done.stores === true,
+            awaiting: isObject(done.awaiting)
+              ? { equals: done.awaiting.equals, reason: typeof done.awaiting.reason === "string" ? done.awaiting.reason : null, hold_kind: done.awaiting.hold_kind || "you" }
+              : null,
+          }
+        : null,
     },
   };
 }
@@ -389,8 +412,20 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       continue;
     }
     if (rec.status === "skipped" || rec.status === "held") Object.assign(rec, { status: "new", reason: null });
-    const doneBy = rec.status !== "done" ? doneAlready(item) : false;
-    if (doneBy) {
+    // With done.awaiting, an item recorded done is asked again: its mark may
+    // say the act finished but its result waits on the operator (a verdict
+    // rendered, not posted). Such an item is held, never re-run, and comes
+    // back to done once the mark moves on.
+    const doneBy = rec.status !== "done" || def.done?.awaiting ? doneAlready(item) : false;
+    if (isObject(doneBy) && typeof doneBy.awaiting === "string") {
+      const kind = typeof doneBy.hold_kind === "string" && doneBy.hold_kind ? doneBy.hold_kind : "you";
+      if (doneBy.awaiting !== (rec.awaiting ?? null)) notices.push({ id: item.id, lane, kind: "hold", hold_kind: kind, text: doneBy.awaiting, url: rec.url, title: rec.title });
+      Object.assign(rec, { status: "held", reason: doneBy.awaiting, awaiting: doneBy.awaiting, hold_kind: kind, next_at: null });
+      skipped.push({ id: item.id, lane, reason: `held: ${doneBy.awaiting}` });
+      continue;
+    }
+    rec.awaiting = null;
+    if (doneBy && rec.status !== "done") {
       // Done some other way (by hand, by an earlier loop, on another
       // machine): record where, act on nothing.
       Object.assign(rec, { status: "done", reason: null, next_at: null, finished: now.toISOString(), done_by: typeof doneBy === "string" ? doneBy : null });
@@ -512,6 +547,11 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
  * preliminary pass, a dry run.
  */
 export function isDone(root, def, vars) {
+  return doneMark(root, def, vars) !== null;
+}
+
+/** The JSON of the first file that satisfies the done test (see isDone), or null. */
+export function doneMark(root, def, vars) {
   const pattern = fill(def.done.file, vars);
   const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
   const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, Array.isArray(v) ? v.map(filled) : filled(v)]));
@@ -523,9 +563,35 @@ export function isDone(root, def, vars) {
     } catch {
       continue;
     }
-    if (Object.entries(want).every(([k, v]) => (Array.isArray(v) ? v.includes(data?.[k]) : data?.[k] === v)) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return true;
+    if (Object.entries(want).every(([k, v]) => (Array.isArray(v) ? v.includes(data?.[k]) : data?.[k] === v)) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return data;
   }
-  return false;
+  return null;
+}
+
+/**
+ * With done.awaiting: whether the done mark says the act finished but its
+ * result waits on the operator, as `{awaiting: <reason>, hold_kind}`, else
+ * null. The reason is filled from the mark's own scalar fields, then the
+ * item's, so "rendered {verdict} at {head}, not posted" reads the run.
+ */
+export function awaitingFor(root, def, vars) {
+  const aw = def.done?.awaiting;
+  if (!aw) return null;
+  const data = doneMark(root, def, vars);
+  if (!isObject(data)) return null;
+  const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
+  const match = Object.entries(aw.equals).every(([k, v]) => (Array.isArray(v) ? v.map(filled).includes(data[k]) : data[k] === filled(v)));
+  if (!match) return null;
+  const scalars = Object.fromEntries(Object.entries(data).filter(([, v]) => ["string", "number", "boolean"].includes(typeof v)).map(([k, v]) => [k, String(v)]));
+  let reason = "the act finished; its result waits on you";
+  if (aw.reason) {
+    try {
+      reason = fill(aw.reason, { ...vars, ...scalars });
+    } catch {
+      reason = aw.reason;
+    }
+  }
+  return { awaiting: reason, hold_kind: aw.hold_kind || "you" };
 }
 
 /** Paths under root matching a pattern whose segments may contain `*`. */
@@ -963,9 +1029,10 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   const doneAlready = (item) => {
     try {
       const vars = varsFor(item, { root });
-      if (isDone(root, def, vars)) return true;
+      if (isDone(root, def, vars)) return awaitingFor(root, def, vars) ?? true;
       const other = stores.find((st) => isDone(st.path, def, vars));
-      return other ? other.name : false;
+      if (!other) return false;
+      return awaitingFor(other.path, def, vars) ?? other.name;
     } catch {
       return false; // a template the item cannot fill: not provably done
     }
