@@ -35,6 +35,14 @@ once a second row exists" reaches whoever runs the rollback, so it is a
 finding; "the dev script leaves a temp dir behind" stays with the author, so
 it is mitigated.
 
+When a rule in `rules.json` forbids a hazard, existing code with the same
+shape does not mitigate it and is not a "status quo" drop: the precedent may
+predate the rule, may have been let through, or may be a defect itself. Rank
+the finding as the rule implies and cite the rule; name the precedent as
+context and as a possible follow-up of its own. Example: "an earlier change
+in this file also dropped the old index in the same release" does not lower
+a finding the rule says blocks.
+
 Write `{{WORK}}/triage.md` in the skill's table format with the header
 `## Triage — N candidates in, N dispositions out` and the counted footer.
 The `#` cell is a bare integer: the candidate's position in the list above
