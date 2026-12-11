@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--at <sha> [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--at <sha> [--as-of <time>] [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -497,15 +497,24 @@ early signal, and every other candidate on it is unrefuted.
 
 `--at <sha>` reviews the PR as it was at an earlier head, so an eval can
 replay a review and score it against what happened afterwards. The sha (full,
-or a unique prefix of a commit the clone has) must be one of the PR's commits
-or a head a force-push replaced; the evidence script refuses anything else.
+or a unique prefix of a commit the clone has) must be one of the PR's commits,
+a head a force-push replaced, or an earlier head such a push rewrote away (an
+ancestor of the replaced head, not on the base); the evidence script refuses
+anything else.
+
+`--as-of <time>` (RFC 3339) is the time of the review being replayed. What
+was said after the cutoff, the earlier of that time and when the PR moved
+past the pinned head, is cut out. Pass it for every eval replay: without it
+the cutoff is only when the PR moved on, so reviews posted in between (the
+replayed review's own later correction among them) reach the replay, and a
+head the PR never moved past is refused outright.
 
 - **Where it lands.** Never over the PR's `review.md`: the note is
   `<PR folder>/pinned/<sha, 12 chars>/review.md` and the run directory the
   `raw/` beside it, or, with `--out <dir>`, `<dir>/review.md` and
   `<dir>/raw/`. Skip the "already reviewed elsewhere" check.
 - **Phase 1.** Pass `pinned=<sha>` to `state.mjs init --pending` and
-  `--at <sha>` to `review-evidence.sh`. The worktree, diff, checks and
+  `--at <sha>` (and `--as-of <time>`) to `review-evidence.sh`. The worktree, diff, checks and
   `pr/context.json` are the pinned head's (`target.json` says how it was
   resolved and where the context was cut); a re-review flag (`--since`,
   `--engage`) does not combine with it.
@@ -516,7 +525,9 @@ or a head a force-push replaced; the evidence script refuses anything else.
   resolution are withheld, since only today's values exist and text added
   after a review can carry its answer (`pr/context.json` `pinned.fields`
   says how each field was obtained). Probe outputs that held later text are
-  replaced, and the manifest marks them `redacted`. Only check runs are read
+  replaced, and the manifest marks them `redacted`; `pr-shas` keeps the
+  pinned title and drops today's review decision and open, merged and draft
+  state. Only check runs are read
   at the pinned head, not commit statuses.
 - **Never posted.** `--post` with `--at` stops before phase 1.
   `check.mjs` prints `pinned: <sha> — a replay at an earlier head, not

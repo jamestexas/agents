@@ -3,18 +3,30 @@
 // a head it had earlier. An eval replays past reviews this way.
 //
 //   pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE]
-//       Prints {sha, how, cutoff, cutoff_basis} as JSON, or exits 1 with the
-//       reason on stderr. SHA may be a unique prefix of a commit in D. It is
-//       accepted when it is the PR's current head (`how: current`), one of
-//       the PR's commits (`how: ancestor`), or a head a force-push replaced
-//       (`how: force-pushed`). FILE is the PR's history from GitHub:
-//       {commits: [{oid, at}], pushes: [{before, after, at}]}. Its commit list
-//       is what decides membership, since a PR merged with a merge commit has
-//       its commits on the base branch too; without it, membership falls back
-//       to git: reachable from the live head and not from the base.
-//       `cutoff` is when the PR moved past SHA: the committer date of the next
-//       PR commit, or the force-push's time. That is an approximation (a
-//       commit is pushed after it is made), and it is null at the current head.
+//                      [--as-of TIME] [--remote NAME]
+//       Prints {sha, how, cutoff, cutoff_basis, moved_at, as_of} as JSON, or
+//       exits 1 with the reason on stderr. SHA may be a unique prefix of a
+//       commit in D. It is accepted when it is the PR's current head
+//       (`how: current`), one of the PR's commits (`how: ancestor`), a head a
+//       force-push replaced (`how: force-pushed`), or an earlier head that a
+//       force-push later rewrote away: an ancestor of a replaced head that is
+//       not on the base (`how: before-force-push`; replaced heads missing from
+//       D are fetched from NAME by sha). FILE is the PR's history from GitHub
+//       (`pinned.mjs history`): {commits: [{oid, at}], pushes: [{before,
+//       after, at}]}. Its commit list is what decides membership, since a PR
+//       merged with a merge commit has its commits on the base branch too;
+//       without it, membership falls back to git: reachable from the live
+//       head and not from the base.
+//       `moved_at` is when the PR moved past SHA: the committer date of the
+//       next commit, or the force-push's time (an approximation: a commit is
+//       pushed after it is made); null at a head it never moved past.
+//       `cutoff` is the earlier of `moved_at` and TIME. Without --as-of, a
+//       head the PR never moved past is refused: nothing would bound what the
+//       replay reads, so reviews posted later (a correction of the very
+//       review being replayed, say) would leak into it.
+//   pinned.mjs history --repo OWNER/NAME --pr N
+//       Prints the PR's history for `resolve --history` from GitHub, every
+//       page of commits and of force-push events.
 //   pinned.mjs context <context.json> <resolution.json> [history.json]
 //       Prints the PR context cut to what existed by the cutoff: reviews,
 //       comments, threads and bot findings after it are dropped. The body and
@@ -33,7 +45,30 @@ const git = (dir, ...args) => {
   return { ok: r.status === 0, out: (r.stdout ?? '').trim() };
 };
 
-export function resolvePinned({ repoDir, at, live, base, commits = null, pushes = [] }) {
+const iso = (t) => (t ? new Date(t).toISOString().replace(/\.\d{3}Z$/, 'Z') : null);
+
+// The cutoff a replay reads by: the earlier of when the PR moved past the
+// pinned head and the --as-of time. With neither, nothing bounds it.
+export function withCutoff(res, asOf) {
+  if (!res.ok) return res;
+  const moved = res.cutoff;
+  const out = { ...res, moved_at: moved, as_of: asOf ?? null };
+  if (asOf && (!moved || asOf < moved)) return { ...out, cutoff: asOf, cutoff_basis: 'the --as-of time' };
+  if (moved) return out;
+  return { ok: false, reason: `--at ${res.sha.slice(0, 12)} is a head the pull request never moved past (${res.cutoff_basis}); give --as-of <time>, the time of the review being replayed, or everything said since would leak into the replay` };
+}
+
+export function resolvePinned({ repoDir, at, live, base, commits = null, pushes = [], asOf = null, remote = null }) {
+  if (asOf != null) {
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(String(asOf)) || Number.isNaN(Date.parse(asOf))) {
+      return { ok: false, reason: `--as-of ${asOf}: not an RFC 3339 time (e.g. 2026-01-02T15:04:05Z)` };
+    }
+    asOf = iso(asOf);
+  }
+  return withCutoff(resolveHead({ repoDir, at, live, base, commits, pushes, remote }), asOf);
+}
+
+function resolveHead({ repoDir, at, live, base, commits, pushes, remote }) {
   if (!/^[0-9a-f]{4,40}$/i.test(String(at ?? ''))) return { ok: false, reason: `--at ${at}: not a commit sha` };
   const r = git(repoDir, 'rev-parse', '--verify', '-q', `${at}^{commit}`);
   if (!r.ok) {
@@ -56,7 +91,55 @@ export function resolvePinned({ repoDir, at, live, base, commits = null, pushes 
   }
   const push = pushes.find((p) => p.before === sha);
   if (push) return { ok: true, sha, how: 'force-pushed', cutoff: push.at ?? null, cutoff_basis: 'the force-push that replaced it' };
-  return { ok: false, reason: `--at ${at}: ${sha.slice(0, 12)} is not a commit of this pull request (not reachable from its head, and no force-push replaced it)` };
+  // An earlier head, then normal pushes, then a force-push that rewrote them
+  // all: SHA is in no commit list and is no push's `before`, but it is an
+  // ancestor of one. The newest replaced head is tried first.
+  if (!isAnc(sha, base)) {
+    const have = (oid) => git(repoDir, 'cat-file', '-e', `${oid}^{commit}`).ok;
+    for (const p of [...pushes].filter((x) => x.before).sort((a, b) => String(b.at).localeCompare(String(a.at)))) {
+      if (!have(p.before) && remote) spawnSync('git', ['-C', repoDir, 'fetch', '-q', remote, `+${p.before}:refs/review-at/before-${p.before.slice(0, 12)}`]);
+      if (!have(p.before) || !isAnc(sha, p.before)) continue;
+      const next = sha === p.before ? '' : git(repoDir, 'log', '--reverse', '--format=%cI', `${sha}..${p.before}`).out.split('\n')[0];
+      return next
+        ? { ok: true, sha, how: 'before-force-push', cutoff: nextOf(next), cutoff_basis: 'committer date of the next commit, in history a force-push later replaced' }
+        : { ok: true, sha, how: 'before-force-push', cutoff: p.at ?? null, cutoff_basis: 'the force-push that replaced it' };
+    }
+  }
+  return { ok: false, reason: `--at ${at}: ${sha.slice(0, 12)} is not a commit of this pull request (not reachable from its head, from a head a force-push replaced, or replaced by one)` };
+}
+
+// Every page of the PR's commits and force-push events, as {commits, pushes}.
+export function fetchHistory({ repo, pr, gh = 'gh' }) {
+  const [owner, name] = String(repo).split('/');
+  const page = (query, pick, after) => {
+    const args = ['api', 'graphql', '-f', `query=${query}`, '-F', `o=${owner}`, '-F', `r=${name}`, '-F', `n=${pr}`];
+    if (after) args.push('-f', `c=${after}`);
+    const r = spawnSync(gh, args, { encoding: 'utf8', maxBuffer: 64 << 20 });
+    if (r.status !== 0) throw new Error(`gh: ${(r.stderr ?? '').trim() || `exit ${r.status}`}`);
+    return pick(JSON.parse(r.stdout).data.repository.pullRequest);
+  };
+  const all = (query, pick, map) => {
+    const out = [];
+    let after = null;
+    for (let i = 0; i < 1000; i++) {
+      const conn = page(query, pick, after);
+      out.push(...(conn.nodes ?? []).map(map));
+      if (!conn.pageInfo?.hasNextPage) return out;
+      after = conn.pageInfo.endCursor;
+    }
+    throw new Error('history: more than 1000 pages');
+  };
+  const commits = all(
+    'query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){commits(first:100,after:$c){pageInfo{hasNextPage endCursor} nodes{commit{oid committedDate}}}}}}',
+    (p) => p.commits,
+    (x) => ({ oid: x.commit.oid, at: x.commit.committedDate }),
+  );
+  const pushes = all(
+    'query($o:String!,$r:String!,$n:Int!,$c:String){repository(owner:$o,name:$r){pullRequest(number:$n){timelineItems(first:100,after:$c,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){pageInfo{hasNextPage endCursor} nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}}}}}}',
+    (p) => p.timelineItems,
+    (x) => ({ before: x.beforeCommit?.oid ?? null, after: x.afterCommit?.oid ?? null, at: x.createdAt }),
+  );
+  return { commits, pushes };
 }
 
 // Body and title are rebuilt as of the cutoff from the PR's edit history;
@@ -142,10 +225,20 @@ function main(argv) {
     if (opt('history')) {
       try { history = JSON.parse(fs.readFileSync(opt('history'), 'utf8')); } catch { history = {}; }
     }
-    const r = resolvePinned({ repoDir: opt('repo-dir') ?? '.', at: opt('at'), live: opt('live'), base: opt('base'), commits: history.commits ?? null, pushes: history.pushes ?? [] });
+    const r = resolvePinned({ repoDir: opt('repo-dir') ?? '.', at: opt('at'), live: opt('live'), base: opt('base'), commits: history.commits ?? null, pushes: history.pushes ?? [], asOf: opt('as-of') ?? null, remote: opt('remote') ?? null });
     if (!r.ok) { console.error(r.reason); process.exit(1); }
     const { ok, ...res } = r;
     console.log(JSON.stringify(res));
+    return;
+  }
+  if (cmd === 'history') {
+    const opt = (n) => { const i = rest.indexOf(`--${n}`); return i >= 0 ? rest[i + 1] : undefined; };
+    try {
+      console.log(JSON.stringify(fetchHistory({ repo: opt('repo'), pr: opt('pr') })));
+    } catch (e) {
+      console.error(e.message);
+      process.exit(1);
+    }
     return;
   }
   if (cmd === 'context') {
@@ -169,7 +262,7 @@ function main(argv) {
     if (t.value !== null) console.log(t.value);
     return;
   }
-  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] | context <context.json> <resolution.json> [history.json] | title <resolution.json> <history.json>');
+  console.error('usage: pinned.mjs resolve --repo-dir D --at SHA --live REF --base REF [--history FILE] [--as-of TIME] [--remote NAME] | history --repo OWNER/NAME --pr N | context <context.json> <resolution.json> [history.json] | title <resolution.json> <history.json>');
   process.exit(2);
 }
 

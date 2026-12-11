@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Offline --at: a local bare repo stands in for GitHub and a fake `gh` answers
 # the PR's shas and history. A pinned run reviews an earlier head in its own
-# worktree, refuses a sha the PR never had, and reaches a head a force-push
-# replaced by fetching it by sha.
+# worktree, refuses a sha the PR never had, reaches a head a force-push
+# replaced (or an earlier head that push rewrote away) by fetching it by sha,
+# and replays a head the PR never moved past only with --as-of.
 set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 EV="$HERE/../scripts/review-evidence.sh"
@@ -21,7 +22,8 @@ git checkout -qb pr1
 echo one > a.txt; GIT_COMMITTER_DATE=2026-01-02T00:00:00Z git commit -qam c1; c1="$(git rev-parse HEAD)"
 echo two > a.txt; GIT_COMMITTER_DATE=2026-01-03T00:00:00Z git commit -qam c2; c2="$(git rev-parse HEAD)"
 git checkout -q main; git checkout -qb gone
-echo old > a.txt; git commit -qam "a head a force-push replaced"; gone="$(git rev-parse HEAD)"
+echo older > a.txt; GIT_COMMITTER_DATE=2026-01-01T06:00:00Z git commit -qam "an earlier head the force-push rewrote away"; gone1="$(git rev-parse HEAD)"
+echo old > a.txt; GIT_COMMITTER_DATE=2026-01-01T07:00:00Z git commit -qam "a head a force-push replaced"; gone="$(git rev-parse HEAD)"
 git checkout -q main
 remote="$tmp/gh/acme/widget"; mkdir -p "$(dirname "$remote")"
 git clone -q --bare "$src" "$remote"
@@ -34,6 +36,7 @@ clone="$tmp/clone"
 git clone -q --no-local "$remote" "$clone"   # a local clone would hard-link every object, the replaced head too
 git -C "$clone" remote rename origin upstream
 git -C "$clone" rev-parse --verify -q "$gone^{commit}" >/dev/null && { echo "the clone must not have the replaced head yet"; exit 1; }
+git -C "$clone" rev-parse --verify -q "$gone1^{commit}" >/dev/null && { echo "the clone must not have the rewritten-away head yet"; exit 1; }
 
 bin="$tmp/bin"; mkdir -p "$bin"
 cat > "$bin/gh" <<'EOF'
@@ -44,12 +47,19 @@ if [ "$1 $2" = "api graphql" ]; then
         # a version and a rename from after the pinned head's cutoff (2026-01-03)
         echo '{"title":"t","body":"LEAKED-AFTER-REVIEW","body_edits":{"total":2,"items":[{"at":"2026-01-04T00:00:00Z","text":"LEAKED-AFTER-REVIEW"},{"at":"2026-01-01T00:00:00Z","text":"as opened"}]},"renames":{"total":1,"items":[{"at":"2026-01-04T00:00:00Z","previous":"t-then","current":"t"}]}}'
         exit 0 ;;
-    *timelineItems*)
-        printf '{"commits":[{"oid":"%s","at":"2026-01-02T00:00:00Z"},{"oid":"%s","at":"2026-01-03T00:00:00Z"}],"pushes":[{"before":"%s","after":"%s","at":"2026-01-01T12:00:00Z"}]}\n' "$C1" "$C2" "$GONE" "$C1"
+    *HEAD_REF_FORCE_PUSHED_EVENT*)
+        # two pages, so the history has to follow the cursor to find the push
+        case "$*" in
+        *c=p2*) printf '{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"createdAt":"2026-01-01T12:00:00Z","beforeCommit":{"oid":"%s"},"afterCommit":{"oid":"%s"}}]}}}}}\n' "$GONE" "$C1" ;;
+        *) echo '{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":true,"endCursor":"p2"},"nodes":[]}}}}}' ;;
+        esac
+        exit 0 ;;
+    *"commits(first"*)
+        printf '{"data":{"repository":{"pullRequest":{"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"commit":{"oid":"%s","committedDate":"2026-01-02T00:00:00Z"}},{"commit":{"oid":"%s","committedDate":"2026-01-03T00:00:00Z"}}]}}}}}\n' "$C1" "$C2"
         exit 0 ;;
     esac
     head="$(git -C "$FAKE_REMOTE" rev-parse refs/pull/1/head)"; base="$(git -C "$FAKE_REMOTE" rev-parse main)"
-    printf '{"data":{"repository":{"pullRequest":{"number":1,"title":"t","state":"OPEN","author":{"login":"alice"},"headRefOid":"%s","baseRefOid":"%s","baseRefName":"main","headRefName":"pr1"}}}}\n' "$head" "$base"
+    printf '{"data":{"repository":{"pullRequest":{"number":1,"title":"t","state":"OPEN","reviewDecision":"CHANGES_REQUESTED","author":{"login":"alice"},"headRefOid":"%s","baseRefOid":"%s","baseRefName":"main","headRefName":"pr1"}}}}\n' "$head" "$base"
     exit 0
 fi
 case "$*" in *check-runs*) echo '[{"name":"build","state":"FAILURE","link":"x","workflow":""}]'; exit 0 ;; esac
@@ -83,6 +93,11 @@ for n in core/pr-text-history core/pr-shas; do
         || { echo "the manifest must record the redaction of $n"; exit 1; }
 done
 [ -z "$(ls "$TMPDIR" | grep review-pr-text || true)" ] || { echo "the temp text history must be removed"; exit 1; }
+# today's review decision reflects reviews after the cutoff; it is dropped
+[ "$(jq -r .data.repository.pullRequest.reviewDecision "$run1/evidence/probes/core/pr-shas.out")" = null ] \
+    || { echo "pr-shas must not carry today's review decision in a pinned run"; exit 1; }
+[ "$(jq -r .as_of "$t")" = null ] && [ "$(jq -r .moved_at "$t")" = 2026-01-03T00:00:00Z ] \
+    || { echo "target.json must record moved_at and a null as_of: $(cat "$t")"; exit 1; }
 bash "$EV" --cleanup "$run1" 2>/dev/null
 [ ! -d "$wt" ] || { echo "cleanup must remove the pinned worktree"; exit 1; }
 
@@ -100,7 +115,31 @@ bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$gone" --out "$run3" 2>/
 [ "$(jq -r .pinned_how "$run3/evidence/target.json")" = force-pushed ] || { echo "how: $(jq -r .pinned_how "$run3/evidence/target.json")"; exit 1; }
 bash "$EV" --cleanup "$run3" 2>/dev/null
 
-# 4. --at belongs to PR mode
+# 4. a head the PR never moved past needs --as-of; with it, the cutoff is that time
+if out="$(bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$c2" --out "$tmp/run5" 2>&1)"; then
+    echo "--at the current head without --as-of must fail"; exit 1
+fi
+grep -q "never moved past" <<<"$out" || { echo "the refusal must ask for --as-of: $out"; exit 1; }
+run6="$tmp/run6"
+bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$c2" --as-of 2026-01-03T12:00:00Z --out "$run6" 2>/dev/null
+t6="$run6/evidence/target.json"
+[ "$(jq -r .cutoff "$t6")" = 2026-01-03T12:00:00Z ] && [ "$(jq -r .as_of "$t6")" = 2026-01-03T12:00:00Z ] && [ "$(jq -r .pinned_how "$t6")" = current ] \
+    || { echo "--as-of must set the cutoff at the current head: $(cat "$t6")"; exit 1; }
+bash "$EV" --cleanup "$run6" 2>/dev/null
+if bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --as-of 2026-01-03T12:00:00Z --out "$tmp/run7" 2>/dev/null; then
+    echo "--as-of without --at must be refused"; exit 1
+fi
+
+# 5. an earlier head a force-push rewrote away: fetched by sha, accepted as an
+# ancestor of the replaced head (itself fetched by sha), cut at its next commit
+run8="$tmp/run8"
+bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "$gone1" --out "$run8" 2>/dev/null
+t8="$run8/evidence/target.json"
+[ "$(jq -r .pinned_how "$t8")" = before-force-push ] && [ "$(jq -r .cutoff "$t8")" = 2026-01-01T07:00:00Z ] \
+    || { echo "an ancestor of a replaced head must resolve: $(cat "$t8")"; exit 1; }
+bash "$EV" --cleanup "$run8" 2>/dev/null
+
+# 6. --at belongs to PR mode
 if bash "$EV" --path "$clone" --base main --head main --at "$c1" --out "$tmp/run4" 2>/dev/null; then
     echo "--at with --path must be refused"; exit 1
 fi
