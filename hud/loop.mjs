@@ -132,7 +132,7 @@ export function validateDef(raw, name) {
   if (act.cost_field !== undefined && (typeof act.cost_field !== "string" || !act.cost_field)) errors.push('act.cost_field must name the field an act\'s last JSON line reports its cost in, like "total_cost_usd"');
   const done = isObject(d.done) ? d.done : null;
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
-  if (done && done.equals !== undefined && !isObject(done.equals)) errors.push("done.equals must be an object of field: value");
+  if (done && done.equals !== undefined && !(isObject(done.equals) && Object.values(done.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push("done.equals must be an object of field: value or field: [values]");
   if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
   if (done && done.not !== undefined && !isObject(done.not)) errors.push("done.not must be an object of field: value");
   return {
@@ -506,13 +506,15 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
 /**
  * Whether an act left its mark: the first file matching `done.file` (one `*`
  * per path segment allowed, filled from the item first) whose JSON has every
- * `done.equals` field at its filled value and no `done.not` field at its
- * value. `not` is for a mark that looks finished but is not the work: a
+ * `done.equals` field at its filled value (or at one of them, for a list:
+ * a mark an operator may move on, as from rendered to posted, stays done) and
+ * no `done.not` field at its value. `not` is for a mark that looks finished but is not the work: a
  * preliminary pass, a dry run.
  */
 export function isDone(root, def, vars) {
   const pattern = fill(def.done.file, vars);
-  const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
+  const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
+  const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, Array.isArray(v) ? v.map(filled) : filled(v)]));
   const refuse = Object.fromEntries(Object.entries(def.done.not ?? {}).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
   for (const file of globFiles(root, pattern)) {
     let data;
@@ -521,7 +523,7 @@ export function isDone(root, def, vars) {
     } catch {
       continue;
     }
-    if (Object.entries(want).every(([k, v]) => data?.[k] === v) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return true;
+    if (Object.entries(want).every(([k, v]) => (Array.isArray(v) ? v.includes(data?.[k]) : data?.[k] === v)) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return true;
   }
   return false;
 }
