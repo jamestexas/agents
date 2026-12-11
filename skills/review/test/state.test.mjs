@@ -21,7 +21,13 @@ const copyGood = () => {
 // init --pending never reads the real transcript tree; a test that wants an
 // owner sets them itself.
 const home = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-home-'));
-const env = { ...process.env, HUD_ROOT: '/hud', PATH: '/nonexistent', HOME: home };
+// GNU tar runs `gzip` from PATH for -z (bsdtar has it built in), so the
+// narrowed PATH holds gzip alone: packing an ended run still works on Linux
+// and gh stays out of reach.
+const bin = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-bin-'));
+const gzip = spawnSync('sh', ['-c', 'command -v gzip'], { encoding: 'utf8' }).stdout.trim();
+if (gzip) fs.symlinkSync(gzip, path.join(bin, 'gzip'));
+const env = { ...process.env, HUD_ROOT: '/hud', PATH: bin, HOME: home };
 delete env.CLAUDE_CODE_SESSION_ID;
 delete env.CLAUDE_PID;
 const run = (dir, args, input) => spawnSync(process.execPath, [state, dir, ...args], { encoding: 'utf8', input, env });
@@ -356,7 +362,11 @@ test('a log from an earlier skill version that ended with verdict + post folds a
   const r = run(dir, ['init', '--pending', '--new', 'pr=owner/repo#1']);
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(events(dir).map((e) => e.op), ['init-pending']);
-  assert.ok(fs.readdirSync(dir).some((f) => /^events\.superseded-.*\.jsonl$/.test(f)), 'the legacy log is set aside');
+  // Set aside by packing it into runs/<stamp>.tar.gz with the rest of the ended run.
+  const packed = archives(dir);
+  assert.equal(packed.length, 1, 'the legacy run is packed');
+  assert.ok(packed[0].members.includes('events.jsonl'), 'the legacy log is in the archive');
+  assert.match(extract(packed[0].file, 'events.jsonl'), /REQUEST_CHANGES/);
 });
 
 test('a run from before events.jsonl is still readable and is never rewritten', () => {
@@ -628,7 +638,10 @@ test('finish catalogs the note in index.md once, and leaves a tree without one a
 const fakeWorktree = (dir) => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'wt-repo-'));
   const git = (...a) => spawnSync('git', ['-C', repo, ...a], { encoding: 'utf8' });
-  git('init', '-q'); git('-c', 'user.email=t@t', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'x');
+  git('init', '-q');
+  // The operator's global config may sign every commit (gitsign, gpg); a
+  // throwaway fixture commit must not wait on a signer.
+  git('-c', 'user.email=t@t', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'x');
   const wt = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wt-')), 'pr-1');
   assert.equal(git('worktree', 'add', '-q', '--detach', wt).status, 0);
   fs.mkdirSync(path.join(dir, 'evidence', 'git'), { recursive: true });
