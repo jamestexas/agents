@@ -492,10 +492,14 @@ or a head a force-push replaced; the evidence script refuses anything else.
   resolved and where the context was cut); a re-review flag (`--since`,
   `--engage`) does not combine with it.
 - **What it cannot see.** The base is the base branch as it is now, so the
-  merge-base can differ from the one the PR had then. The PR body, linked
-  tickets, similar PRs and thread resolution are today's
-  (`pr/context.json` lists them under `pinned.live_only`). Only check runs
-  are read at the pinned head, not commit statuses.
+  merge-base can differ from the one the PR had then. The PR body and title
+  are rebuilt as of the pinned head from their edit history, and withheld
+  when that is not possible. Claims, linked tickets, similar PRs and thread
+  resolution are withheld, since only today's values exist and text added
+  after a review can carry its answer (`pr/context.json` `pinned.fields`
+  says how each field was obtained). Probe outputs that held later text are
+  replaced, and the manifest marks them `redacted`. Only check runs are read
+  at the pinned head, not commit statuses.
 - **Never posted.** `--post` with `--at` stops before phase 1.
   `check.mjs` prints `pinned: <sha> — a replay at an earlier head, not
   postable`, `post.mjs stage` and `state.mjs posted` refuse, and the note

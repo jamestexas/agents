@@ -40,6 +40,10 @@ cat > "$bin/gh" <<'EOF'
 #!/usr/bin/env bash
 if [ "$1 $2" = "api graphql" ]; then
     case "$*" in
+    *userContentEdits*)
+        # a version and a rename from after the pinned head's cutoff (2026-01-03)
+        echo '{"title":"t","body":"LEAKED-AFTER-REVIEW","body_edits":{"total":2,"items":[{"at":"2026-01-04T00:00:00Z","text":"LEAKED-AFTER-REVIEW"},{"at":"2026-01-01T00:00:00Z","text":"as opened"}]},"renames":{"total":1,"items":[{"at":"2026-01-04T00:00:00Z","previous":"t-then","current":"t"}]}}'
+        exit 0 ;;
     *timelineItems*)
         printf '{"commits":[{"oid":"%s","at":"2026-01-02T00:00:00Z"},{"oid":"%s","at":"2026-01-03T00:00:00Z"}],"pushes":[{"before":"%s","after":"%s","at":"2026-01-01T12:00:00Z"}]}\n' "$C1" "$C2" "$GONE" "$C1"
         exit 0 ;;
@@ -53,7 +57,8 @@ case "$*" in *check-runs*) echo '[{"name":"build","state":"FAILURE","link":"x","
 echo "fake gh: $* not supported" >&2; exit 1
 EOF
 chmod +x "$bin/gh"
-export PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" C1="$c1" C2="$c2" GONE="$gone"
+mkdir -p "$tmp/tmpdir"
+export TMPDIR="$tmp/tmpdir" PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" C1="$c1" C2="$c2" GONE="$gone"
 st() { jq -r --arg n "$2" '.probes[] | select(.name==$n) | .status' "$1/evidence/manifest.json"; }
 
 # 1. --at an earlier commit: its own worktree on that commit, target.json says so
@@ -68,6 +73,16 @@ case "$wt" in *-at-"${c1:0:12}") ;; *) echo "a pinned run needs its own worktree
 [ "$(cat "$wt/a.txt")" = one ] || { echo "the worktree must sit on the pinned head"; exit 1; }
 grep -q '^+one$' "$run1/evidence/git/diff.patch" || { echo "the diff must be the pinned head's"; exit 1; }
 [ "$(jq -r '.[0].name' "$run1/evidence/probes/core/pr-checks.out")" = build ] || { echo "pr-checks must come from the pinned head's check runs"; exit 1; }
+# text from after the pinned head never stays in the evidence: the title is
+# the one it had then, the text history is a note, and the temp copy is gone
+[ "$(jq -r .data.repository.pullRequest.title "$run1/evidence/probes/core/pr-shas.out")" = t-then ] \
+    || { echo "pr-shas must carry the title as of the pinned head: $(cat "$run1/evidence/probes/core/pr-shas.out")"; exit 1; }
+! grep -rq LEAKED-AFTER-REVIEW "$run1/evidence" || { echo "a body version from after the pinned head leaked: $(grep -rl LEAKED-AFTER-REVIEW "$run1/evidence")"; exit 1; }
+for n in core/pr-text-history core/pr-shas; do
+    [ -n "$(jq -r --arg n "$n" '.probes[] | select(.name==$n) | .redacted // empty' "$run1/evidence/manifest.json")" ] \
+        || { echo "the manifest must record the redaction of $n"; exit 1; }
+done
+[ -z "$(ls "$TMPDIR" | grep review-pr-text || true)" ] || { echo "the temp text history must be removed"; exit 1; }
 bash "$EV" --cleanup "$run1" 2>/dev/null
 [ ! -d "$wt" ] || { echo "cleanup must remove the pinned worktree"; exit 1; }
 
