@@ -452,7 +452,8 @@ remote = "workspace"
 
 Each machine **pushes only** `<url>/hosts/<host>/` and pulls any other host's
 prefix into its cache (`$HUD_REMOTE_CACHE`, else `$XDG_CACHE_HOME/hud/remote`,
-else `~/.cache/hud/remote`). Write 1:1 carries over: two machines never write
+else `~/Library/Caches/hud/remote` on macOS, where Spotlight does not index it,
+and `~/.cache/hud/remote` elsewhere). Write 1:1 carries over: two machines never write
 the same object, so there is nothing to merge. What a push sends is the tree
 walk's own view (dotfiles, `.git`, `.generated` and `_hud` are skipped, and so
 are symlinks and `hud.local.toml`).

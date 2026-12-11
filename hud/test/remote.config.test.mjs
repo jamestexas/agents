@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildTree, readStores, servedConfig } from "../server.mjs";
-import { remoteCacheDir, remoteConfig } from "../remote/config.mjs";
+import { platformCacheHome, remoteCacheBase, remoteCacheDir, remoteConfig } from "../remote/config.mjs";
 import { openBackend } from "../remote/backend.mjs";
 import { pull, push } from "../remote/sync.mjs";
 
@@ -33,6 +33,21 @@ function withCache(t) {
 }
 
 const note = (title) => `---\ntitle: ${title}\ntype: context\nstatus: active\n---\n\n# ${title}\n`;
+
+test("the cache base is HUD_REMOTE_CACHE, else XDG_CACHE_HOME, else the platform's cache home", () => {
+  const home = "/home/u";
+  assert.equal(remoteCacheBase({ HOME: home, HUD_REMOTE_CACHE: "/x", XDG_CACHE_HOME: "/y" }, "darwin"), "/x");
+  assert.equal(remoteCacheBase({ HOME: home, XDG_CACHE_HOME: "/y" }, "darwin"), "/y/hud/remote");
+  assert.equal(remoteCacheBase({ HOME: home }, "darwin"), "/home/u/Library/Caches/hud/remote");
+  assert.equal(remoteCacheBase({ HOME: home }, "linux"), "/home/u/.cache/hud/remote");
+});
+
+test("macOS keeps the cache out of Spotlight; every other platform uses ~/.cache", () => {
+  // Spotlight indexes ~/.cache (a pull writes a whole new tree each time, so
+  // it re-records every file) and skips ~/Library/Caches.
+  assert.equal(platformCacheHome("/h", "darwin"), "/h/Library/Caches");
+  for (const p of ["linux", "freebsd", "win32"]) assert.equal(platformCacheHome("/h", p), "/h/.cache");
+});
 
 test("remoteConfig reads url and host, defaulting host to this machine's name", () => {
   const cfg = { remote: { url: "gs://b/hud", host: "laptop" }, read: { ws: { remote: "workspace" }, git: { path: "~/x" } } };
