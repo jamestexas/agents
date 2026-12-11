@@ -231,7 +231,9 @@ Every new invocation of `/review` passes `--new` right after `--pending`
 starts the next review and archives the old log, `evidence/`, `work/` and
 `review.md` into `raw/runs/<stamp>.tar.gz`, with one line in
 `raw/runs/history.jsonl` that `render.mjs` turns into the note's History
-section. Without it, the same arguments read as a replay
+section. Archives keep the run's raw evidence; exact duplicates are stored
+once and listed in the archive's `dropped.json` (`REVIEW_ARCHIVE_MAX_FILE`
+optionally cuts larger files to head and tail). Without it, the same arguments read as a replay
 of the ended run and nothing moves, so the new readers would merge the old
 run's decision files. Leave `--new` off only when repeating a call within
 the same invocation.

@@ -16,8 +16,9 @@
 //          `RESUME phase=... step=...` plan on stdout. Otherwise it is
 //          abandoned. --fresh (after --new) always abandons it.
 //          Either way, starting over packs the ended run's log, evidence/,
-//          work/ and note into runs/<stamp>.tar.gz and adds a line to
-//          runs/history.jsonl.
+//          work/ and note into runs/<stamp>.tar.gz (an exact duplicate is
+//          stored once; REVIEW_ARCHIVE_MAX_FILE optionally cuts large files to
+//          head and tail) and adds a line to runs/history.jsonl.
 //   init   mode=<light|default|deep> [viewer=<login>]
 //          evidence/target.json + evidence/manifest.json (+ core/pr-shas.out,
 //          pr/context.json for title and author) -> a fresh state.json.
@@ -74,6 +75,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } from './runstate.mjs';
 import { removeRunWorktree } from './worktree.mjs';
@@ -189,10 +191,72 @@ const terminal = (opName, target) => {
 // reader would otherwise merge the old run's decision files into the new
 // ledger. The evidence-time `init` must not: by then evidence/ is the new run's.
 //
+// The archive is the exact record of what the run saw: PR text gets edited, CI
+// logs expire and test runs don't repeat, so raw evidence is kept. Only exact
+// duplicates are left out (a parsed copy byte-identical to its probe's output,
+// a recheck/ file the first pass already holds), each listed in the archive's
+// dropped.json with the path it equals, so copying restores it. Set
+// REVIEW_ARCHIVE_MAX_FILE=<bytes> to keep only the first and last 256 KiB of a
+// larger file, with its full size and sha256 in dropped.json; unset, every
+// file is kept whole.
+//
 // Each archive also gets one line in runs/history.jsonl, which render.mjs
 // turns into the note's History section, so the current note says what the
 // earlier rounds concluded without anyone opening a tarball.
 const RUNS = 'runs';
+const EDGE_BYTES = 256 * 1024;
+// Which copy of identical files is kept: the log, then raw probe output, then
+// the rest of evidence/, then work/, and recheck/ last, since a recheck repeats
+// the first pass.
+const keepOrder = (rel) => {
+  if (rel === 'events.jsonl' || rel === 'state.json') return 0;
+  if (rel.startsWith('evidence/probes/')) return 1;
+  if (rel.startsWith('evidence/')) return 2;
+  if (rel.startsWith('work/')) return 3;
+  if (rel.startsWith('recheck/')) return 5;
+  return 4;
+};
+// Every file under each member, relative to the run. A symlink is kept as a
+// link and never compared.
+const filesUnder = (rel) => {
+  const st = fs.lstatSync(path.join(run, rel));
+  if (st.isDirectory()) return fs.readdirSync(path.join(run, rel)).sort().flatMap((n) => filesUnder(path.join(rel, n)));
+  return [{ rel: rel.split(path.sep).join('/'), size: st.size, link: st.isSymbolicLink() }];
+};
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+// What goes into the archive and from where: files kept whole are read from the
+// run; a cut file is written to a staging dir, never cut in place, so a failed
+// pack leaves the run as it was.
+const planArchive = (members, stage) => {
+  const cap = Number(process.env.REVIEW_ARCHIVE_MAX_FILE) || 0;
+  const files = members.flatMap(filesUnder).sort((a, b) => keepOrder(a.rel) - keepOrder(b.rel) || a.rel.localeCompare(b.rel));
+  const fromRun = [];
+  const fromStage = [];
+  const dropped = [];
+  const seen = new Map();
+  for (const f of files) {
+    if (f.link) { fromRun.push(f.rel); continue; }
+    const buf = fs.readFileSync(path.join(run, f.rel));
+    const hash = sha256(buf);
+    if (f.size > 0 && seen.has(hash)) { dropped.push({ path: f.rel, size: f.size, sha256: hash, same_as: seen.get(hash) }); continue; }
+    seen.set(hash, f.rel);
+    if (cap > 0 && f.size > cap && f.rel !== 'events.jsonl' && f.rel !== 'state.json') {
+      const edge = Math.min(EDGE_BYTES, Math.floor(cap / 2));
+      const cut = Buffer.concat([buf.subarray(0, edge), Buffer.from(`\n[... ${f.size - 2 * edge} bytes cut; full size and sha256 in dropped.json ...]\n`), buf.subarray(f.size - edge)]);
+      fs.mkdirSync(path.dirname(path.join(stage, f.rel)), { recursive: true });
+      fs.writeFileSync(path.join(stage, f.rel), cut);
+      fromStage.push(f.rel);
+      dropped.push({ path: f.rel, size: f.size, sha256: hash, truncated: true, kept: { head: edge, tail: edge } });
+      continue;
+    }
+    fromRun.push(f.rel);
+  }
+  if (dropped.length) {
+    fs.writeFileSync(path.join(stage, 'dropped.json'), `${JSON.stringify(dropped, null, 2)}\n`);
+    fromStage.push('dropped.json');
+  }
+  return { fromRun, fromStage };
+};
 const startOver = ({ dirs = false } = {}) => {
   const stamp = now().replace(/[:.]/g, '-');
   const events = readEvents();
@@ -219,10 +283,14 @@ const startOver = ({ dirs = false } = {}) => {
   const notes = note ? [note, ...['explain.md', 'focus.md'].map((f) => path.join(path.dirname(note), f)).filter((f) => fs.existsSync(path.join(hud, f)))] : [];
   fs.mkdirSync(path.join(run, RUNS), { recursive: true });
   const archive = `${RUNS}/${stamp}.tar.gz`;
+  // Absolute: tar resolves a relative -C against the -C before it.
+  const stage = path.resolve(fs.mkdtempSync(path.join(run, '.archive-')));
+  const { fromRun, fromStage } = planArchive(members, stage);
   // PATH first; the fixed locations cover a caller that narrowed PATH to keep
   // gh out, which is every test here.
   const tarBin = ['tar', '/usr/bin/tar', '/bin/tar'].find((b) => !spawnSync(b, ['--version']).error) ?? 'tar';
-  const tar = spawnSync(tarBin, ['-czf', path.join(run, archive), '-C', run, ...members, ...(notes.length ? ['-C', hud, ...notes] : [])], { encoding: 'utf8' });
+  const tar = spawnSync(tarBin, ['-czf', path.join(run, archive), '-C', run, ...fromRun, ...(fromStage.length ? ['-C', stage, ...fromStage] : []), ...(notes.length ? ['-C', hud, ...notes] : [])], { encoding: 'utf8', maxBuffer: 64 << 20 });
+  fs.rmSync(stage, { recursive: true, force: true });
   if (tar.status !== 0) {
     console.error(`state.mjs ${op}: could not pack the ended run into ${archive}: ${(tar.stderr || tar.error?.message || '').trim()}`);
     process.exit(1);

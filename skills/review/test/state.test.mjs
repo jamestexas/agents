@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -46,7 +47,7 @@ const archives = (dir) => {
     history: history.find((h) => h.archive === `runs/${f}`),
   }));
 };
-const extract = (file, member) => spawnSync('tar', ['-xzOf', file, member], { encoding: 'utf8' }).stdout;
+const extract = (file, member) => spawnSync('tar', ['-xzOf', file, member], { encoding: 'utf8', maxBuffer: 64 << 20 }).stdout;
 const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}/;
 // Phases only move forward and a default run skips none, so a test that
 // finishes walks every phase between evidence and the one it needs, and
@@ -423,9 +424,86 @@ test('init --pending --new after an ended run starts the next review and sets th
   assert.ok(!names.includes('evidence') && !names.includes('work'), 'the old run\'s dirs must not be left for the new run to read');
   assert.deepEqual(names.filter((f) => /superseded/.test(f)), [], 'nothing is left beside the run as a renamed copy');
   const [packed] = archives(dir);
-  assert.ok(packed.members.includes('work/decisions/old.md') && packed.members.some((m) => m.startsWith('evidence/')));
+  assert.ok(packed.members.includes('work/decisions/old.md') && packed.members.includes('evidence/manifest.json'));
   assert.equal(extract(packed.file, 'work/decisions/old.md'), '| 1 | from the first run |\n', 'the old run is recoverable from its archive');
   assert.equal(packed.history.archive, path.relative(dir, packed.file));
+});
+
+// An ended run with full evidence, a recheck/ pass that repeats parts of it,
+// recorded test output and one large file: the shape a real run leaves.
+const endedRunWithEvidence = (dir) => {
+  assert.equal(run(dir, ['init', '--pending', 'pr=owner/repo#1']).status, 0);
+  assert.equal(run(dir, ['init', 'viewer=v']).status, 0);
+  walk(dir);
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md', 'gates=-'], 'ledger: x — ok\n');
+  const put = (rel, body) => { fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true }); fs.writeFileSync(path.join(dir, rel), body); };
+  const ctx = '{"pr":{"body":"text as the review saw it"}}\n';
+  put('evidence/probes/core/pr-context.out', ctx);
+  put('evidence/pr/context.json', ctx); // parsed copy, byte-identical to the probe output
+  put('recheck/evidence/pr/context.json', ctx); // the recheck saw the same
+  put('recheck/evidence/probes/core/checks.out', 'checks moved since\n'); // the recheck saw something new
+  put('evidence/git/diff.patch', 'diff --git a/x b/x\n');
+  put('work/observe/run-1.json', '{"cmd":"go test","exit":0}\n');
+  put('work/observe/run-1.out', 'raw test output\n');
+  put('work/post.md', 'the posted body\n');
+  const big = Buffer.concat([Buffer.alloc(300 * 1024, 'a'), Buffer.alloc(1500 * 1024, 'm'), Buffer.alloc(300 * 1024, 'z')]);
+  put('work/observe/run-2.out', big);
+  return { ctx, big };
+};
+
+test('the archive keeps the raw evidence and stores an exact duplicate once', () => {
+  const dir = copyGood();
+  const { big } = endedRunWithEvidence(dir);
+  const findingsBefore = JSON.parse(fs.readFileSync(path.join(dir, 'work', 'findings.json'), 'utf8'));
+  assert.equal(run(dir, ['init', '--pending', '--new', 'pr=owner/repo#1']).status, 0);
+  const [packed] = archives(dir);
+  const has = (m) => packed.members.includes(m);
+  for (const m of ['events.jsonl', 'evidence/probes/core/pr-context.out', 'evidence/git/diff.patch', 'evidence/replay.txt', 'recheck/evidence/probes/core/checks.out', 'work/findings.json', 'work/observe/run-1.out', 'work/observe/run-2.out']) assert.ok(has(m), `keeps ${m}: ${packed.members.join(', ')}`);
+  assert.ok(!has('evidence/pr/context.json') && !has('recheck/evidence/pr/context.json'), 'duplicates are stored once');
+  assert.equal(extract(packed.file, 'work/observe/run-2.out').length, big.length, 'a large file is kept whole by default');
+  const dropped = JSON.parse(extract(packed.file, 'dropped.json'));
+  const byPath = Object.fromEntries(dropped.map((d) => [d.path, d]));
+  for (const p of ['evidence/pr/context.json', 'recheck/evidence/pr/context.json']) {
+    assert.equal(byPath[p].same_as, 'evidence/probes/core/pr-context.out', `${p} points at the copy kept`);
+    assert.match(byPath[p].sha256, /^[0-9a-f]{64}$/);
+  }
+  assert.equal(Object.keys(byPath).length, 2, `only the duplicates are listed: ${Object.keys(byPath).join(', ')}`);
+  const names = fs.readdirSync(dir);
+  assert.ok(!names.includes('recheck') && !names.includes('evidence') && !names.includes('work') && !names.includes('dropped.json'), `nothing of the old run is left beside the new one: ${names.join(', ')}`);
+  // The next round's prior context reads what it needs from the archive.
+  const prior = spawnSync(process.execPath, [path.join(here, '..', 'scripts', 'prior-context.mjs'), dir, 'write'], { encoding: 'utf8' });
+  assert.equal(prior.status, 0, prior.stderr);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'evidence', 'prior', 'findings.json'), 'utf8')), findingsBefore);
+  assert.equal(fs.readFileSync(path.join(dir, 'evidence', 'prior', 'post.md'), 'utf8'), 'the posted body\n');
+});
+
+test('REVIEW_ARCHIVE_MAX_FILE keeps a larger file\'s head and tail and records its full size and hash', () => {
+  const dir = copyGood();
+  const { big } = endedRunWithEvidence(dir);
+  const capped = spawnSync(process.execPath, [state, dir, 'init', '--pending', '--new', 'pr=owner/repo#1'], { encoding: 'utf8', env: { ...env, REVIEW_ARCHIVE_MAX_FILE: String(1024 * 1024) } });
+  assert.equal(capped.status, 0, capped.stderr);
+  const [packed] = archives(dir);
+  const kept = Buffer.from(extract(packed.file, 'work/observe/run-2.out'), 'latin1');
+  assert.ok(kept.length < big.length, 'the file is cut');
+  assert.equal(kept.subarray(0, 256 * 1024).toString(), 'a'.repeat(256 * 1024), 'its first 256 KiB are kept');
+  assert.equal(kept.subarray(kept.length - 256 * 1024).toString(), 'z'.repeat(256 * 1024), 'its last 256 KiB are kept');
+  const entry = JSON.parse(extract(packed.file, 'dropped.json')).find((d) => d.path === 'work/observe/run-2.out');
+  assert.equal(entry.truncated, true);
+  assert.equal(entry.size, big.length);
+  assert.equal(entry.sha256, createHash('sha256').update(big).digest('hex'));
+  assert.equal(extract(packed.file, 'work/observe/run-1.out'), 'raw test output\n', 'a file under the cap is whole');
+  assert.ok(!fs.readdirSync(dir).some((n) => n.startsWith('.archive')), 'no staging is left behind');
+});
+
+test('an archive with nothing to drop has no dropped.json', () => {
+  const dir = copyGood();
+  assert.equal(run(dir, ['init', '--pending', 'pr=owner/repo#1']).status, 0);
+  assert.equal(run(dir, ['init', 'viewer=v']).status, 0);
+  walk(dir);
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md', 'gates=-'], 'ledger: x — ok\n');
+  assert.equal(run(dir, ['init', '--pending', '--new', 'pr=owner/repo#1']).status, 0);
+  const [packed] = archives(dir);
+  assert.ok(!packed.members.includes('dropped.json'), `members: ${packed.members.join(', ')}`);
 });
 
 test('init --pending --new packs the ended run\'s note with it, so a re-render cannot lose the earlier review', () => {
