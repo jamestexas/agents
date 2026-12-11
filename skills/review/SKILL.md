@@ -754,6 +754,17 @@ run entered recorded an `output`, or was recorded as skipped. A `--fast`
 run gets a last line, `fast: PRELIMINARY — not postable`, and a non-zero
 exit regardless of the gates.
 
+A run whose ledger asks about a rule file (`(rule <path>)` rows) gets a
+`rules:` gate. Each such row is settled **violates**, **complies** or
+**unclear**, and an APPROVE may not stand over a violation unless a Blocking
+finding cites that row or rule. Prompt wording alone did not stop a run from
+settling a violation and then approving over it; this makes the
+contradiction a failed gate instead of a judgment call. Only the operator can
+let such an APPROVE stand, by writing `<run>/waivers.json`
+(`[{"rule": "<path>", "reason": "..."}]`); the gate prints the waiver, and
+`finish` records it with the other gate lines. An **unclear** row must be
+named under **Unverified**.
+
 `finish` has already added the note's `index.md` line (once per path);
 append one line to `$HUD_ROOT/log.md`. Stop here unless `--post`.
 

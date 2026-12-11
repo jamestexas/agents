@@ -30,6 +30,13 @@ The cited file:line is from the earlier head, so find the same code at this
 head first. Keep the earlier tag on an open finding unless you name new
 evidence that changes it.
 
+A row whose Question starts `(rule <path>)` starts its Decision with
+**violates**, **complies** or **unclear**, citing the rule's line and the
+hunk. Whether the PR body discloses the hazard, or older code already does
+the same, does not change which word applies: the word records what the rule
+says about this change. A **violates** row yields a `[Blocking]` candidate
+naming the rule. **unclear** is for a rule the evidence cannot settle.
+
 A candidate may carry a leading `[Blocking]` tag when you believe it blocks
 merge (correctness, security, or data integrity); leave the tag off
 otherwise. A row that settles clean ends with no `→ candidate:` clause at all. Never

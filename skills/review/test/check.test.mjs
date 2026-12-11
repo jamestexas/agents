@@ -246,3 +246,81 @@ test('a pinned run fails with a pinned line even though the three gates pass', (
   assert.equal(r.status, 1);
   assert.match(r.stdout, /^pinned: aaaaaaaaaaaa — a replay at an earlier head, not postable$/m);
 });
+
+// A copy of fixtures/good with a fourth ledger row that asks about a rule
+// file, settled by `decision`. `verdict` rewrites the summary's verdict line,
+// `findings` replaces findings.json, `waivers` writes <run>/waivers.json and
+// `unverified` adds a **Unverified** section to the summary.
+const withRuleRow = (decision, { verdict, findings, waivers, unverified, question } = {}) => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-rule-')), 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
+  const ledger = path.join(dir, 'work', 'ledger.md');
+  const q = question ?? '(rule `rules/db/AGENTS.md:14`) Does the change keep the old index for one release, as the rule asks?';
+  const text = fs.readFileSync(ledger, 'utf8')
+    .replace(/(\| 3 \|[^\n]*\n)/, `$1| 4 | ${q} | \`rules/db/AGENTS.md\` line 14, \`git/diff.patch\` hunk 3 | ${decision} |\n`)
+    .replace('Questions asked: 3.', 'Questions asked: 4.');
+  fs.writeFileSync(ledger, text);
+  const summary = path.join(dir, 'work', 'summary.md');
+  let s = fs.readFileSync(summary, 'utf8');
+  if (verdict) s = s.replace(/\*\*Verdict\*\* — [A-Z_]+/, `**Verdict** — ${verdict}`);
+  if (unverified) s = s.replace(/(\*\*Verdict\*\*[^\n]*\n)/, `$1\n**Unverified**\n- ${unverified}\n`);
+  fs.writeFileSync(summary, s);
+  if (findings) fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings));
+  if (waivers) fs.writeFileSync(path.join(dir, 'waivers.json'), JSON.stringify(waivers));
+  return dir;
+};
+const noBlocking = [{ tag: 'Non-blocking', title: 'rollback note', file_line: 'db.go:200', blast: 'whoever rolls back', rows: [4], claims: ['c1'] }];
+
+test('a rule row settled violates refuses an APPROVE with no Blocking finding citing the rule', () => {
+  const r = runDir(withRuleRow('**violates** — the old index is dropped in the same release (`git/diff.patch` hunk 3)', { verdict: 'APPROVE', findings: noBlocking }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /rules: row 4 settles that the change violates db\/AGENTS\.md, but the verdict approves with no Blocking finding citing it and no operator waiver/);
+});
+
+test('a violation is satisfied by a Blocking finding on that row, or one naming the rule', () => {
+  const onRow = runDir(withRuleRow('violates — dropped in the same release', { verdict: 'APPROVE', findings: [{ tag: 'Blocking', title: 'index dropped too early', file_line: 'db.go:200', blast: 'rollback', rows: [4], claims: ['c1'] }] }));
+  assert.match(onRow.stdout, /rules: 1 rule row\(s\): 1 violates, 0 complies, 0 unclear — ok/);
+  const named = runDir(withRuleRow('violates — dropped in the same release', { verdict: 'APPROVE', findings: [{ tag: 'Blocking', title: 'breaks db/AGENTS.md:14', file_line: 'db.go:200', blast: 'rollback', rows: [1], claims: ['c1'] }] }));
+  assert.match(named.stdout, /rules: 1 rule row\(s\): 1 violates, 0 complies, 0 unclear — ok/);
+});
+
+test('an operator waiver lets an APPROVE stand over a violation, and the waiver is printed', () => {
+  const r = runDir(withRuleRow('violates — dropped in the same release', { verdict: 'APPROVE', findings: noBlocking, waivers: [{ rule: 'db/AGENTS.md', reason: 'the flag is off everywhere until the follow-up lands' }] }));
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /rules: row 4 violates db\/AGENTS\.md, waived by the operator: the flag is off everywhere until the follow-up lands/);
+  const noReason = runDir(withRuleRow('violates — dropped', { verdict: 'APPROVE', findings: noBlocking, waivers: [{ rule: 'db/AGENTS.md' }] }));
+  assert.equal(noReason.status, 1);
+  assert.match(noReason.stdout, /rules: waivers\.json entry for db\/AGENTS\.md gives no reason/);
+});
+
+test('a violation under a REQUEST_CHANGES or COMMENT verdict passes', () => {
+  for (const verdict of ['REQUEST_CHANGES', 'COMMENT']) {
+    const r = runDir(withRuleRow('violates — dropped', { verdict, findings: noBlocking }));
+    assert.match(r.stdout, /rules: 1 rule row\(s\): 1 violates/, `${verdict}: ${r.stdout}`);
+    assert.doesNotMatch(r.stdout, /rules: row 4 settles/);
+  }
+});
+
+test('complies passes; unclear passes only when the summary lists the row as unverified', () => {
+  const ok = runDir(withRuleRow('**complies** — the old index stays until the next release', { verdict: 'APPROVE', findings: noBlocking }));
+  assert.equal(ok.status, 0, ok.stdout);
+  assert.match(ok.stdout, /rules: 1 rule row\(s\): 0 violates, 1 complies, 0 unclear — ok/);
+  const missing = runDir(withRuleRow('**unclear** — the rollout order is not in the evidence', { verdict: 'APPROVE', findings: noBlocking }));
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /rules: row 4 \(db\/AGENTS\.md\) is unclear but \*\*Unverified\*\* does not name it/);
+  const listed = runDir(withRuleRow('**unclear** — the rollout order is not in the evidence', { verdict: 'APPROVE', findings: noBlocking, unverified: 'row 4: whether the change obeys db/AGENTS.md:14 — the rollout order' }));
+  assert.equal(listed.status, 0, listed.stdout);
+  const unresolved = runDir(withRuleRow('**Unresolved** — rule file missing', { verdict: 'APPROVE', findings: noBlocking, unverified: 'row 4: db/AGENTS.md — the rule file' }));
+  assert.match(unresolved.stdout, /rules: 1 rule row\(s\): 0 violates, 0 complies, 1 unclear — ok/);
+});
+
+test('a rule row whose decision is not violates, complies or unclear fails', () => {
+  const r = runDir(withRuleRow('Mostly fine, disclosed in the body', { verdict: 'APPROVE', findings: noBlocking }));
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /rules: row 4 asks about db\/AGENTS\.md but its decision does not start with violates, complies or unclear/);
+});
+
+test('a run with no rule rows prints no rules line', () => {
+  const r = runDir(withRuleRow('Yes — fine', { question: 'Is the timeout bounded?' }));
+  assert.doesNotMatch(r.stdout, /^rules:/m);
+});
