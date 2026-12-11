@@ -432,6 +432,22 @@ test("done.not refuses a mark that looks finished but is not the work", (t) => {
   assert.ok(validateDef({ ...RAW, done: { file: "x", not: "PRELIMINARY" } }, "example").errors.some((e) => e.includes("done.not")));
 });
 
+test("done.equals takes a list: a mark that moves on after the act stays done", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-loop-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, "runs"), { recursive: true });
+  const d = { done: { file: "runs/{number}.json", equals: { head: "{head}", phase: ["rendered", "posted"] } } };
+  fs.writeFileSync(path.join(root, "runs/1.json"), JSON.stringify({ head: "h", phase: "rendered" }));
+  fs.writeFileSync(path.join(root, "runs/2.json"), JSON.stringify({ head: "h", phase: "posted" }));
+  fs.writeFileSync(path.join(root, "runs/3.json"), JSON.stringify({ head: "h", phase: "drafting" }));
+  assert.ok(isDone(root, d, { number: 1, head: "h" }));
+  assert.ok(isDone(root, d, { number: 2, head: "h" }), "posted by hand before the loop settled is still done");
+  assert.ok(!isDone(root, d, { number: 3, head: "h" }), "a value outside the list is not done");
+  assert.ok(!isDone(root, { done: { ...d.done, equals: { head: ["{head}"], phase: "posted" } } }, { number: 2, head: "x" }), "list values are filled too");
+  assert.ok(isDone(root, { done: { ...d.done, equals: { head: ["{head}"], phase: "posted" } } }, { number: 2, head: "h" }));
+  assert.ok(validateDef({ ...RAW, done: { file: "x", equals: { phase: [] } } }, "example").errors.some((e) => e.includes("done.equals")), "an empty list matches nothing");
+});
+
 test("discover output is one JSON array or one object per line", () => {
   assert.deepEqual(parseItems('[{"id":"a"}]'), [{ id: "a" }]);
   assert.deepEqual(parseItems('{"id":"a"}\n{"id":"b"}\n'), [{ id: "a" }, { id: "b" }]);
