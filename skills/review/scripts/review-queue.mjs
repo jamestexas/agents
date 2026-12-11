@@ -1,0 +1,294 @@
+#!/usr/bin/env node
+// review-queue.mjs write|print [--root <HUD_ROOT>] [--project reviews]
+//                  [--loop reviews] [--hud-url http://127.0.0.1:4870]
+//
+// The review-queue board: one row per pull request that wants the operator
+// today (asked for, queued, running, waiting on the operator's OK, or posted
+// today), from the review loop's rows, the review runs' state.json files and
+// the asks ledger (projects/<project>/asks.jsonl). Node builtins only.
+//
+//   write  writes projects/<project>/boards/review-queue.json atomically,
+//          refusing a board that fails the shape check, so a bad run leaves
+//          the last good board standing. Run `hud board render
+//          <project>/review-queue` after it for the full schema check, the
+//          page and a history snapshot.
+//   print  prints the board to stdout, for a HUD `command` job with
+//          `board = "<project>/review-queue"`, which validates and writes it.
+//
+// A review the operator posted by hand counts as posted: the posted check is
+// posted-at-head.mjs's, the one every reader of run state uses.
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { postedAtHead } from "./posted-at-head.mjs";
+
+export const STAGES = Object.freeze(["needs your OK", "approve when green", "running", "queued", "held on you", "posted today"]);
+const QUEUED = new Set(["queued", "requested", "new", "settling"]);
+
+/**
+ * The board, from inputs gathered elsewhere, so it can be built from fixtures.
+ * @param {object} i
+ * @param {Array<object>} i.asks       asks ledger lines ({pr, who, where, why})
+ * @param {Array<object>} i.loopRows   `hud loop status --rows` rows ({id, loop, status, reason, title})
+ * @param {Array<object>} i.requests   requests.jsonl lines ({ref|pr})
+ * @param {Map<string, {s: object, page: string}>} i.runs  newest review run per `owner/repo#N`
+ * @param {Map<string, object>} i.live  live pull request per id ({state, headRefOid, reviews: {nodes}})
+ * @param {string|null} i.viewer        the operator's login
+ * @param {Date} i.now
+ */
+export function build({ asks = [], loopRows = [], requests = [], loop = "reviews", runs = new Map(), live = new Map(), viewer = null, now = new Date(), project = "reviews", hudUrl = "http://127.0.0.1:4870" }) {
+  const today = now.toISOString().slice(0, 10);
+  const askBy = new Map();
+  for (const a of asks) if (a?.pr) askBy.set(a.pr, a);
+  const byPr = new Map();
+  for (const r of loopRows) {
+    if (!r?.id) continue;
+    byPr.set(r.id, [...(byPr.get(r.id) ?? []), r]);
+  }
+  // Requests not yet planned show up only in requests.jsonl.
+  for (const q of requests) {
+    const ref = q?.ref ?? q?.pr;
+    if (ref && !byPr.has(ref)) byPr.set(ref, [{ loop, id: ref, status: "requested" }]);
+  }
+
+  const ids = new Set([...askBy.keys(), ...byPr.keys()]);
+  for (const [id, { s }] of runs) {
+    if (s.phase === "rendered" && !s.posted) ids.add(id);
+    if (s.posted?.at?.startsWith(today)) ids.add(id);
+  }
+
+  const rows = [];
+  for (const id of ids) {
+    const pr = live.get(id);
+    if (pr && pr.state !== "OPEN") continue;
+    const loops = byPr.get(id) ?? [];
+    const run = runs.get(id);
+    const s = run?.s;
+    const ask = askBy.get(id);
+    const running = loops.find((r) => r.status === "running");
+    const queued = loops.find((r) => QUEUED.has(r.status) || r.picked);
+    const heldOnYou = loops.find((r) => r.status === "held" && /waiting on you\b|not posted\b/.test(r.reason ?? ""));
+    // The operator's own review at the current head, however it was posted.
+    const mine = pr && viewer ? postedAtHead(pr.reviews?.nodes ?? [], viewer, pr.headRefOid) : null;
+    let stage = null;
+    if (s?.posted?.at?.startsWith(today)) stage = "posted today";
+    else if (mine && s?.verdict === "APPROVE" && mine.state === "COMMENTED" && s.head === pr.headRefOid) stage = "approve when green";
+    else if (mine && mine.at?.startsWith(today)) stage = "posted today";
+    else if (mine) stage = null;
+    else if (running) stage = "running";
+    else if (s?.phase === "rendered" && s.verdict && s.verdict !== "PRELIMINARY" && !s.posted && pr && pr.headRefOid === s.head) stage = "needs your OK";
+    else if (queued || (ask && !s?.posted)) stage = "queued";
+    else if (heldOnYou) stage = "held on you";
+    if (!stage) continue;
+    const [repo, num] = id.split("#");
+    const lr = running ?? queued ?? heldOnYou ?? loops[0];
+    const posted = s?.posted ? " (posted)" : mine ? ` (you posted ${mine.state.toLowerCase().replace("_", " ")})` : "";
+    const row = {
+      id: id.replace("#", "/"),
+      label: String(s?.title ?? lr?.title ?? id).slice(0, 90),
+      status: stage,
+      url: `https://github.com/${repo}/pull/${num}`,
+      cells: {
+        stage: { value: stage, chip: stage.split(" ")[0] },
+        asked: ask ? { value: `${ask.who}${ask.why ? `: ${ask.why}` : ""}`, source: `asks.jsonl (${ask.where})` } : { value: null },
+        loop: lr ? { value: `${lr.loop}: ${lr.status}${lr.reason ? ` (${lr.reason})` : ""}`.slice(0, 140), source: `hud loop status ${lr.loop}` } : { value: null },
+        verdict: s?.verdict ? { value: `${s.verdict}${posted}`, source: `${run.page}.md`, url: s.posted?.url ?? mine?.url ?? `${hudUrl}/n/${run.page}` } : { value: null },
+      },
+    };
+    const sub = ask ? `asked by ${ask.who} in ${ask.where}` : lr?.loop ? `found by the ${lr.loop} loop` : null;
+    if (sub) row.sub = sub;
+    rows.push(row);
+  }
+  rows.sort((a, b) => STAGES.indexOf(a.status) - STAGES.indexOf(b.status) || a.id.localeCompare(b.id));
+
+  const counts = STAGES.map((st) => `${rows.filter((r) => r.status === st).length} ${st}`).join(" · ");
+  return {
+    schema: "hud.board/1",
+    title: "Review queue",
+    generated: now.toISOString(),
+    tags: ["reviews"],
+    layout: "TD",
+    group_by: "stage",
+    sources: [
+      { kind: "hud-loop", ref: "hud loop status --rows", at: now.toISOString() },
+      { kind: "fs", ref: "projects/*/prs/PR-*/raw/state.json" },
+      { kind: "fs", ref: `projects/${project}/asks.jsonl` },
+      { kind: "gh", ref: "pull request state, head and the operator's reviews (GraphQL)" },
+    ],
+    columns: [
+      { id: "stage", label: "Stage" },
+      { id: "asked", label: "Asked by" },
+      { id: "loop", label: "Loop" },
+      { id: "verdict", label: "Verdict" },
+    ],
+    rows,
+    notes: [{ title: "Today", items: [counts, "Nothing posts without your OK; a verdict link opens the review page."] }],
+  };
+}
+
+/**
+ * The shape the HUD needs before it will draw a board, checked with builtins
+ * only (the full schema check is `hud board render`). Returns the errors.
+ */
+export function checkBoard(doc) {
+  const errors = [];
+  const isStr = (v) => typeof v === "string" && v.length > 0;
+  if (doc?.schema !== "hud.board/1") errors.push("schema must be hud.board/1");
+  if (!isStr(doc?.title)) errors.push("title must be a non-empty string");
+  if (!isStr(doc?.generated) || Number.isNaN(Date.parse(doc.generated))) errors.push("generated must be an ISO-8601 time");
+  const cols = Array.isArray(doc?.columns) ? doc.columns.map((c) => c?.id) : null;
+  if (!cols || cols.some((c) => !isStr(c)) || new Set(cols).size !== cols.length) errors.push("columns must be objects with unique string ids");
+  if (!Array.isArray(doc?.rows)) errors.push("rows must be an array");
+  const seen = new Set();
+  for (const [n, r] of (Array.isArray(doc?.rows) ? doc.rows : []).entries()) {
+    if (!isStr(r?.id)) errors.push(`rows[${n}].id must be a non-empty string`);
+    else if (seen.has(r.id)) errors.push(`rows[${n}].id ${r.id} repeats`);
+    else seen.add(r.id);
+    if (!isStr(r?.label)) errors.push(`rows[${n}].label must be a non-empty string`);
+    if (r?.status !== undefined && !isStr(r.status)) errors.push(`rows[${n}].status must be a string`);
+    for (const [k, c] of Object.entries(r?.cells ?? {})) {
+      if (cols && !cols.includes(k)) errors.push(`rows[${n}].cells.${k} names no column`);
+      for (const [f, v] of Object.entries(c ?? {})) if (v === undefined) errors.push(`rows[${n}].cells.${k}.${f} is undefined`);
+    }
+  }
+  return errors;
+}
+
+/** Writes the board atomically, or throws and leaves the old one standing. */
+export function writeBoardFile(root, project, doc) {
+  const errors = checkBoard(doc);
+  if (errors.length) throw new Error(`not writing an invalid board:\n  ${errors.join("\n  ")}`);
+  const out = path.join(root, "projects", project, "boards", "review-queue.json");
+  fs.mkdirSync(path.dirname(out), { recursive: true });
+  const tmp = `${out}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(doc, null, 2) + "\n");
+  fs.renameSync(tmp, out);
+  return out;
+}
+
+const readJson = (p) => {
+  try {
+    return JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch {
+    return null;
+  }
+};
+const readJsonl = (p) => {
+  try {
+    return fs.readFileSync(p, "utf8").split("\n").filter(Boolean).flatMap((l) => {
+      try {
+        return [JSON.parse(l)];
+      } catch {
+        return [];
+      }
+    });
+  } catch {
+    return [];
+  }
+};
+
+/** The newest review run per pull request, from every project's prs/. */
+export function readRuns(root) {
+  const runs = new Map();
+  let projects = [];
+  try {
+    projects = fs.readdirSync(path.join(root, "projects"));
+  } catch {
+    return runs;
+  }
+  for (const p of projects) {
+    const prs = path.join(root, "projects", p, "prs");
+    let dirs = [];
+    try {
+      dirs = fs.readdirSync(prs);
+    } catch {
+      continue;
+    }
+    for (const d of dirs) {
+      const s = readJson(path.join(prs, d, "raw", "state.json"));
+      if (!s?.repo || !s?.pr) continue;
+      const id = `${s.repo}#${s.pr}`;
+      const prev = runs.get(id);
+      if (!prev || String(s.started) > String(prev.s.started)) runs.set(id, { s, page: `projects/${p}/prs/${d}/review` });
+    }
+  }
+  return runs;
+}
+
+const run = (cmd, args, env) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"], env });
+
+/** Live state of the candidate pull requests, 50 per GraphQL call. */
+export function fetchLive(ids, { runCmd = run } = {}) {
+  const live = new Map();
+  const list = [...ids];
+  const parts = list.map((id, i) => {
+    const [repo, num] = id.split("#");
+    const [owner, name] = repo.split("/");
+    return `p${i}: repository(owner: ${JSON.stringify(owner)}, name: ${JSON.stringify(name)}) { pullRequest(number: ${Number(num)}) { state headRefOid reviews(last: 30) { nodes { author { login } state submittedAt url commit { oid } } } } }`;
+  });
+  for (let i = 0; i < parts.length; i += 50) {
+    try {
+      const out = JSON.parse(runCmd("gh", ["api", "graphql", "-f", `query={ ${parts.slice(i, i + 50).join(" ")} }`]));
+      for (const [k, v] of Object.entries(out.data ?? {})) if (v?.pullRequest) live.set(list[Number(k.slice(1))], v.pullRequest);
+    } catch {}
+  }
+  return live;
+}
+
+/** Everything build() needs, read from the tree, the loop and GitHub. */
+export function gather({ root, project, loop, runCmd = run }) {
+  const asks = readJsonl(path.join(root, "projects", project, "asks.jsonl"));
+  let loopRows = [];
+  try {
+    loopRows = JSON.parse(runCmd("hud", ["loop", "status", "--rows"], { ...process.env, HUD_ROOT: root }));
+  } catch {}
+  const requests = readJsonl(path.join(root, "loops", loop, "requests.jsonl"));
+  const runs = readRuns(root);
+  let viewer = null;
+  try {
+    viewer = runCmd("gh", ["api", "user", "--jq", ".login"]).trim() || null;
+  } catch {}
+  const today = new Date().toISOString().slice(0, 10);
+  const ids = new Set([...asks.map((a) => a?.pr).filter(Boolean), ...loopRows.map((r) => r?.id).filter(Boolean), ...requests.map((q) => q?.ref ?? q?.pr).filter(Boolean)]);
+  for (const [id, { s }] of runs) if ((s.phase === "rendered" && !s.posted) || s.posted?.at?.startsWith(today)) ids.add(id);
+  return { asks, loopRows, requests, runs, viewer, live: fetchLive(ids, { runCmd }) };
+}
+
+function main(argv) {
+  const [cmd, ...rest] = argv;
+  const opt = (name, dflt) => {
+    const i = rest.indexOf(`--${name}`);
+    return i >= 0 ? rest[i + 1] : dflt;
+  };
+  if (cmd !== "write" && cmd !== "print") {
+    console.error("usage: review-queue.mjs write|print [--root <HUD_ROOT>] [--project reviews] [--loop reviews] [--hud-url <url>]");
+    return 2;
+  }
+  const root = opt("root", process.env.HUD_ROOT || path.join(os.homedir(), "hud"));
+  const project = opt("project", "reviews");
+  const loop = opt("loop", "reviews");
+  const board = build({ ...gather({ root, project, loop }), loop, project, hudUrl: opt("hud-url", "http://127.0.0.1:4870"), now: new Date() });
+  if (cmd === "print") {
+    process.stdout.write(JSON.stringify(board) + "\n");
+    return 0;
+  }
+  try {
+    const out = writeBoardFile(root, project, board);
+    console.log(`${out}: ${board.rows.length} rows (${board.notes[0].items[0]})`);
+    return 0;
+  } catch (e) {
+    console.error(`review-queue: ${e.message}`);
+    return 1;
+  }
+}
+
+const real = (p) => {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+};
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));
