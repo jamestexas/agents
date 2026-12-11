@@ -189,10 +189,19 @@ commit since the earlier head touched, so build, vet and modmap don't re-run
 over code the earlier run already covered. History rewritten, or the earlier
 head gone, falls back to the whole PR. `git/files` always stays the whole PR.
 
-`--repo-dir` is the reviewer's trusted clone: the repo-local pack file and
-CODEOWNERS are both read at its BASE ref, never from the PR worktree, and
+`--repo-dir` is the reviewer's trusted clone: the repo-local pack file,
+CODEOWNERS and the rule files are all read at its BASE ref, never from the
+PR worktree, and
 the script writes `evidence/manifest.sha256` from a timestamp-free hash so a
 replay can tell whether the evidence moved.
+
+`core/rule-files` collects the repo's own rules for the code the change
+touches: the `AGENTS.md` and `CLAUDE.md` in every directory from the root
+down to each changed file's, copied to `evidence/rules/` at the base ref and
+listed in `evidence/rules.json` with the changed files each applies to. A
+rule file the PR edits or adds is copied to `evidence/rules/head/` and
+flagged (`changed_in_pr`, `at: "head-only"`), never in place of the base
+copy, so a change cannot relax the rules it is reviewed against.
 
 `init --pending` goes first, so the run's HUD row appears at dispatch
 and stays visible while evidence runs (about a minute). It records the
@@ -603,6 +612,10 @@ thread matches when it is on the same path and its line falls inside the
 finding's `file_line` range; triage marks the rest with `raised_in`. Held-back
 findings never decide the verdict, and check.mjs's `audience` gate fails a
 verdict line that turns on one.
+
+A hazard the PR discloses counts as mitigated only when its harm stays with
+the operator or author; one that can reach others is a finding
+(`prompts/triage.md`), with or without a rule file that forbids it.
 
 Triage also says in data what the review covered, for anything that reads
 runs rather than notes (a HUD view, stats across reviews, a posting layer):
