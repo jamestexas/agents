@@ -3,7 +3,7 @@
 # evidence directory every later phase reads, and nothing else.
 #
 # Usage:
-#   review-evidence.sh --pr <owner/repo#N | N> [--repo-dir DIR] [--core-only] [--since SHA] [--at SHA] --out RUN
+#   review-evidence.sh --pr <owner/repo#N | N> [--repo-dir DIR] [--core-only] [--since SHA] [--at SHA [--as-of TIME]] --out RUN
 #   review-evidence.sh --path REPO_DIR --base REF --head REF --out RUN
 #   review-evidence.sh --cleanup RUN
 #
@@ -22,10 +22,13 @@
 # --at SHA pins the review to a head the PR had earlier (an eval's replay):
 # the worktree, diff and checks are those of SHA, the merge-base is SHA's with
 # the base branch as it is now (the base as of then is not recorded anywhere),
-# and pr/context.json keeps only what was said by the time the PR moved past
-# SHA (scripts/pinned.mjs). target.json records `pinned`, `live_head`, the
-# cutoff and its basis. SHA must be one of the PR's commits or a head a
-# force-push replaced; anything else stops the run.
+# and pr/context.json keeps only what was said by the cutoff: the earlier of
+# when the PR moved past SHA and --as-of TIME, the time of the review being
+# replayed (scripts/pinned.mjs). A head the PR never moved past needs
+# --as-of, or nothing bounds the replay. target.json records `pinned`,
+# `live_head`, `as_of`, `moved_at`, the cutoff and its basis. SHA must be one
+# of the PR's commits, a head a force-push replaced, or an ancestor of one;
+# anything else stops the run.
 #
 # --cleanup RUN removes RUN's worktree and that of RUN/recheck, if any.
 #
@@ -108,7 +111,7 @@ cleanup() {
     exit 0
 }
 
-MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" LIVE_HEAD="" PIN="" TEXT_HISTORY=""
+MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" AS_OF="" LIVE_HEAD="" PIN="" TEXT_HISTORY=""
 ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -116,6 +119,7 @@ while [ $# -gt 0 ]; do
         --core-only) CORE_ONLY=1; shift ;;
         --since)    SINCE="$2"; shift 2 ;;
         --at)       AT="$2"; shift 2 ;;
+        --as-of)    AS_OF="$2"; shift 2 ;;
         --repo-dir) REPO_DIR="$2"; shift 2 ;;
         --path)     MODE="path"; REPO_DIR="$2"; shift 2 ;;
         --base)     BASE="$2"; shift 2 ;;
@@ -129,6 +133,7 @@ done
 
 [ -n "$MODE" ] && [ -n "$RUN" ] || die "need --pr or --path, and --out"
 [ -z "$AT" ] || [ "$MODE" = pr ] || die "--at needs --pr (path mode already takes --head)"
+[ -z "$AS_OF" ] || [ -n "$AT" ] || die "--as-of needs --at"
 # absolute from here on: pack probes cd into the worktree and get these as env
 mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd)"
 REPO_DIR="${REPO_DIR:-$PWD}"; REPO_DIR="$(cd "$REPO_DIR" && pwd)" || die "no such directory: $REPO_DIR"
@@ -185,12 +190,8 @@ if [ "$MODE" = pr ]; then
         if [ -n "$AT" ]; then
             LIVE_HEAD="$HEAD"
             # The PR's commits and force-pushes decide whether SHA was ever its
-            # head; one query, shaped into {commits, pushes} for pinned.mjs.
-            # shellcheck disable=SC2016  # GraphQL variables, not shell ones
-            probe core pr-history --needs gh -- gh api graphql \
-                -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){commits(first:250){nodes{commit{oid committedDate}}} timelineItems(first:100,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}}}}}}' \
-                -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR" \
-                --jq '.data.repository.pullRequest | {commits: [.commits.nodes[].commit | {oid, at: .committedDate}], pushes: [.timelineItems.nodes[] | {before: .beforeCommit.oid, after: .afterCommit.oid, at: .createdAt}]}'
+            # head; every page of both, shaped into {commits, pushes}.
+            probe core pr-history --needs gh -- node "$HERE/pinned.mjs" history --repo "$REPO" --pr "$PR"
             HISTORY=""; [ "$(status_of core/pr-history)" = RAN ] && HISTORY="$OUTDIR/probes/core/pr-history.out"
             # The body's saved versions and the title's renames, to rebuild both
             # as of the pinned head. Versions after it would hand the replay its
@@ -216,7 +217,7 @@ if [ "$MODE" = pr ]; then
                 probe core fetch-pinned -- git -C "$REPO_DIR" fetch -q "$REMOTE" "+$AT:refs/review-at/$PR"
             fi
             probe core pinned-head -- node "$HERE/pinned.mjs" resolve --repo-dir "$REPO_DIR" --at "$AT" \
-                --live "refs/review/$PR" --base "$BASE" ${HISTORY:+--history "$HISTORY"}
+                --live "refs/review/$PR" --base "$BASE" --remote "$REMOTE" ${HISTORY:+--history "$HISTORY"} ${AS_OF:+--as-of "$AS_OF"}
             [ "$(status_of core/pinned-head)" = RAN ] || die "--at $AT: $(cat "$OUTDIR/probes/core/pinned-head.err" 2>/dev/null)"
             PIN="$OUTDIR/probes/core/pinned-head.out"
             HEAD="$(jq -r .sha "$PIN")"
@@ -266,12 +267,15 @@ if [ "$MODE" = pr ]; then
         fi
     fi
     if [ -n "$PIN" ]; then
-        # pr-shas carries today's title; give it the pinned one, or none
+        # pr-shas carries today's title and state; give it the pinned title,
+        # or none, and drop the state (review decision, open/merged, draft),
+        # which can reflect reviews from after the cutoff
         if [ "$(status_of core/pr-shas)" = RAN ]; then
             title="$(node "$HERE/pinned.mjs" title "$PIN" "${TEXT_HISTORY:-/dev/null}" 2>/dev/null || true)"
-            jq --arg t "${title:-(title unavailable at the pinned head)}" '.data.repository.pullRequest.title = $t' \
+            jq --arg t "${title:-(title unavailable at the pinned head)}" \
+               '.data.repository.pullRequest |= (.title = $t | .reviewDecision = null | .state = null | .isDraft = null | .mergedAt = null | .mergeCommit = null | .changedFiles = null)' \
                "$OUTDIR/probes/core/pr-shas.out" > "$OUTDIR/probes/core/pr-shas.pinned"
-            redact_probe core/pr-shas "$OUTDIR/probes/core/pr-shas.pinned" "pinned replay: title as of the pinned head"
+            redact_probe core/pr-shas "$OUTDIR/probes/core/pr-shas.pinned" "pinned replay: title as of the pinned head; today's state removed"
             rm -f "$OUTDIR/probes/core/pr-shas.pinned"
         fi
         [ -z "$TEXT_HISTORY" ] || rm -f "$TEXT_HISTORY"
@@ -312,7 +316,7 @@ BASE_SHA="$(git -C "$REPO_DIR" rev-parse --verify -q "$BASE^{commit}" || true)"
 jq -n --arg kind "$MODE" --arg repo "$REPO" --arg pr "$PR" --arg base "$BASE_LABEL" --arg base_ref "$BASE" --arg base_sha "$BASE_SHA" \
       --arg head "$HEAD" --arg worktree "$WT" --arg repo_dir "$REPO_DIR" --arg live "$LIVE_HEAD" --arg pin "$PIN" \
    '{kind:$kind, repo:$repo, pr:$pr, base:$base, base_ref:$base_ref, base_sha:$base_sha, head:$head, worktree:$worktree, repo_dir:$repo_dir}
-    + (if $pin == "" then {} else (input as $p | {pinned:$head, live_head:$live, pinned_how:$p.how, cutoff:$p.cutoff, cutoff_basis:$p.cutoff_basis,
+    + (if $pin == "" then {} else (input as $p | {pinned:$head, live_head:$live, pinned_how:$p.how, as_of:$p.as_of, moved_at:$p.moved_at, cutoff:$p.cutoff, cutoff_basis:$p.cutoff_basis,
          base_note:"merge-base with the base branch as it is now; the base as of the pinned head is not recorded"}) end)' \
    ${PIN:+"$PIN"} > "$OUTDIR/target.json"
 

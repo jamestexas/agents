@@ -34,8 +34,15 @@ function repo() {
   git('checkout', '-q', 'main');
   git('checkout', '-qb', 'other');
   const stranger = commit('b.txt', 'x\n', 'not in the PR', '2026-01-05T00:00:00Z');
+  // the PR's history before a force-push rewrote it: o1 -> o2 -> o3, o3 the
+  // head the push replaced
   git('checkout', '-q', 'main');
-  return { dir, base, c1, c2, c3, stranger };
+  git('checkout', '-qb', 'old');
+  const o1 = commit('a.txt', 'old one\n', 'o1', '2026-01-01T06:00:00Z');
+  const o2 = commit('a.txt', 'old two\n', 'o2', '2026-01-01T07:00:00Z');
+  const o3 = commit('a.txt', 'old three\n', 'o3', '2026-01-01T08:00:00Z');
+  git('checkout', '-q', 'main');
+  return { dir, base, c1, c2, c3, stranger, o1, o2, o3 };
 }
 
 test('a commit of the PR resolves, by full sha or unique prefix, with the next commit as the cutoff', () => {
@@ -51,12 +58,95 @@ test('a commit of the PR resolves, by full sha or unique prefix, with the next c
   assert.equal(prefix.sha, r.c2);
 });
 
-test('the current head resolves with no cutoff', () => {
+test('the current head is refused without --as-of, since nothing would bound what the replay reads', () => {
   const r = repo();
   const p = resolvePinned({ repoDir: r.dir, at: r.c3, live: 'pr', base: 'main', pushes: [] });
+  assert.equal(p.ok, false);
+  assert.match(p.reason, /never moved past/);
+  assert.match(p.reason, /--as-of/);
+  // the last commit of a PR's list (a PR closed at that head) is the same case
+  const commits = [{ oid: r.c1, at: '2026-01-02T00:00:00Z' }, { oid: r.c2, at: '2026-01-03T00:00:00Z' }, { oid: r.c3, at: '2026-01-04T00:00:00Z' }];
+  const last = resolvePinned({ repoDir: r.dir, at: r.c3, live: 'other', base: 'main', commits });
+  assert.equal(last.ok, false);
+  assert.match(last.reason, /never moved past/);
+});
+
+test('with --as-of, the current head resolves and the cutoff is that time', () => {
+  const r = repo();
+  const p = resolvePinned({ repoDir: r.dir, at: r.c3, live: 'pr', base: 'main', pushes: [], asOf: '2026-01-04T12:00:00Z' });
   assert.equal(p.ok, true, p.reason);
-  assert.equal(p.cutoff, null);
   assert.equal(p.how, 'current');
+  assert.equal(p.cutoff, '2026-01-04T12:00:00Z');
+  assert.equal(p.moved_at, null);
+  assert.equal(p.as_of, '2026-01-04T12:00:00Z');
+  assert.match(p.cutoff_basis, /--as-of/);
+});
+
+test('the cutoff is the earlier of --as-of and when the PR moved past the head', () => {
+  const r = repo();
+  // c1 was moved past at c2's date (2026-01-03)
+  const early = resolvePinned({ repoDir: r.dir, at: r.c1, live: 'pr', base: 'main', pushes: [], asOf: '2026-01-02T12:00:00+00:00' });
+  assert.equal(early.ok, true, early.reason);
+  assert.equal(early.cutoff, '2026-01-02T12:00:00Z');
+  assert.equal(early.moved_at, '2026-01-03T00:00:00Z');
+  const late = resolvePinned({ repoDir: r.dir, at: r.c1, live: 'pr', base: 'main', pushes: [], asOf: '2026-02-01T00:00:00Z' });
+  assert.equal(late.cutoff, '2026-01-03T00:00:00Z');
+  assert.match(late.cutoff_basis, /next commit/);
+  const bad = resolvePinned({ repoDir: r.dir, at: r.c1, live: 'pr', base: 'main', pushes: [], asOf: 'yesterday' });
+  assert.equal(bad.ok, false);
+  assert.match(bad.reason, /RFC 3339/);
+});
+
+test('an earlier head that a force-push later rewrote away resolves as an ancestor of the replaced head', () => {
+  const r = repo();
+  const commits = [{ oid: r.c1, at: '2026-01-02T00:00:00Z' }, { oid: r.c2, at: '2026-01-03T00:00:00Z' }, { oid: r.c3, at: '2026-01-04T00:00:00Z' }];
+  const pushes = [{ before: r.o3, after: r.c1, at: '2026-01-01T12:00:00Z' }];
+  const p = resolvePinned({ repoDir: r.dir, at: r.o2, live: 'pr', base: 'main', commits, pushes });
+  assert.equal(p.ok, true, p.reason);
+  assert.equal(p.how, 'before-force-push');
+  assert.equal(p.cutoff, '2026-01-01T08:00:00Z'); // o3's date: the next commit after o2
+  // the replaced head itself is still the force-push case
+  assert.equal(resolvePinned({ repoDir: r.dir, at: r.o3, live: 'pr', base: 'main', commits, pushes }).how, 'force-pushed');
+  // a commit the PR never had is still refused, force-pushes or not
+  const stranger = resolvePinned({ repoDir: r.dir, at: r.stranger, live: 'pr', base: 'main', commits, pushes });
+  assert.equal(stranger.ok, false);
+  assert.match(stranger.reason, /not a commit of this pull request/);
+  // and so is a base commit, though it is an ancestor of the replaced head
+  const base = resolvePinned({ repoDir: r.dir, at: r.base, live: 'pr', base: 'main', commits, pushes });
+  assert.equal(base.ok, false);
+});
+
+test('a replay with --as-of never sees what was said after it, at a head the PR never moved past', () => {
+  const r = repo();
+  const p = resolvePinned({ repoDir: r.dir, at: r.c3, live: 'pr', base: 'main', pushes: [], asOf: '2026-01-05T00:00:00Z' });
+  assert.equal(p.ok, true, p.reason);
+  const ctx = context();
+  ctx.reviews.items.push({ kind: 'review', author: 'me', at: '2026-01-06T00:00:00Z', state: 'CHANGES_REQUESTED', body: 'LATER-CORRECTION', is_bot: false });
+  ctx.threads.items.push({ id: 't3', resolved: false, state: 'unresolved', is_bot: false, comments: [{ author: 'me', at: '2026-01-06T00:00:00Z', body: 'LATER-CORRECTION' }] });
+  const out = pinContext(ctx, p, history());
+  assert.ok(!JSON.stringify(out).includes('LATER-CORRECTION'), 'a review or thread after --as-of must be cut');
+  assert.equal(out.pinned.cutoff, '2026-01-05T00:00:00Z');
+});
+
+test('history pages through every commit and force-push event', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-hist-'));
+  const gh = path.join(dir, 'gh');
+  fs.writeFileSync(gh, `#!/usr/bin/env bash
+case "$*" in
+*HEAD_REF_FORCE_PUSHED_EVENT*)
+  case "$*" in
+  *c=p2*) echo '{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"createdAt":"2026-01-02T00:00:00Z","beforeCommit":{"oid":"b2"},"afterCommit":{"oid":"a2"}},{"createdAt":"2026-01-03T00:00:00Z","beforeCommit":null,"afterCommit":{"oid":"a3"}}]}}}}}' ;;
+  *) echo '{"data":{"repository":{"pullRequest":{"timelineItems":{"pageInfo":{"hasNextPage":true,"endCursor":"p2"},"nodes":[{"createdAt":"2026-01-01T00:00:00Z","beforeCommit":{"oid":"b1"},"afterCommit":{"oid":"a1"}}]}}}}}' ;;
+  esac ;;
+*commits*) echo '{"data":{"repository":{"pullRequest":{"commits":{"pageInfo":{"hasNextPage":false,"endCursor":null},"nodes":[{"commit":{"oid":"c1","committedDate":"2026-01-01T00:00:00Z"}}]}}}}}' ;;
+*) exit 1 ;;
+esac
+`, { mode: 0o755 });
+  const out = spawnSync(process.execPath, [pinned, 'history', '--repo', 'acme/widget', '--pr', '1'], { encoding: 'utf8', env: { ...process.env, PATH: `${dir}:${process.env.PATH}` } });
+  assert.equal(out.status, 0, out.stderr);
+  const h = JSON.parse(out.stdout);
+  assert.deepEqual(h.commits, [{ oid: 'c1', at: '2026-01-01T00:00:00Z' }]);
+  assert.deepEqual(h.pushes.map((p) => p.before), ['b1', 'b2', null]);
 });
 
 test('a sha the PR never had, a base commit, or an unknown sha is refused with a reason', () => {
@@ -86,6 +176,9 @@ test('the CLI prints the resolution as JSON and exits 1 on a refusal', () => {
   const ok = spawnSync(process.execPath, [pinned, 'resolve', '--repo-dir', r.dir, '--at', r.c1, '--live', 'pr', '--base', 'main'], { encoding: 'utf8' });
   assert.equal(ok.status, 0, ok.stderr);
   assert.equal(JSON.parse(ok.stdout).sha, r.c1);
+  const asOf = spawnSync(process.execPath, [pinned, 'resolve', '--repo-dir', r.dir, '--at', r.c3, '--live', 'pr', '--base', 'main', '--as-of', '2026-01-04T12:00:00Z'], { encoding: 'utf8' });
+  assert.equal(asOf.status, 0, asOf.stderr);
+  assert.equal(JSON.parse(asOf.stdout).cutoff, '2026-01-04T12:00:00Z');
   const bad = spawnSync(process.execPath, [pinned, 'resolve', '--repo-dir', r.dir, '--at', r.stranger, '--live', 'pr', '--base', 'main'], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /not a commit of this pull request/);
