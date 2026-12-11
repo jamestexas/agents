@@ -3,7 +3,7 @@
 # evidence directory every later phase reads, and nothing else.
 #
 # Usage:
-#   review-evidence.sh --pr <owner/repo#N | N> [--repo-dir DIR] [--core-only] [--since SHA] --out RUN
+#   review-evidence.sh --pr <owner/repo#N | N> [--repo-dir DIR] [--core-only] [--since SHA] [--at SHA] --out RUN
 #   review-evidence.sh --path REPO_DIR --base REF --head REF --out RUN
 #   review-evidence.sh --cleanup RUN
 #
@@ -18,6 +18,14 @@
 # then lists the commits from SHA to the head and the files they changed,
 # which is what says whether a prior finding was fixed in code or only
 # answered in a thread.
+#
+# --at SHA pins the review to a head the PR had earlier (an eval's replay):
+# the worktree, diff and checks are those of SHA, the merge-base is SHA's with
+# the base branch as it is now (the base as of then is not recorded anywhere),
+# and pr/context.json keeps only what was said by the time the PR moved past
+# SHA (scripts/pinned.mjs). target.json records `pinned`, `live_head`, the
+# cutoff and its basis. SHA must be one of the PR's commits or a head a
+# force-push replaced; anything else stops the run.
 #
 # --cleanup RUN removes RUN's worktree and that of RUN/recheck, if any.
 #
@@ -90,13 +98,14 @@ cleanup() {
     exit 0
 }
 
-MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE=""
+MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" LIVE_HEAD="" PIN=""
 ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
         --pr)       MODE="pr";   PR="$2"; shift 2 ;;
         --core-only) CORE_ONLY=1; shift ;;
         --since)    SINCE="$2"; shift 2 ;;
+        --at)       AT="$2"; shift 2 ;;
         --repo-dir) REPO_DIR="$2"; shift 2 ;;
         --path)     MODE="path"; REPO_DIR="$2"; shift 2 ;;
         --base)     BASE="$2"; shift 2 ;;
@@ -109,6 +118,7 @@ while [ $# -gt 0 ]; do
 done
 
 [ -n "$MODE" ] && [ -n "$RUN" ] || die "need --pr or --path, and --out"
+[ -z "$AT" ] || [ "$MODE" = pr ] || die "--at needs --pr (path mode already takes --head)"
 # absolute from here on: pack probes cd into the worktree and get these as env
 mkdir -p "$RUN"; RUN="$(cd "$RUN" && pwd)"
 REPO_DIR="${REPO_DIR:-$PWD}"; REPO_DIR="$(cd "$REPO_DIR" && pwd)" || die "no such directory: $REPO_DIR"
@@ -162,6 +172,28 @@ if [ "$MODE" = pr ]; then
         require_ran core/fetch
         BASE="refs/review-base/$PR" BASE_LABEL="$REMOTE/$BASE_BRANCH"
         TMP="${TMPDIR:-/tmp}"; WT="${REVIEW_WORKTREE_ROOT:-${TMP%/}/review-worktrees}/${REPO//\//-}-$PR"
+        if [ -n "$AT" ]; then
+            LIVE_HEAD="$HEAD"
+            # The PR's commits and force-pushes decide whether SHA was ever its
+            # head; one query, shaped into {commits, pushes} for pinned.mjs.
+            # shellcheck disable=SC2016  # GraphQL variables, not shell ones
+            probe core pr-history --needs gh -- gh api graphql \
+                -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){commits(first:250){nodes{commit{oid committedDate}}} timelineItems(first:100,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT]){nodes{... on HeadRefForcePushedEvent{createdAt beforeCommit{oid} afterCommit{oid}}}}}}}' \
+                -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR" \
+                --jq '.data.repository.pullRequest | {commits: [.commits.nodes[].commit | {oid, at: .committedDate}], pushes: [.timelineItems.nodes[] | {before: .beforeCommit.oid, after: .afterCommit.oid, at: .createdAt}]}'
+            HISTORY=""; [ "$(status_of core/pr-history)" = RAN ] && HISTORY="$OUTDIR/probes/core/pr-history.out"
+            # a head a force-push replaced is in no ref the fetch brought in
+            if [[ "$AT" =~ ^[0-9a-f]{40}$ ]] && ! git -C "$REPO_DIR" rev-parse --verify -q "$AT^{commit}" >/dev/null; then
+                probe core fetch-pinned -- git -C "$REPO_DIR" fetch -q "$REMOTE" "+$AT:refs/review-at/$PR"
+            fi
+            probe core pinned-head -- node "$HERE/pinned.mjs" resolve --repo-dir "$REPO_DIR" --at "$AT" \
+                --live "refs/review/$PR" --base "$BASE" ${HISTORY:+--history "$HISTORY"}
+            [ "$(status_of core/pinned-head)" = RAN ] || die "--at $AT: $(cat "$OUTDIR/probes/core/pinned-head.err" 2>/dev/null)"
+            PIN="$OUTDIR/probes/core/pinned-head.out"
+            HEAD="$(jq -r .sha "$PIN")"
+            # its own worktree, so a pinned replay never moves a live run's checkout
+            WT="$WT-at-${HEAD:0:12}"
+        fi
         if [ -n "$CORE_ONLY" ]; then
             WT=""
         else
@@ -194,8 +226,23 @@ if [ "$MODE" = pr ]; then
         die "cannot resolve PR $REPO#$PR without gh; see manifest"
     fi
     probe core pr-context --needs gh -- "$PR_CONTEXT" --pr "$REPO#$PR" --similar 3
-    if [ "$(status_of core/pr-context)" = RAN ]; then cp "$OUTDIR/probes/core/pr-context.out" "$OUTDIR/pr/context.json"; fi
-    probe core pr-checks  --needs gh -- gh pr checks "$PR" --repo "$REPO" --json name,state,link,workflow
+    if [ "$(status_of core/pr-context)" = RAN ]; then
+        if [ -n "$PIN" ]; then
+            # what was said after the PR moved past the pinned head is cut out
+            node "$HERE/pinned.mjs" context "$OUTDIR/probes/core/pr-context.out" "$PIN" > "$OUTDIR/pr/context.json"
+        else
+            cp "$OUTDIR/probes/core/pr-context.out" "$OUTDIR/pr/context.json"
+        fi
+    fi
+    if [ -n "$PIN" ]; then
+        # `gh pr checks` reads the live head; a pinned run reads the check
+        # runs of its own head, in the same shape. Commit statuses (the older
+        # API) are not included.
+        probe core pr-checks  --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
+            --jq '[.check_runs[] | {name, state: ((.conclusion // .status) | ascii_upcase | if . == "IN_PROGRESS" or . == "QUEUED" then "PENDING" else . end), link: .html_url, workflow: ""}]'
+    else
+        probe core pr-checks  --needs gh -- gh pr checks "$PR" --repo "$REPO" --json name,state,link,workflow
+    fi
     # Each check run's own summary, one JSON object per line. Some CI reports
     # many checks inside one run's summary (a table of sub-checks, the failed
     # instance, the error), which pr-checks never shows: without this a
@@ -221,8 +268,11 @@ echo "$REPO_DIR" > "$OUTDIR/git/repo-dir"
 # git command here uses, and `base_sha` where it pointed when the run began.
 BASE_SHA="$(git -C "$REPO_DIR" rev-parse --verify -q "$BASE^{commit}" || true)"
 jq -n --arg kind "$MODE" --arg repo "$REPO" --arg pr "$PR" --arg base "$BASE_LABEL" --arg base_ref "$BASE" --arg base_sha "$BASE_SHA" \
-      --arg head "$HEAD" --arg worktree "$WT" --arg repo_dir "$REPO_DIR" \
-   '{kind:$kind, repo:$repo, pr:$pr, base:$base, base_ref:$base_ref, base_sha:$base_sha, head:$head, worktree:$worktree, repo_dir:$repo_dir}' > "$OUTDIR/target.json"
+      --arg head "$HEAD" --arg worktree "$WT" --arg repo_dir "$REPO_DIR" --arg live "$LIVE_HEAD" --arg pin "$PIN" \
+   '{kind:$kind, repo:$repo, pr:$pr, base:$base, base_ref:$base_ref, base_sha:$base_sha, head:$head, worktree:$worktree, repo_dir:$repo_dir}
+    + (if $pin == "" then {} else (input as $p | {pinned:$head, live_head:$live, pinned_how:$p.how, cutoff:$p.cutoff, cutoff_basis:$p.cutoff_basis,
+         base_note:"merge-base with the base branch as it is now; the base as of the pinned head is not recorded"}) end)' \
+   ${PIN:+"$PIN"} > "$OUTDIR/target.json"
 
 # ---- git facts ------------------------------------------------------------
 probe core merge-base  -- git -C "$REPO_DIR" merge-base "$BASE" "$HEAD"

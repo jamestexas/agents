@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--at <sha> [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -474,6 +474,32 @@ summary verdict is PRELIMINARY, even when the three gates pass: a fast
 artifact can never be posted, and `--post` with `--fast` stops at that
 line. Never use it for an approval; its only output worth acting on is the
 early signal, and every other candidate on it is unrefuted.
+
+## Pinned head (`--at`)
+
+`--at <sha>` reviews the PR as it was at an earlier head, so an eval can
+replay a review and score it against what happened afterwards. The sha (full,
+or a unique prefix of a commit the clone has) must be one of the PR's commits
+or a head a force-push replaced; the evidence script refuses anything else.
+
+- **Where it lands.** Never over the PR's `review.md`: the note is
+  `<PR folder>/pinned/<sha, 12 chars>/review.md` and the run directory the
+  `raw/` beside it, or, with `--out <dir>`, `<dir>/review.md` and
+  `<dir>/raw/`. Skip the "already reviewed elsewhere" check.
+- **Phase 1.** Pass `pinned=<sha>` to `state.mjs init --pending` and
+  `--at <sha>` to `review-evidence.sh`. The worktree, diff, checks and
+  `pr/context.json` are the pinned head's (`target.json` says how it was
+  resolved and where the context was cut); a re-review flag (`--since`,
+  `--engage`) does not combine with it.
+- **What it cannot see.** The base is the base branch as it is now, so the
+  merge-base can differ from the one the PR had then. The PR body, linked
+  tickets, similar PRs and thread resolution are today's
+  (`pr/context.json` lists them under `pinned.live_only`). Only check runs
+  are read at the pinned head, not commit statuses.
+- **Never posted.** `--post` with `--at` stops before phase 1.
+  `check.mjs` prints `pinned: <sha> — a replay at an earlier head, not
+  postable`, `post.mjs stage` and `state.mjs posted` refuse, and the note
+  gets no `index.md` line.
 
 ## Phase 2 — Questions (one sub-agent)
 

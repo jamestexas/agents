@@ -5,7 +5,7 @@
 // judges the review; check.mjs does that, and `finish` only records its
 // verdict per gate.
 //
-//   init --pending [--new] pr=<owner/repo#N> [mode=<m>]
+//   init --pending [--new] pr=<owner/repo#N> [mode=<m>] [pinned=<sha>]
 //          before evidence runs: phase pending, the PR, and the owner
 //          (session id, pid, transcript) when run under Claude Code, so the
 //          HUD shows the run at dispatch and can tell when its session died.
@@ -24,6 +24,10 @@
 //          viewer is the operator's login (`gh api user` when not given);
 //          with pr/context.json present, init and finish also write
 //          review_state: who has reviewed, and who is waiting on whom.
+//          A target.json with `pinned` (review-evidence.sh --at) makes a
+//          pinned run: state.json carries `pinned` and `live_head`, `posted`
+//          is refused, a stale run resumes against the pinned head, and its
+//          note gets no index.md line (a replay is not a HUD note).
 //   phase  <name>        close the open phase, open <name>; only forward, and
 //                        a jump only over phases the mode skips
 //   finish note=<rel> [gates=-] [worktree=keep]
@@ -256,6 +260,7 @@ const takeOverStale = ({ repo, pr, mode, fresh }) => {
     : s.repo !== repo || s.pr !== pr ? `it reviews ${s.repo}#${s.pr}`
     : s.mode !== mode ? `it ran in mode ${s.mode}`
     : fs.existsSync(wtFile) && !fs.existsSync(fs.readFileSync(wtFile, 'utf8').trim()) ? 'its worktree is gone'
+    : s.pinned ? null
     : (() => { const h = ghHead(repo, pr); return h === null ? 'the current head could not be read' : h !== s.head ? `the head moved from ${s.head.slice(0, 8)} to ${h.slice(0, 8)}` : null; })();
   if (why === null) {
     for (const p of plan.backfill) {
@@ -318,12 +323,12 @@ const ops = {
       const fresh = rest[0] === '--new' ? (rest.shift(), true) : false;
       // --fresh: abandon a stale run even where it could be resumed.
       const noResume = rest[0] === '--fresh' ? (rest.shift(), true) : false;
-      const { pr: ref, mode = 'default' } = kv(['pr', 'mode']);
+      const { pr: ref, mode = 'default', pinned } = kv(['pr', 'mode', 'pinned']);
       const m = String(ref ?? '').match(/^([^/#\s]+\/[^#\s]+)#(\d+)$/);
       if (!m) { console.error('state.mjs init --pending: need pr=<owner/repo#N>'); process.exit(2); }
       fs.mkdirSync(run, { recursive: true });
       const o = owner();
-      const data = { repo: m[1], pr: Number(m[2]), mode, ...(o ? { owner: o } : {}) };
+      const data = { repo: m[1], pr: Number(m[2]), mode, ...(o ? { owner: o } : {}), ...(pinned ? { pinned } : {}) };
       const resumed = takeOverStale({ repo: m[1], pr: Number(m[2]), mode, fresh: noResume });
       if (resumed) { printResume(resumed); return; }
       if (!(fresh && priorEnded()) && replayed('init-pending', data)) return;
@@ -351,6 +356,7 @@ const ops = {
       mode: mode ?? prior?.mode ?? 'default', head: target.head ?? null, base: target.base ?? null,
       probes: { total: probes.length, ran: count('RAN'), failed: count('FAILED'), unavailable: count('UNAVAILABLE') },
       viewer, evidence_started: starts[0] ?? null,
+      ...(target.pinned ? { pinned: target.pinned, live_head: target.live_head ?? null } : {}),
       ...(context ? { review_state: reviewState(context, viewer, target.head ?? null) } : {}),
     };
     if (replayed('init', data)) return;
@@ -430,6 +436,7 @@ const ops = {
     const args = kv(['url', 'state']);
     if (!args.url || !args.state) { console.error('state.mjs posted: need url= and state='); process.exit(2); }
     const s = current();
+    if (s.pinned) { console.error(`state.mjs posted: the run is pinned to ${s.pinned.slice(0, 12)}, an earlier head; a pinned run is never posted`); process.exit(1); }
     const data = { url: args.url, state: args.state };
     if (replayed('posted', data)) return;
     transition(s, 'posted');
@@ -442,7 +449,7 @@ const ops = {
 // per path, so a re-review of the same PR keeps the line it already has. A
 // scratch-path note, or a tree with no index.md, is left alone.
 function catalogNote(note, s, verdict) {
-  if (typeof note !== 'string' || note === '' || path.isAbsolute(note)) return;
+  if (typeof note !== 'string' || note === '' || path.isAbsolute(note) || s.pinned) return;
   const hud = process.env.HUD_ROOT || path.join(os.homedir(), 'hud');
   const index = path.join(hud, 'index.md');
   const text = readIf(index);
@@ -478,10 +485,10 @@ function parseGates(text) {
   const g = { ledger: null, triage: null, blocking: null };
   // Every gate check.mjs prints, not a fixed list: a gate recorded nowhere
   // fails silently, and a run that fails one reads as clean in the HUD.
-  // `fast:` is the mode line, not a gate.
+  // `fast:` and `pinned:` describe the run, not a gate.
   for (const line of String(text).split('\n')) {
     const m = line.match(/^([a-z][a-z-]*):\s*(.*)$/);
-    if (!m || m[1] === 'fast') continue;
+    if (!m || m[1] === 'fast' || m[1] === 'pinned') continue;
     if (!m) continue;
     const ok = /— ok\s*$/.test(m[2]);
     // Several lines may name one gate (gate 3 reports per finding); one

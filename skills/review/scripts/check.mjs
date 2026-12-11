@@ -37,7 +37,8 @@
 // is 1 whenever state.json says mode "fast" or summary.md's verdict is
 // PRELIMINARY, even if the gates pass: a --fast run stopped before
 // refute and triage, so its candidates are unrefuted and nothing in it may
-// reach a PR.
+// reach a PR. Likewise `pinned: <sha> — a replay at an earlier head, not
+// postable` whenever state.json has `pinned` (a --at run).
 import fs from 'node:fs';
 import path from 'node:path';
 import { splitCells } from './cells.mjs';
@@ -377,6 +378,13 @@ const stateMode = stateText === null ? undefined : tryJSON(stateText)?.mode;
 const summaryVerdict = (read('summary.md') ?? '').match(/\*\*Verdict\*\*[^A-Z]*(APPROVE|REQUEST_CHANGES|COMMENT|PRELIMINARY)\b/)?.[1];
 if (stateMode === 'fast' || summaryVerdict === 'PRELIMINARY') {
   console.log('fast: PRELIMINARY — not postable');
+  results.push(false);
+}
+// A run pinned to an earlier head (--at) reviewed a commit the PR has moved
+// past; it exists to be scored, never to reach the PR.
+const statePinned = stateText === null ? undefined : tryJSON(stateText)?.pinned;
+if (statePinned) {
+  console.log(`pinned: ${String(statePinned).slice(0, 12)} — a replay at an earlier head, not postable`);
   results.push(false);
 }
 

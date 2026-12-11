@@ -656,3 +656,32 @@ test('finish keeps the worktree for the explain pass, except under --fast', () =
   assert.equal(run(dir, ['finish', 'note=projects/p/notes/PR-1.md']).status, 0);
   assert.equal(fs.existsSync(wt), true, 'the join removes it, after the explain pass');
 });
+
+test('a pinned run carries pinned from target.json, never posts, and stays out of index.md', () => {
+  const dir = copyGood();
+  const t = path.join(dir, 'evidence', 'target.json');
+  const sha = 'b'.repeat(40);
+  fs.writeFileSync(t, JSON.stringify({ ...JSON.parse(fs.readFileSync(t, 'utf8')), head: sha, pinned: sha, live_head: 'c'.repeat(40) }));
+  const hud = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-hud-'));
+  fs.writeFileSync(path.join(hud, 'index.md'), '');
+  const envHud = { ...env, HUD_ROOT: hud };
+  const r0 = spawnSync(process.execPath, [state, dir, 'init'], { encoding: 'utf8', env: envHud });
+  assert.equal(r0.status, 0, r0.stderr);
+  assert.equal(read(dir).pinned, sha);
+  walk(dir);
+  const fin = spawnSync(process.execPath, [state, dir, 'finish', 'note=projects/p/prs/PR-1/pinned/bbbbbbbbbbbb/review.md'], { encoding: 'utf8', env: envHud });
+  assert.equal(fin.status, 0, fin.stderr);
+  assert.equal(fs.readFileSync(path.join(hud, 'index.md'), 'utf8'), '', 'a replay is not a HUD note');
+  const r = run(dir, ['posted', 'url=u', 'state=APPROVED']);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /pinned/);
+  assert.equal(read(dir).posted, null);
+});
+
+test('init --pending records pinned=, and a pinned run resumes against its pinned head, not the live one', () => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
+  const sha = 'd'.repeat(40);
+  const r = run(dir, ['init', '--pending', 'pr=owner/repo#1', `pinned=${sha}`]);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(read(dir).pinned, sha);
+});
