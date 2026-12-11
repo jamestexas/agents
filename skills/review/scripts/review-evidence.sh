@@ -111,7 +111,7 @@ cleanup() {
     exit 0
 }
 
-MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" AS_OF="" LIVE_HEAD="" PIN="" TEXT_HISTORY=""
+MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" AS_OF="" LIVE_HEAD="" PIN="" TEXT_HISTORY="" CUTOFF="" BASE_TODAY="" BASE_AT=""
 ARGS=("$@")
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -223,6 +223,20 @@ if [ "$MODE" = pr ]; then
             HEAD="$(jq -r .sha "$PIN")"
             # its own worktree, so a pinned replay never moves a live run's checkout
             WT="$WT-at-${HEAD:0:12}"
+            # The base branch as it stood at the cutoff. Today's base would
+            # hand the replay what merged after it (a sibling change, a rule
+            # file edited since) through merge-base, base drift, CODEOWNERS,
+            # rule files and repo packs. Unresolved, the base-relative probes
+            # that only describe the base are withheld below.
+            CUTOFF="$(jq -r '.cutoff // empty' "$PIN")"
+            BASE_TODAY="$BASE"
+            if [ -n "$CUTOFF" ]; then
+                probe core base-at -- node "$HERE/pinned.mjs" base --repo-dir "$REPO_DIR" --ref "$BASE" --cutoff "$CUTOFF"
+                if [ "$(status_of core/base-at)" = RAN ]; then
+                    BASE_AT="$(jq -r .sha "$OUTDIR/probes/core/base-at.out")"
+                    BASE="$BASE_AT" BASE_LABEL="$BASE_LABEL as of $CUTOFF"
+                fi
+            fi
         fi
         if [ -n "$CORE_ONLY" ]; then
             WT=""
@@ -283,9 +297,17 @@ if [ "$MODE" = pr ]; then
     if [ -n "$PIN" ]; then
         # `gh pr checks` reads the live head; a pinned run reads the check
         # runs of its own head, in the same shape. Commit statuses (the older
-        # API) are not included.
-        probe core pr-checks  --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
-            --jq '[.check_runs[] | {name, state: ((.conclusion // .status) | ascii_upcase | if . == "IN_PROGRESS" or . == "QUEUED" then "PENDING" else . end), link: .html_url, workflow: ""}]'
+        # API) are not included. With a cutoff, only runs started by it count
+        # (a re-run after it is a result the replayed review never saw), the
+        # latest per name, and one that finished after it reads PENDING.
+        if [ -n "$CUTOFF" ]; then
+            [[ "$CUTOFF" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z$ ]] || die "unexpected cutoff format: $CUTOFF"
+            probe core pr-checks  --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100&filter=all" \
+                --jq "[.check_runs[] | select((.started_at // \"\") != \"\" and .started_at <= \"$CUTOFF\")] | group_by(.name) | map(max_by(.started_at)) | map({name, state: (if (.completed_at // \"\") == \"\" or .completed_at > \"$CUTOFF\" then \"PENDING\" else ((.conclusion // .status) | ascii_upcase | if . == \"IN_PROGRESS\" or . == \"QUEUED\" then \"PENDING\" else . end) end), link: .html_url, workflow: \"\"})"
+        else
+            probe core pr-checks  --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
+                --jq '[.check_runs[] | {name, state: ((.conclusion // .status) | ascii_upcase | if . == "IN_PROGRESS" or . == "QUEUED" then "PENDING" else . end), link: .html_url, workflow: ""}]'
+        fi
     else
         probe core pr-checks  --needs gh -- gh pr checks "$PR" --repo "$REPO" --json name,state,link,workflow
     fi
@@ -293,8 +315,14 @@ if [ "$MODE" = pr ]; then
     # many checks inside one run's summary (a table of sub-checks, the failed
     # instance, the error), which pr-checks never shows: without this a
     # sub-check that passed reads as "no result at this head".
-    probe core check-summaries --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
-        --jq '.check_runs[] | select((.output.summary // "") != "") | {name, status, conclusion, summary: (.output.summary[0:20000])}'
+    if [ -n "$CUTOFF" ]; then
+        # a summary written after the cutoff is a result the replayed review never saw
+        probe core check-summaries --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100&filter=all" \
+            --jq ".check_runs[] | select((.output.summary // \"\") != \"\" and (.completed_at // \"\") != \"\" and .completed_at <= \"$CUTOFF\") | {name, status, conclusion, summary: (.output.summary[0:20000])}"
+    else
+        probe core check-summaries --needs gh -- gh api --paginate "repos/$REPO/commits/$HEAD/check-runs?per_page=100" \
+            --jq '.check_runs[] | select((.output.summary // "") != "") | {name, status, conclusion, summary: (.output.summary[0:20000])}'
+    fi
 else
     [ -n "$BASE" ] && [ -n "$HEAD" ] || die "--path needs --base and --head"
     BASE_LABEL="$BASE"
@@ -315,9 +343,18 @@ echo "$REPO_DIR" > "$OUTDIR/git/repo-dir"
 BASE_SHA="$(git -C "$REPO_DIR" rev-parse --verify -q "$BASE^{commit}" || true)"
 jq -n --arg kind "$MODE" --arg repo "$REPO" --arg pr "$PR" --arg base "$BASE_LABEL" --arg base_ref "$BASE" --arg base_sha "$BASE_SHA" \
       --arg head "$HEAD" --arg worktree "$WT" --arg repo_dir "$REPO_DIR" --arg live "$LIVE_HEAD" --arg pin "$PIN" \
+      --arg base_today "$BASE_TODAY" --arg base_at "$BASE_AT" \
    '{kind:$kind, repo:$repo, pr:$pr, base:$base, base_ref:$base_ref, base_sha:$base_sha, head:$head, worktree:$worktree, repo_dir:$repo_dir}
-    + (if $pin == "" then {} else (input as $p | {pinned:$head, live_head:$live, pinned_how:$p.how, as_of:$p.as_of, moved_at:$p.moved_at, cutoff:$p.cutoff, cutoff_basis:$p.cutoff_basis,
-         base_note:"merge-base with the base branch as it is now; the base as of the pinned head is not recorded"}) end)' \
+    + (if $pin == "" then {} else (input as $p | {pinned:$head, live_head:$live, pinned_how:$p.how, as_of:$p.as_of, moved_at:$p.moved_at, cutoff:$p.cutoff, cutoff_basis:$p.cutoff_basis}
+         + (if $base_at != "" then
+              {base_as_of:{sha:$base_at, ref_today:$base_today, cutoff:$p.cutoff, method:"git rev-list -1 --first-parent --before=<cutoff> on the base branch"},
+               base_note:"merge-base, staleness, base drift, CODEOWNERS, rule files and repo packs read the base as of the cutoff"}
+            else
+              {base_as_of:null,
+               base_note:"the base as of the cutoff could not be resolved: staleness and base drift are withheld; merge-base, CODEOWNERS, rule files and repo packs read the base branch as it is now"}
+            end)
+         + {withheld:(["core/sibling-prs"] + (if $base_at != "" then [] else ["core/staleness", "core/base-drift"] end)),
+            live_only:["site and HUD packs run as they would today and may read live state"]}) end)' \
    ${PIN:+"$PIN"} > "$OUTDIR/target.json"
 
 # ---- git facts ------------------------------------------------------------
@@ -329,7 +366,14 @@ probe core diff        -- git -C "$REPO_DIR" diff "$MB" "$HEAD"
 cp "$OUTDIR/probes/core/diff.out" "$OUTDIR/git/diff.patch"
 probe core files       -- git -C "$REPO_DIR" diff --name-only "$MB" "$HEAD"
 cp "$OUTDIR/probes/core/files.out" "$OUTDIR/git/files"
-probe core staleness   -- git -C "$REPO_DIR" rev-list --count "$MB..$BASE"
+# withheld in a pinned replay whose base could not be pinned to the cutoff:
+# against today's base they count and list what merged after it
+WITHHOLD_BASE=""; [ -n "$PIN" ] && [ -z "$BASE_AT" ] && WITHHOLD_BASE=1
+if [ -n "$WITHHOLD_BASE" ]; then
+    probe core staleness -- bash -c 'echo "withheld in a pinned replay: the base as of the cutoff could not be resolved, and today'"'"'s base would count commits merged after it" >&2; exit 127'
+else
+    probe core staleness   -- git -C "$REPO_DIR" rev-list --count "$MB..$BASE"
+fi
 cp "$OUTDIR/probes/core/staleness.out" "$OUTDIR/git/behind-base"
 probe core commits     -- git -C "$REPO_DIR" log --format='%H %cI %s' "$MB..$HEAD"
 if [ -n "$SINCE" ]; then
@@ -370,8 +414,12 @@ fi
 # staleness count says how far the base moved; this says whether it moved under
 # the change, which is what a merge-ref CI run or a rebase will meet.
 # shellcheck disable=SC2016  # the variables expand inside the probe's bash, by design
+if [ -n "$WITHHOLD_BASE" ]; then
+    probe core base-drift -- bash -c 'echo "withheld in a pinned replay: the base as of the cutoff could not be resolved, and today'"'"'s base would list commits merged after it" >&2; exit 127'
+else
 probe core base-drift --env "REPO_DIR=$REPO_DIR" --env "MB=$MB" --env "BASE=$BASE" --env "FILES=$OUTDIR/git/files" -- bash -c \
     'n="$(git -C "$REPO_DIR" rev-list --count "$MB..$BASE")"; out="$(xargs git -C "$REPO_DIR" log --format="%h %cI %s" "$MB..$BASE" -- < "$FILES")"; if [ -n "$out" ]; then echo "$out"; else echo "none: $n base commit(s) since the merge-base, none touch a changed file"; fi'
+fi
 if [ -n "$CORE_ONLY" ]; then
     jq -S 'del(.probes[].started, .probes[].ended)' "$MANIFEST" | sha256_stdin > "$OUTDIR/manifest.sha256"
     note "core evidence written to $OUTDIR ($(jq '.probes|length' "$MANIFEST") probes; worktree, modules, owners and packs skipped)"
@@ -385,7 +433,12 @@ fi
 # two ways), and neither PR's own review sees it. Each overlapping sibling's
 # diff, cut to the shared files, is kept so a reader can settle the question
 # without a fetch. At most five siblings.
-if [ "$MODE" = pr ]; then
+if [ "$MODE" = pr ] && [ -n "$PIN" ]; then
+    # Withheld in a pinned replay: the author's open PRs as they are today,
+    # some opened after the cutoff, others merged or rewritten since. GitHub
+    # keeps no list of what was open at a past time to rebuild it from.
+    probe core sibling-prs -- bash -c 'echo "withheld in a pinned replay: the author'"'"'s open pull requests are listed as they are today, not as of the cutoff" >&2; exit 127'
+elif [ "$MODE" = pr ]; then
     AUTHOR="$(jq -r '.data.repository.pullRequest.author.login // empty' "$OUTDIR/probes/core/pr-shas.out" 2>/dev/null || true)"
     # shellcheck disable=SC2016  # the variables expand inside the probe's bash, by design
     probe core sibling-prs --needs gh --env "REPO=$REPO" --env "PR=$PR" --env "AUTHOR=$AUTHOR" --env "FILES=$OUTDIR/git/files" -- bash -c '

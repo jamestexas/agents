@@ -5,7 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { resolvePinned, pinContext } from '../scripts/pinned.mjs';
+import { resolvePinned, pinContext, baseAt } from '../scripts/pinned.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const pinned = path.join(here, '..', 'scripts', 'pinned.mjs');
@@ -313,4 +313,25 @@ test('a run at the current head keeps today\'s body, title and sections', () => 
   assert.equal(out.pr.title, 't');
   assert.equal(out.linked_tickets.items.length, 1);
   assert.deepEqual(out.pinned.live_only, []);
+});
+
+test('the base as of the cutoff is the last first-parent commit made by then; none by then is refused', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-base-'));
+  const git = (...a) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' });
+  const commit = (msg, date) => {
+    fs.writeFileSync(path.join(dir, 'a.txt'), `${msg}\n`);
+    git('add', 'a.txt');
+    spawnSync('git', ['-C', dir, '-c', 'commit.gpgsign=false', 'commit', '-qm', msg], { env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date } });
+    return git('rev-parse', 'HEAD').stdout.trim();
+  };
+  git('init', '-q', '-b', 'main'); git('config', 'user.email', 't@t'); git('config', 'user.name', 't');
+  const before = commit('before the cutoff', '2026-01-02T00:00:00Z');
+  commit('merged after the cutoff', '2026-01-05T00:00:00Z');
+  const r = baseAt({ repoDir: dir, ref: 'main', cutoff: '2026-01-03T00:00:00Z' });
+  assert.equal(r.ok, true);
+  assert.equal(r.sha, before);
+  assert.equal(baseAt({ repoDir: dir, ref: 'main', cutoff: '2026-01-01T00:00:00Z' }).ok, false, 'nothing on the base by the cutoff');
+  assert.equal(baseAt({ repoDir: dir, ref: 'main', cutoff: null }).ok, false, 'no cutoff, no pinned base');
+  const cli = spawnSync(process.execPath, [pinned, 'base', '--repo-dir', dir, '--ref', 'main', '--cutoff', '2026-01-01T00:00:00Z'], { encoding: 'utf8' });
+  assert.equal(cli.status, 127, 'an unresolved base is unavailable, not a failure');
 });
