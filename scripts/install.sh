@@ -37,7 +37,7 @@ BIN_DST="${AGENTS_BIN_DIR:-${XDG_BIN_HOME:-$HOME/.local/bin}}"
 # Explicit allowlist, not `scripts/*.sh`. These are the scripts a SKILL invokes
 # by name; build.sh and install.sh are this repo's own machinery and have no
 # business in a user's PATH. Adding a name here is a deliberate act.
-BIN_SCRIPTS="pr-context.sh pr-suggest.sh"
+BIN_SCRIPTS="pr-context.sh pr-suggest.sh newproj.sh"
 
 mode="dry-run"
 case "${1:-}" in
