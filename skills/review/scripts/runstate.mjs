@@ -48,7 +48,7 @@ const apply = {
     open(s, 'pending', at);
   },
   init(s, d, at) {
-    for (const k of ['title', 'author', 'mode', 'head', 'base', 'probes', 'viewer', 'pinned', 'live_head']) if (d[k] !== undefined) s[k] = d[k];
+    for (const k of ['title', 'author', 'mode', 'head', 'base', 'probes', 'viewer', 'pinned', 'live_head', 'models']) if (d[k] !== undefined) s[k] = d[k];
     if (d.repo !== undefined && s.repo === null) s.repo = d.repo;
     if (d.pr !== undefined && s.pr === null) s.pr = d.pr;
     if (d.review_state) s.review_state = d.review_state;
