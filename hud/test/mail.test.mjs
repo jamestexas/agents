@@ -17,6 +17,7 @@ import { done, hookText, inbox, send, sent, tidy } from "../mail.mjs";
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 const HUD_CLI = path.join(MACHINERY, "hud");
 const NOW = new Date("2026-01-02T03:04:05Z");
+const counts = ({ archived, cleared }) => ({ archived, cleared });
 
 function tmp(t, name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hud-mail-${name}-`));
@@ -109,12 +110,12 @@ test("tidy archives the sender's handled mail, then the receiver drops its done 
   const m = send({ ...a, to: "b", subject: "Board cleanup", body: "x", now: NOW });
   done({ ...b, id: m.id });
 
-  assert.deepEqual(tidy(b), { archived: 0, cleared: 0 }, "b keeps its marker while a still has the message");
-  assert.deepEqual(tidy(a), { archived: 1, cleared: 0 });
+  assert.deepEqual(counts(tidy(b)), { archived: 0, cleared: 0 }, "b keeps its marker while a still has the message");
+  assert.deepEqual(counts(tidy(a)), { archived: 1, cleared: 0 });
   assert.equal(fs.existsSync(m.path), false);
   assert.equal(fs.existsSync(path.join(a.root, "mail", "archive", "to-b", `${m.id}.md`)), true);
 
-  assert.deepEqual(tidy(b), { archived: 0, cleared: 1 });
+  assert.deepEqual(counts(tidy(b)), { archived: 0, cleared: 1 });
   assert.equal(fs.existsSync(path.join(b.root, "mail", "done", "a", `${m.id}.md`)), false);
   assert.deepEqual(inbox(b), [], "the message does not come back");
 });
@@ -124,7 +125,7 @@ test("tidy keeps a done marker when the sender's copy has not been pulled", (t) 
   const m = send({ ...a, to: "b", subject: "x", body: "x", now: NOW });
   done({ ...b, id: m.id });
   const unpulled = { root: b.root, host: "b", peers: [{ host: "a", path: path.join(a.root, "missing") }] };
-  assert.deepEqual(tidy(unpulled), { archived: 0, cleared: 0 });
+  assert.deepEqual(counts(tidy(unpulled)), { archived: 0, cleared: 0 });
 });
 
 // -------------------------------------------------------------------- hook

@@ -113,9 +113,13 @@
 #                a JSON board under projects/<p>/boards/ rendered to the page
 #                beside it plus a history snapshot (boards.mjs, docs/BOARDS.md)
 #   mail [verb]  leave a note for another host, carried by the remote sync:
-#                send <host> <subject> (body on stdin), show <id>,
-#                done <id> [reply], --hook for a SessionStart hook (silent
-#                when nothing waits); bare, lists and archives (mail.mjs)
+#                send <host>[/<session>] <subject> (body on stdin;
+#                --from-session or $HUD_SESSION), show <id>, done <id>
+#                [reply], --hook for a SessionStart hook (silent when nothing
+#                waits), --hook --event prompt|stop for one Claude Code
+#                session's UserPromptSubmit/Stop hooks, --install-hooks to add
+#                those to ~/.claude/settings.json; bare, lists and archives
+#                (mail.mjs)
 #   index        rebuild the mache index (hud-index.mjs)
 #   lint         report tags that restate a path, status or ticket, and notes
 #                that belong in one PR folder or one note (hud-lint.mjs);
