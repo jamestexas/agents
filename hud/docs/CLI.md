@@ -564,7 +564,7 @@ and why. Details, including the bundled GitHub pull-request discover command:
 
 ```sh
 hud job list
-hud job start|stop|restart <name>
+hud job start|stop|restart <name>|--all
 hud job status [<name>] [--json]
 hud job logs <name> [-f] [-n N]
 hud job run <name> [--once]
@@ -578,6 +578,11 @@ machine's role is written down in one place instead of being whatever units
 someone once enabled there. `run` is what a unit executes, and keeps a
 heartbeat that `status` and the `/j` page read, so both work with or without
 a service manager.
+
+`--all` turns the whole machine on or off in one command: `start --all` starts
+every job `[jobs] run` lists, and `stop --all` stops those and any other job
+still running. Each job is checked on its own, so one refusal does not stop the
+rest; the exit is 1 if any job failed.
 
 `start` refuses rather than run work twice: while an older unit for the same
 work is active (it names the unit and how to stop it), and for a loop that a

@@ -135,7 +135,7 @@
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing
 #   job <verb>   what the HUD runs on its own, on this machine (jobs.mjs,
-#                docs/JOBS.md): list | start|stop|restart <name> | status
+#                docs/JOBS.md): list | start|stop|restart <name>|--all | status
 #                [<name>] [--json] | logs <name> [-f] [-n N] | run <name>
 #                [--once]. A loop is a job; so are the remote sync (remote), the
 #                server (serve) and any [jobs.<name>] command in hud.local.toml.

@@ -18,6 +18,8 @@ hud job status --json           # the same, as one document (hud.job-status/1)
 hud job logs reviews [-f] [-n N]
 hud job restart reviews
 hud job stop reviews            # stop and disable; an act in flight finishes
+hud job start --all             # every job [jobs] run lists: this machine on
+hud job stop --all              # those, and any other job still running: off
 hud job run reviews [--once]    # what the unit runs; rarely typed by hand
 ```
 

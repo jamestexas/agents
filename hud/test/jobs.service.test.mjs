@@ -248,3 +248,47 @@ test("the serve job's own server holding the port is not a refusal: restarting i
   const r = await cli(root, ["restart", "serve"], { manager: s.manager });
   assert.equal(r.code, 0, r.err);
 });
+
+test("start --all starts every job [jobs] run lists, in order, and nothing else", async (t) => {
+  const root = tree(t, { ...listed(["reviews", "remote"]), "loops/watch.json": LOOP });
+  const s = systemd(t, { "systemctl --user is-active": { stdout: "inactive\n", status: 3 } });
+  const r = await cli(root, ["start", "--all"], { manager: s.manager, env: { PATH: "/x" } });
+  assert.equal(r.code, 0, r.err);
+  const enabled = s.calls.filter((c) => c.startsWith("systemctl --user enable --now"));
+  assert.deepEqual(enabled, ["systemctl --user enable --now hud-job@reviews.service", "systemctl --user enable --now hud-job@remote.service"]);
+  assert.match(r.out, /started hud-job@reviews\.service\nstarted hud-job@remote\.service/);
+});
+
+test("start --all goes on past a refusal, names it, and exits 1", async (t) => {
+  const root = tree(t, listed(["reviews", "remote"]));
+  const s = systemd(t, {
+    "systemctl --user is-active hud-loop@reviews.service": { stdout: "active\n" },
+    "systemctl --user is-active": { stdout: "inactive\n", status: 3 },
+  });
+  const r = await cli(root, ["start", "--all"], { manager: s.manager, env: { PATH: "/x" } });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /not starting reviews: .*hud-loop@reviews\.service is active/);
+  assert.deepEqual(s.calls.filter((c) => c.startsWith("systemctl --user enable --now")), ["systemctl --user enable --now hud-job@remote.service"]);
+});
+
+test("stop --all stops what [jobs] run lists and any other job still running", async (t) => {
+  const root = tree(t, { ...listed(["reviews"]), "loops/watch.json": LOOP, "loops/backlog.json": LOOP });
+  const s = systemd(t, {
+    "systemctl --user is-active hud-job@watch.service": { stdout: "active\n" },
+    "systemctl --user is-active": { stdout: "inactive\n", status: 3 },
+  });
+  const r = await cli(root, ["stop", "--all"], { manager: s.manager });
+  assert.equal(r.code, 0, r.err);
+  const stopped = s.calls.filter((c) => c.startsWith("systemctl --user disable --now"));
+  assert.deepEqual(stopped, ["systemctl --user disable --now hud-job@reviews.service", "systemctl --user disable --now hud-job@watch.service"]);
+});
+
+test("--all with nothing listed does nothing and says so; a name with --all is refused", async (t) => {
+  const root = tree(t, listed([]));
+  const s = systemd(t, { "systemctl --user is-active": { stdout: "inactive\n", status: 3 } });
+  const r = await cli(root, ["start", "--all"], { manager: s.manager });
+  assert.equal(r.code, 0);
+  assert.match(r.out, /nothing to do/);
+  assert.equal((await cli(root, ["stop", "reviews", "--all"], { manager: s.manager })).code, 1);
+  assert.equal(s.calls.filter((c) => /enable|disable/.test(c)).length, 0);
+});
