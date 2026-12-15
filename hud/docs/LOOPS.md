@@ -93,7 +93,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have; a list accepts any of its values (a mark that moves on after the act, as `["rendered", "posted"]`, stays done) | none |
-| `done.awaiting` | `{ equals, reason?, hold_kind? }`: a done mark that also matches `equals` means the act finished but its result waits on the operator (a verdict rendered, not posted). The item is `held` with `reason` (filled from the mark's fields, then the item's) and `hold_kind` (default `you`, so `notify` can name it), never re-run, and a request for it stands until the mark moves on. Items recorded `done` are checked again each pass, so a result that only rendered comes back into view | off |
+| `done.awaiting` | `{ equals, reason?, hold_kind?, check? }`: a done mark that also matches `equals` means the act finished but its result waits on the operator (a verdict rendered, not posted). The item is `held` with `reason` (filled from the mark's fields, then the item's) and `hold_kind` (default `you`, so `notify` can name it), never re-run, and a request for it stands until the mark moves on. Items recorded `done` are checked again each pass, so a result that only rendered comes back into view. `check` is a command `hud loop pending` runs to ask whether the result still waits, now (see [What waits on you](#what-waits-on-you)) | off |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
 | `notify.cmd`, `notify.hold_kinds`, `notify.attention_kinds`, `notify.outcomes` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`), or gets new attention of one of the named `attention_kind`s (`["blocking"]`: your changes-requested review stands at an older head), or an act ends in one of the named `outcomes` (`["deadletter"]`: the loop gave up on an item after its attempts, so work does not vanish silently; add `"failed"` to hear of each failed attempt too). At least one list. Filled with `{id}`, `{url}`, `{title}`, `{text}`, `{hold_kind}` and `{kind}` (the hold or attention kind, or the outcome). Fire and forget: a failure is an `error` event | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
@@ -186,6 +186,56 @@ and not repeated. An act's exit code is recorded but does not decide success:
 only the done mark does. An act that exits 0 without leaving it has failed; one that is
 killed after leaving it is done.
 
+## Defaults every loop shares
+
+`loops/_defaults.json` holds what every loop on the tree gets unless it says
+otherwise, so a feed all loops share is written once, not copied into each:
+
+```json
+{
+  "notify": { "cmd": ["<a command that reaches you>", "{id}", "{text}"], "hold_kinds": ["you"], "attention_kinds": ["blocking"], "outcomes": ["deadletter", "failed"] },
+  "done": { "awaiting": { "equals": { "phase": "rendered" }, "reason": "rendered {verdict} at {head}, not posted",
+                          "check": ["node", "{machinery}/../skills/review/scripts/still-waiting.mjs", "{run}"] } }
+}
+```
+
+Only `notify` and `done.awaiting` are inherited, each whole: a loop's own
+block wins, and `"notify": null` or `"awaiting": null` in a loop opts it out.
+Both are checked by the same rules as a loop's own. A defaults file that does
+not check out is applied to nothing, and `hud loop list` and `status` say
+why, rather than stopping every loop on the tree. `status` names what a loop
+inherited. The leading underscore keeps the file out of the loop list.
+
+## What waits on you
+
+```sh
+hud loop pending            # every result and hold waiting on you, checked now
+hud loop pending --json     # the same as one document (hud.loop-pending/1)
+hud loop pending --no-check # from the done marks alone, without the checks
+hud loop pending --kind team
+```
+
+`status` reports the last pass, so a review posted since then still reads as
+waiting until the next one. `pending` asks now, across this tree and every
+read-only store (a machine that runs no loop sees the one that does), and
+lists:
+
+- **awaiting**: an act finished and its result waits on you
+  (`done.awaiting`). The done mark is read again, so a result posted through
+  the review tools drops off at once. With `done.awaiting.check`, that
+  command is asked too, filled with the item's vars, `{run}` (the done mark's
+  directory) and `{mark}` (its file): exit 0 still waiting, exit 3 not
+  waiting any more (posted by hand, closed, moved on), anything else could
+  not tell. An item whose check could not tell is kept, marked `unverified`,
+  rather than hidden. The review skill's `still-waiting.mjs` is such a check.
+- **held**: discover holds it for one of the `--kind`s (default `you`), in
+  discover's own words.
+- **deadletter**: the act gave up after its attempts.
+
+One item held by several loops is one row naming each. Where several trees
+carry one loop's state, the one that ticked last is read. `pending` writes
+nothing, to the tree or to a store.
+
 ## Running a loop
 
 ```sh
@@ -194,6 +244,7 @@ hud loop tick reviews             # one pass
 hud loop run reviews              # pass after pass on `every`
 hud loop status reviews           # every item by lane, with its state and why
 hud loop status --stores          # also the loops other machines run, from their synced trees
+hud loop pending                  # what waits on you across every loop, checked now
 ```
 
 As a service, a loop is a job ([JOBS.md](JOBS.md)): list it in `[jobs] run`

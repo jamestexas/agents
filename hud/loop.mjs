@@ -105,7 +105,8 @@ export function validateDef(raw, name) {
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
   if (d.request !== undefined && (!strList(d.request) || !d.request.some((a) => a.includes("{ref}")))) errors.push("request must be a command naming {ref}, like discover's for one item");
-  const notify = d.notify === undefined ? null : isObject(d.notify) ? d.notify : {};
+  // null: no notify, and none inherited from loops/_defaults.json.
+  const notify = d.notify === undefined || d.notify === null ? null : isObject(d.notify) ? d.notify : {};
   if (notify && (!strList(notify.cmd) || notify.cmd.length === 0)) errors.push("notify.cmd must be a command: a non-empty list of strings");
   const kindsOk = (k) => k === undefined || (strList(k) && k.length > 0);
   if (notify && notify.outcomes !== undefined && !(strList(notify.outcomes) && notify.outcomes.length > 0 && notify.outcomes.every((o) => OUTCOMES.includes(o)))) {
@@ -135,7 +136,7 @@ export function validateDef(raw, name) {
   if (done && done.equals !== undefined && !(isObject(done.equals) && Object.values(done.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push("done.equals must be an object of field: value or field: [values]");
   if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
   if (done && done.not !== undefined && !isObject(done.not)) errors.push("done.not must be an object of field: value");
-  const awaiting = done && done.awaiting !== undefined ? done.awaiting : undefined;
+  const awaiting = done && done.awaiting !== undefined && done.awaiting !== null ? done.awaiting : undefined;
   if (
     awaiting !== undefined &&
     !(
@@ -144,10 +145,11 @@ export function validateDef(raw, name) {
       Object.keys(awaiting.equals).length > 0 &&
       Object.values(awaiting.equals).every((v) => !Array.isArray(v) || v.length > 0) &&
       (awaiting.reason === undefined || typeof awaiting.reason === "string") &&
-      (awaiting.hold_kind === undefined || (typeof awaiting.hold_kind === "string" && awaiting.hold_kind))
+      (awaiting.hold_kind === undefined || (typeof awaiting.hold_kind === "string" && awaiting.hold_kind)) &&
+      (awaiting.check === undefined || (strList(awaiting.check) && awaiting.check.length > 0))
     )
   )
-    errors.push("done.awaiting must be { equals: {field: value or [values]}, reason?: string, hold_kind?: string }");
+    errors.push("done.awaiting must be { equals: {field: value or [values]}, reason?: string, hold_kind?: string, check?: command }");
   return {
     errors,
     def: {
@@ -174,7 +176,12 @@ export function validateDef(raw, name) {
             not: done.not ?? {},
             stores: done.stores === true,
             awaiting: isObject(done.awaiting)
-              ? { equals: done.awaiting.equals, reason: typeof done.awaiting.reason === "string" ? done.awaiting.reason : null, hold_kind: done.awaiting.hold_kind || "you" }
+              ? {
+                  equals: done.awaiting.equals,
+                  reason: typeof done.awaiting.reason === "string" ? done.awaiting.reason : null,
+                  hold_kind: done.awaiting.hold_kind || "you",
+                  check: strList(done.awaiting.check) && done.awaiting.check.length ? done.awaiting.check : null,
+                }
               : null,
           }
         : null,
@@ -552,6 +559,11 @@ export function isDone(root, def, vars) {
 
 /** The JSON of the first file that satisfies the done test (see isDone), or null. */
 export function doneMark(root, def, vars) {
+  return doneMarkFile(root, def, vars)?.data ?? null;
+}
+
+/** As doneMark, with the file it came from: `{file, data}`, or null. */
+export function doneMarkFile(root, def, vars) {
   const pattern = fill(def.done.file, vars);
   const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
   const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, Array.isArray(v) ? v.map(filled) : filled(v)]));
@@ -563,7 +575,7 @@ export function doneMark(root, def, vars) {
     } catch {
       continue;
     }
-    if (Object.entries(want).every(([k, v]) => (Array.isArray(v) ? v.includes(data?.[k]) : data?.[k] === v)) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return data;
+    if (Object.entries(want).every(([k, v]) => (Array.isArray(v) ? v.includes(data?.[k]) : data?.[k] === v)) && !Object.entries(refuse).some(([k, v]) => data?.[k] === v)) return { file, data };
   }
   return null;
 }
@@ -575,9 +587,16 @@ export function doneMark(root, def, vars) {
  * item's, so "rendered {verdict} at {head}, not posted" reads the run.
  */
 export function awaitingFor(root, def, vars) {
+  const m = awaitingMark(root, def, vars);
+  return m ? { awaiting: m.awaiting, hold_kind: m.hold_kind } : null;
+}
+
+/** As awaitingFor, with the done mark it read: `{awaiting, hold_kind, file, data}`, or null. */
+export function awaitingMark(root, def, vars) {
   const aw = def.done?.awaiting;
   if (!aw) return null;
-  const data = doneMark(root, def, vars);
+  const mark = doneMarkFile(root, def, vars);
+  const data = mark?.data;
   if (!isObject(data)) return null;
   const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
   const match = Object.entries(aw.equals).every(([k, v]) => (Array.isArray(v) ? v.map(filled).includes(data[k]) : data[k] === filled(v)));
@@ -591,7 +610,7 @@ export function awaitingFor(root, def, vars) {
       reason = aw.reason;
     }
   }
-  return { awaiting: reason, hold_kind: aw.hold_kind || "you" };
+  return { awaiting: reason, hold_kind: aw.hold_kind || "you", file: mark.file, data };
 }
 
 /** Paths under root matching a pattern whose segments may contain `*`. */
@@ -681,7 +700,65 @@ export function loadDef(root, name) {
   } catch (e) {
     return { def: null, errors: [e.code === "ENOENT" ? `no loop ${name}: ${defFile(root, name)} does not exist` : `${defFile(root, name)}: ${e.message}`] };
   }
-  return validateDef(raw, name);
+  const defaults = loadDefaults(root);
+  const { merged, inherited } = applyDefaults(raw, defaults.errors.length ? null : defaults.value);
+  const r = validateDef(merged, name);
+  if (r.def) r.def.inherited = inherited;
+  return { ...r, warnings: defaults.errors };
+}
+
+// ------------------------------------------------------------------ defaults
+
+/**
+ * loops/_defaults.json: what every loop on the tree gets unless it says
+ * otherwise, so a feed every loop shares (its notify, the done.awaiting that
+ * turns a finished result into a hold on the operator) is written once
+ * instead of copied into each loop. The leading underscore keeps it out of
+ * the loop list: it is not a loop. Only these keys are inherited, each whole:
+ *
+ *   notify          when the loop has no notify; `"notify": null` opts out
+ *   done.awaiting   when the loop's done has no awaiting; null opts out
+ *
+ * A defaults file that does not check out is applied to nothing, and every
+ * loop says why (`warnings`), rather than stopping every loop on the tree.
+ */
+export const DEFAULTS_FILE = "_defaults.json";
+const INHERITABLE = ["notify", "done"];
+
+export function loadDefaults(root) {
+  const file = path.join(loopsDir(root), DEFAULTS_FILE);
+  let raw;
+  try {
+    raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (e) {
+    return e.code === "ENOENT" ? { value: null, errors: [] } : { value: null, errors: [`${DEFAULTS_FILE}: ${e.message}; not applied`] };
+  }
+  const errors = [];
+  if (!isObject(raw)) return { value: null, errors: [`${DEFAULTS_FILE}: not a JSON object; not applied`] };
+  for (const k of Object.keys(raw)) if (!INHERITABLE.includes(k)) errors.push(`${DEFAULTS_FILE}: ${k} is not inherited (only notify and done.awaiting are)`);
+  if (raw.done !== undefined && !(isObject(raw.done) && Object.keys(raw.done).every((k) => k === "awaiting"))) errors.push(`${DEFAULTS_FILE}: done may hold only awaiting`);
+  // Checked by the loop validator itself, on a loop that is otherwise
+  // minimal, so a default is held to exactly what a loop's own block is.
+  const probe = { schema: SCHEMA, discover: ["true"], act: { cmd: ["true"] }, done: { file: "x", ...(isObject(raw.done) && raw.done.awaiting !== undefined ? { awaiting: raw.done.awaiting } : {}) } };
+  if (raw.notify !== undefined) probe.notify = raw.notify;
+  errors.push(...validateDef(probe, "defaults").errors.map((e) => `${DEFAULTS_FILE}: ${e}`));
+  return errors.length ? { value: null, errors: [...errors.slice(0, -1), `${errors.at(-1)}; not applied`] } : { value: raw, errors: [] };
+}
+
+/** A loop's raw definition with the defaults it does not set filled in, and which ones were. */
+export function applyDefaults(raw, defaults) {
+  if (!isObject(raw) || !isObject(defaults)) return { merged: raw, inherited: [] };
+  const merged = { ...raw };
+  const inherited = [];
+  if (defaults.notify !== undefined && raw.notify === undefined) {
+    merged.notify = defaults.notify;
+    inherited.push("notify");
+  }
+  if (isObject(defaults.done) && defaults.done.awaiting !== undefined && isObject(raw.done) && raw.done.awaiting === undefined) {
+    merged.done = { ...raw.done, awaiting: defaults.done.awaiting };
+    inherited.push("done.awaiting");
+  }
+  return { merged, inherited };
 }
 
 export function listLoops(root) {
@@ -1197,6 +1274,10 @@ function statusText(root, name, store = null) {
   const s = readState(root, name);
   const out = [`# ${name}${store ? ` (on ${store})` : ""}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
+  if (def?.inherited?.length) out.push(`from ${DEFAULTS_FILE}: ${def.inherited.join(", ")}`);
+  for (const w of loadDefaults(root).errors) out.push(`warning: ${w}`);
+  const yours = Object.values(s.items).filter((r) => r.status === "held" && r.hold_kind === "you").length;
+  if (yours) out.push(`${yours} held for you as of the last tick; \`hud loop pending\` checks them now`);
   if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.oldest ? `${s.oldest_today ?? 0}/${def.oldest.per_day} oldest slots, ` : ""}${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
@@ -1211,13 +1292,155 @@ function statusText(root, name, store = null) {
   return out.join("\n");
 }
 
+// ------------------------------------------------------------------ pending
+
+export const PENDING_SCHEMA = "hud.loop-pending/1";
+// A check's exit status: 0 still waiting, HANDLED the operator no longer has
+// anything to do (posted, closed, moved on); anything else, or no answer
+// within CHECK_TIMEOUT, could not tell.
+export const HANDLED = 3;
+const CHECK_TIMEOUT = 30_000;
+
+/** Runs a check's argv; resolves `{code, out}`, code null when it could not run or timed out. */
+function execCheck(argv, { cwd, env }) {
+  return new Promise((resolve) => {
+    const [cmd, ...args] = argv;
+    execFile(cmd, args, { cwd, env, timeout: CHECK_TIMEOUT, encoding: "utf8" }, (err, stdout, stderr) => {
+      const code = err ? (typeof err.code === "number" ? err.code : null) : 0;
+      const line = (t) => String(t ?? "").trim().split("\n").pop();
+      resolve({ code, out: code === 0 || code === HANDLED ? line(stdout) : line(stderr) || err?.message || "" });
+    });
+  });
+}
+
+/**
+ * Everything the loops hold for the operator, checked now rather than read
+ * from the last pass. Looks across this tree and every read-only store, so a
+ * machine that runs no loop sees the one that does. Three kinds:
+ *
+ *   awaiting    the act finished and its result waits on the operator
+ *               (done.awaiting): re-read from the done mark now, then, with
+ *               done.awaiting.check, confirmed by that command, so a result
+ *               handled since the last pass (posted by hand, say) drops off
+ *               on the next call
+ *   held        held for one of `kinds` by discover's own hold
+ *   deadletter  the act gave up; nothing retries it until it changes
+ *
+ * A check that cannot tell keeps the item, marked `unverified`, rather than
+ * hide work. Reads only: nothing here writes a tree or a store.
+ */
+export async function pending(root, { kinds = ["you"], check = true, listStores, runCheck = execCheck, now = new Date() } = {}) {
+  const trees = treesFor(root, { stores: true, listStores });
+  // A loop runs on one machine; where several trees carry its state, the one
+  // that ticked last is the live one.
+  const live = new Map();
+  for (const tree of trees) {
+    for (const name of listLoops(tree.root)) {
+      const s = readState(tree.root, name);
+      const at = s.last_tick?.at ?? "";
+      if (!live.has(name) || at > live.get(name).at) live.set(name, { tree, at, state: s });
+    }
+  }
+  const items = [];
+  const checks = [];
+  for (const [name, { tree, state }] of [...live].sort(([a], [b]) => a.localeCompare(b))) {
+    const { def } = loadDef(tree.root, name);
+    for (const [id, rec] of Object.entries(state.items)) {
+      const base = { loop: name, store: tree.store, id, url: rec.url ?? null, title: rec.title ?? null, head: rec.vars?.head ?? null, verdict: null, since: rec.finished ?? null, reason: rec.reason ?? null, checked: null, unverified: null };
+      if (rec.status === "deadletter") {
+        items.push({ ...base, kind: "deadletter" });
+        continue;
+      }
+      if (rec.status !== "held" || !kinds.includes(rec.hold_kind ?? "")) continue;
+      if (!rec.awaiting || !def?.done?.awaiting) {
+        // discover's own words for the hold, not a later reason (outside
+        // the lanes, say) laid over it.
+        items.push({ ...base, kind: "held", reason: rec.hold ?? rec.reason ?? null });
+        continue;
+      }
+      const vars = { ...(rec.vars ?? {}), session: rec.session };
+      // The mark may be in any tree (done.stores): the first that still says
+      // it awaits is the one to show.
+      let mark = null;
+      for (const t of [tree, ...trees.filter((x) => x !== tree)]) {
+        try {
+          mark = awaitingMark(t.root, def, vars);
+        } catch {
+          mark = null;
+        }
+        if (mark) break;
+      }
+      if (!mark) continue; // the mark moved on (posted through the review tools): nothing waits
+      const row = { ...base, kind: "awaiting", reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
+      items.push(row);
+      if (check && def.done.awaiting.check) {
+        let argv;
+        try {
+          argv = def.done.awaiting.check.map((a) => fill(a, { ...vars, machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));
+        } catch (e) {
+          row.unverified = `the check could not be filled: ${e.message}`;
+          continue;
+        }
+        checks.push(
+          runCheck(argv, { cwd: tree.root, env: { ...process.env, HUD_ROOT: tree.root } }).then(({ code, out }) => {
+            if (code === 0) row.checked = true;
+            else if (code === HANDLED) row.handled = out || "handled";
+            else row.unverified = out || "the check could not tell";
+          }),
+        );
+      }
+    }
+  }
+  await Promise.all(checks);
+  // One row per item: several loops can hold the same one. The row that says
+  // most wins (a result to act on, then a give-up, then a hold), naming every
+  // loop that has it.
+  const RANK = { awaiting: 0, deadletter: 1, held: 2 };
+  const byId = new Map();
+  for (const r of items.filter((r) => !r.handled)) {
+    const prev = byId.get(r.id);
+    const where = `${r.loop}${r.store ? ` on ${r.store}` : ""}`;
+    if (!prev) byId.set(r.id, { ...r, loops: [where] });
+    else if (RANK[r.kind] < RANK[prev.kind]) byId.set(r.id, { ...r, loops: [where, ...prev.loops] });
+    else prev.loops.push(where);
+  }
+  const kept = [...byId.values()];
+  const byVerdict = {};
+  for (const r of kept) if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
+  const byKind = {};
+  for (const r of kept) byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
+  return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict } };
+}
+
+const fileTime = (file) => {
+  try {
+    return fs.statSync(file).mtime.toISOString();
+  } catch {
+    return null;
+  }
+};
+
+/** pending() as lines for a person: one per item, then what to run. */
+export function pendingText(doc) {
+  if (!doc.items.length) return "nothing waits on you";
+  const short = (h) => (h ? String(h).slice(0, 8) : null);
+  const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
+  for (const r of doc.items) {
+    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : "held";
+    out.push(`  ${r.id}  ${what}  [${r.loops.join(", ")}]${r.reason && r.kind !== "awaiting" ? `  ${r.reason}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
+    if (r.url) out.push(`      ${r.url}`);
+  }
+  return out.join("\n");
+}
+
 // ------------------------------------------------------------------ cli
 
 const USAGE = `usage: hud loop list
        hud loop tick <name> [--dry-run]
        hud loop run <name> [--once]
        hud loop status [<name>] [--json | --rows] [--stores]
-       hud loop request <name> <ref>`;
+       hud loop request <name> <ref>
+       hud loop pending [--json] [--no-check] [--kind <hold kind>]...`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
   const [verb, ...rest] = argv;
@@ -1229,6 +1452,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
   };
   switch (verb) {
     case "list": {
+      for (const w of loadDefaults(root).errors) process.stderr.write(`hud: ${w}\n`);
       for (const n of listLoops(root)) {
         const { errors } = loadDef(root, n);
         const t = readState(root, n).last_tick;
@@ -1257,6 +1481,12 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       if (!def.request) throw new Error(`loop ${name} has no "request" command, so it cannot take an item by hand`);
       addRequest(root, name, ref);
       process.stdout.write(`requested ${ref} on ${name}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
+      return 0;
+    }
+    case "pending": {
+      const kinds = rest.flatMap((a, i) => (rest[i - 1] === "--kind" ? [a] : []));
+      const doc = await pending(root, { kinds: kinds.length ? kinds : ["you"], check: !flags.has("--no-check") });
+      process.stdout.write((flags.has("--json") ? JSON.stringify(doc, null, 2) : pendingText(doc)) + "\n");
       return 0;
     }
     case "status": {

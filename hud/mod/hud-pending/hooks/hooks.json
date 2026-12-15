@@ -1,0 +1,1 @@
+{ "description": "hud-pending hooks module", "modules": ["./register.tsx"] }

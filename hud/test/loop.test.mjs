@@ -450,7 +450,7 @@ test("done.equals takes a list: a mark that moves on after the act stays done", 
 
 test("done.awaiting: a mark that is done but waits on the operator is held, not done, and not dispatched again", () => {
   const d = def({ done: { file: "out/{number}.json", equals: { gen: "{generation}" }, awaiting: { equals: { phase: "rendered" }, reason: "rendered {verdict} at {generation}, not posted" } } });
-  assert.deepEqual(d.done.awaiting, { equals: { phase: "rendered" }, reason: "rendered {verdict} at {generation}, not posted", hold_kind: "you" });
+  assert.deepEqual(d.done.awaiting, { equals: { phase: "rendered" }, reason: "rendered {verdict} at {generation}, not posted", hold_kind: "you", check: null });
   const awaiting = () => ({ awaiting: "rendered APPROVE at g1, not posted", hold_kind: "you" });
   const p = plan(d, null, [item("a")], NOW, { doneAlready: awaiting });
   assert.equal(p.dispatch.length, 0, "an awaiting mark is never re-run");

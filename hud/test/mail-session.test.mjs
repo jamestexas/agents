@@ -37,12 +37,12 @@ const stopJSON = (out) => (out ? JSON.parse(out) : null);
 // ------------------------------------------------------------- addressing
 
 test("an address is a host or host/session, and a session name is letters, digits, - and _", () => {
-  assert.deepEqual(parseAddress("ws"), { host: "ws", session: null });
-  assert.deepEqual(parseAddress("ws/orchestrator_2"), { host: "ws", session: "orchestrator_2" });
-  assert.throws(() => parseAddress("ws/"), /session name/);
-  assert.throws(() => parseAddress("ws/a/b"), /session name/);
-  assert.throws(() => parseAddress("ws/has space"), /session name/);
-  assert.throws(() => parseAddress("../ws/x"), /host/);
+  assert.deepEqual(parseAddress("workstation"), { host: "workstation", session: null });
+  assert.deepEqual(parseAddress("workstation/orchestrator_2"), { host: "workstation", session: "orchestrator_2" });
+  assert.throws(() => parseAddress("workstation/"), /session name/);
+  assert.throws(() => parseAddress("workstation/a/b"), /session name/);
+  assert.throws(() => parseAddress("workstation/has space"), /session name/);
+  assert.throws(() => parseAddress("../workstation/x"), /host/);
 });
 
 test("send to host/session writes to_session and from_session, in the host's folder", (t) => {

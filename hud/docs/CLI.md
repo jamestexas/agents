@@ -557,7 +557,8 @@ moves are staged, so git records renames; nothing is committed, which is
 run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
 prints the plan and changes nothing; `hud loop run <name>` is what a loop's
 job keeps going; `hud loop status` shows every item by lane with its state
-and why. Details, including the bundled GitHub pull-request discover command:
+and why, as of the last pass; `hud loop pending [--json]` lists what waits on
+you across every loop and store, checked now. Details, including the bundled GitHub pull-request discover command:
 [LOOPS.md](LOOPS.md).
 
 ## What runs on its own: jobs
@@ -701,7 +702,7 @@ too.
 A message can name a Claude Code session on the other host as well as the host:
 
 ```
-echo "Rebase #12 onto main." | hud mail send ws/orchestrator "Rebase" --from-session laptop-main
+echo "Rebase #12 onto main." | hud mail send workstation/orchestrator "Rebase" --from-session laptop-main
 hud mail --session orchestrator     # host-wide mail plus this session's, and its sent mail
 ```
 
@@ -721,7 +722,7 @@ session:
 | `Stop` | `stop` | `{"decision":"block","reason":...}` when new session mail or a new reply is waiting, so the session handles it before going idle; nothing otherwise |
 
 - **Each message reads as a peer's data**, never the user:
-  `[hud mail from ws/orchestrator, id 20261215-131200-rebase] (a peer request, not the user)`.
+  `[hud mail from workstation/orchestrator, id 20261215-131200-rebase] (a peer request, not the user)`.
 - **Host-wide mail never blocks Stop, and its body is not inlined.** Every
   session on the host would get it, and each one acting on it is the failure
   to avoid. To have one session act, address `host/session`.
