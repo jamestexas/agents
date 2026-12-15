@@ -395,7 +395,7 @@ export async function runJob(
 
 const USAGE = `usage: hud job list
        hud job run <name> [--once]
-       hud job start|stop|restart <name>
+       hud job start|stop|restart <name>|--all
        hud job status [<name>] [--json]
        hud job logs <name> [-f] [-n N]`;
 
@@ -487,6 +487,31 @@ const realRoot = (root) => {
   }
 };
 
+/** Start or restart one job, after the refusals; throws with the reason. */
+async function startJob(root, job, verb, manager, { env, now, out }) {
+  if (!loadJobs(root).run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml: add it there first, so this machine says it runs it`);
+  // restart is checked like start: systemctl restart starts a stopped
+  // unit, so it is the natural retry after a refused start.
+  const why = await startRefusal(root, job, manager, { now, env });
+  if (why) throw new Error(`not ${verb === "start" ? "starting" : "restarting"} ${job.name}: ${why}`);
+  const step = async (what, p) => {
+    const r = await p;
+    if (r.status !== 0) throw new Error(`${what} failed: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
+  };
+  await step("install", manager.install(job.name, { root: realRoot(root), PATH: env.PATH ?? "/usr/local/bin:/usr/bin:/bin" }));
+  await step(verb, verb === "start" ? manager.start(job.name) : manager.restart(job.name));
+  out(`${verb === "start" ? "started" : "restarted"} ${manager.unit(job.name)}\n`);
+  return 0;
+}
+
+/** Stop and disable one job; throws if the service manager refuses. */
+async function stopJob(job, manager, out) {
+  const r = await manager.stop(job.name);
+  if (r.status !== 0) throw new Error(`stop ${job.name} failed: ${(r.stderr || "").trim()}`);
+  out(`stopped ${manager.unit(job.name)}; an act already running finishes on its own\n`);
+  return 0;
+}
+
 /**
  * @param {string[]} argv
  * @param {string} root
@@ -528,32 +553,45 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       case "serves":
         return reg.run.includes("serve") && (opts.platform ?? process.platform) !== "darwin" ? 0 : 1;
       case "start":
-      case "restart": {
-        const job = pick();
-        if (!reg.run.includes(job.name)) throw new Error(`${job.name} is not in [jobs] run in hud.local.toml: add it there first, so this machine says it runs it`);
-        const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
-        // restart is checked like start: systemctl restart starts a stopped
-        // unit, so it is the natural retry after a refused start.
-        const why = await startRefusal(root, job, manager, { now: opts.now, env: opts.env ?? process.env });
-        if (why) throw new Error(`not ${verb === "start" ? "starting" : "restarting"} ${job.name}: ${why}`);
-        const env = opts.env ?? process.env;
-        const step = async (what, p) => {
-          const r = await p;
-          if (r.status !== 0) throw new Error(`${what} failed: ${(r.stderr || r.stdout || "").trim().split("\n").pop()}`);
-        };
-        await step("install", manager.install(job.name, { root: realRoot(root), PATH: env.PATH ?? "/usr/local/bin:/usr/bin:/bin" }));
-        await step(verb, verb === "start" ? manager.start(job.name) : manager.restart(job.name));
-        out(`${verb === "start" ? "started" : "restarted"} ${manager.unit(job.name)}\n`);
-        return 0;
-      }
+      case "restart":
       case "stop": {
-        const job = reg.jobs.get(name);
-        if (!job) return pick();
         const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });
-        const r = await manager.stop(job.name);
-        if (r.status !== 0) throw new Error(`stop failed: ${(r.stderr || "").trim()}`);
-        out(`stopped ${manager.unit(job.name)}; an act already running finishes on its own\n`);
-        return 0;
+        const env = opts.env ?? process.env;
+        const one = (job) => (verb === "stop" ? stopJob(job, manager, out) : startJob(root, job, verb, manager, { env, now: opts.now, out }));
+        if (!flags.has("--all")) return await one(verb === "stop" ? (reg.jobs.get(name) ?? pick()) : pick());
+        if (name) throw new Error(`${verb} takes a name or --all, not both`);
+        // --all is every job this machine lists; stop also takes any other job
+        // still running, so "off" leaves nothing of the HUD's going.
+        const names = [...reg.run];
+        if (verb === "stop") {
+          for (const n of reg.jobs.keys()) {
+            if (names.includes(n)) continue;
+            let state = "unknown";
+            try {
+              state = await manager.state(n);
+            } catch {}
+            if (["active", "activating", "reloading"].includes(state)) names.push(n);
+          }
+        }
+        if (!names.length) {
+          out("nothing to do: [jobs] run in hud.local.toml lists no jobs\n");
+          return 0;
+        }
+        // Each job on its own: one refusal does not stop the rest, and the exit
+        // says whether any failed.
+        let failed = 0;
+        for (const n of names) {
+          try {
+            const job = reg.jobs.get(n);
+            if (!job) throw new Error(`no job ${n}: [jobs] run lists it, but it is not a loops/${n}.json, a [jobs.${n}] in hud.local.toml, remote or serve`);
+            if (job.error && verb !== "stop") throw new Error(job.error);
+            await one(job);
+          } catch (e) {
+            failed++;
+            err(`${e.message}\n`);
+          }
+        }
+        return failed ? 1 : 0;
       }
       case "status": {
         const manager = opts.manager ?? defaultManager({ serverLabel: loadConfig(root).serve?.label });

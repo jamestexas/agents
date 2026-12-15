@@ -1,0 +1,7 @@
+{
+  "name": "hud-pending",
+  "version": "0.1.0",
+  "description": "One line above the prompt saying what the HUD's loops hold for you (results to post, gave-ups), from hud loop pending",
+  "author": { "name": "James Gardner" },
+  "types": "./types/index.d.ts"
+}

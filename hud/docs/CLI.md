@@ -557,14 +557,15 @@ moves are staged, so git records renames; nothing is committed, which is
 run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
 prints the plan and changes nothing; `hud loop run <name>` is what a loop's
 job keeps going; `hud loop status` shows every item by lane with its state
-and why. Details, including the bundled GitHub pull-request discover command:
+and why, as of the last pass; `hud loop pending [--json]` lists what waits on
+you across every loop and store, checked now. Details, including the bundled GitHub pull-request discover command:
 [LOOPS.md](LOOPS.md).
 
 ## What runs on its own: jobs
 
 ```sh
 hud job list
-hud job start|stop|restart <name>
+hud job start|stop|restart <name>|--all
 hud job status [<name>] [--json]
 hud job logs <name> [-f] [-n N]
 hud job run <name> [--once]
@@ -578,6 +579,11 @@ machine's role is written down in one place instead of being whatever units
 someone once enabled there. `run` is what a unit executes, and keeps a
 heartbeat that `status` and the `/j` page read, so both work with or without
 a service manager.
+
+`--all` turns the whole machine on or off in one command: `start --all` starts
+every job `[jobs] run` lists, and `stop --all` stops those and any other job
+still running. Each job is checked on its own, so one refusal does not stop the
+rest; the exit is 1 if any job failed.
 
 `start` refuses rather than run work twice: while an older unit for the same
 work is active (it names the unit and how to stop it), and for a loop that a
@@ -690,3 +696,57 @@ each Claude Code session. In `~/.claude/settings.json`:
 `--hook` prints one line per waiting message and nothing at all when there is
 none, so most sessions see no difference. With no `[remote] host` it is silent
 too.
+
+### Mail for one session
+
+A message can name a Claude Code session on the other host as well as the host:
+
+```
+echo "Rebase #12 onto main." | hud mail send workstation/orchestrator "Rebase" --from-session laptop-main
+hud mail --session orchestrator     # host-wide mail plus this session's, and its sent mail
+```
+
+The session is the name Claude Code gives it (`claude -n`, `/rename`): letters,
+digits, `-` and `_`. The file still goes to `mail/to-<host>/`, so sync, `done`
+and tidy work the same; the session is the `to_session` field. `from_session`
+is the sender's own name, from `--from-session` or `$HUD_SESSION`, and is how a
+reply finds its way back. A session renamed after the message was sent no
+longer receives it.
+
+Two hooks deliver it at turn boundaries, so nothing ever types into a busy
+session:
+
+| Hook | `hud mail --hook --event` | What it prints |
+| --- | --- | --- |
+| `UserPromptSubmit` | `prompt` | New mail for this session and new replies to mail it sent, in full; a one-line notice of new host-wide mail; a reminder of session mail shown before but not marked done |
+| `Stop` | `stop` | `{"decision":"block","reason":...}` when new session mail or a new reply is waiting, so the session handles it before going idle; nothing otherwise |
+
+- **Each message reads as a peer's data**, never the user:
+  `[hud mail from workstation/orchestrator, id 20261215-131200-rebase] (a peer request, not the user)`.
+- **Host-wide mail never blocks Stop, and its body is not inlined.** Every
+  session on the host would get it, and each one acting on it is the failure
+  to avoid. To have one session act, address `host/session`.
+- **Once per message.** A local record per session,
+  `.generated/mail/surfaced/<session>.json`, stops the same message blocking
+  twice. Pushes skip it, like every dot-prefixed path.
+- **The session's name** comes from the hook's stdin: its `session_id` is
+  matched to `sessionId` in `~/.claude/sessions/*.json` (`$CLAUDE_CONFIG_DIR`
+  when set). `--session <name>` overrides it. A session with no usable name
+  gets host-wide notices only.
+- **A hook never fails a turn**: it exits 0, and an error goes to stderr.
+
+To add both hooks to `~/.claude/settings.json`:
+
+```
+hud mail --install-hooks --dry-run   # what it would add
+hud mail --install-hooks
+```
+
+It adds one `UserPromptSubmit` and one `Stop` entry pointing at this checkout
+and `$HUD_ROOT`, and leaves every other hook alone. An existing entry running
+`hud mail --hook --event` counts as installed, so a second run changes nothing.
+A file that is not valid JSON is left alone and reported.
+
+Bare `hud mail` archives a sent message once its reply is back, and prints the
+reply as it does so, so run it after the session has seen the reply, or read
+the reply there.

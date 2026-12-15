@@ -113,9 +113,13 @@
 #                a JSON board under projects/<p>/boards/ rendered to the page
 #                beside it plus a history snapshot (boards.mjs, docs/BOARDS.md)
 #   mail [verb]  leave a note for another host, carried by the remote sync:
-#                send <host> <subject> (body on stdin), show <id>,
-#                done <id> [reply], --hook for a SessionStart hook (silent
-#                when nothing waits); bare, lists and archives (mail.mjs)
+#                send <host>[/<session>] <subject> (body on stdin;
+#                --from-session or $HUD_SESSION), show <id>, done <id>
+#                [reply], --hook for a SessionStart hook (silent when nothing
+#                waits), --hook --event prompt|stop for one Claude Code
+#                session's UserPromptSubmit/Stop hooks, --install-hooks to add
+#                those to ~/.claude/settings.json; bare, lists and archives
+#                (mail.mjs)
 #   index        rebuild the mache index (hud-index.mjs)
 #   lint         report tags that restate a path, status or ticket, and notes
 #                that belong in one PR folder or one note (hud-lint.mjs);
@@ -126,12 +130,14 @@
 #                makes those moves, logs them and repoints index.md. --json
 #   loop <verb>  run work on a cycle (loop.mjs, docs/LOOPS.md): list | tick <name>
 #                [--dry-run] | run <name> [--once] | status [<name>] [--json|--rows]
-#                [--stores] (also the loops in read-only stores, e.g. another machine).
+#                [--stores] (also the loops in read-only stores, e.g. another machine)
+#                | pending [--json] [--no-check] [--kind K] (what waits on you,
+#                checked now). loops/_defaults.json is what every loop inherits.
 #                A loop is loops/<name>.json in the tree: a discover command, lanes
 #                in priority order, an act command, a done test and caps. Every
 #                decision is code; --dry-run prints the plan and changes nothing
 #   job <verb>   what the HUD runs on its own, on this machine (jobs.mjs,
-#                docs/JOBS.md): list | start|stop|restart <name> | status
+#                docs/JOBS.md): list | start|stop|restart <name>|--all | status
 #                [<name>] [--json] | logs <name> [-f] [-n N] | run <name>
 #                [--once]. A loop is a job; so are the remote sync (remote), the
 #                server (serve) and any [jobs.<name>] command in hud.local.toml.
