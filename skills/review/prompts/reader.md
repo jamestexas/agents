@@ -34,8 +34,17 @@ A row whose Question starts `(rule <path>)` starts its Decision with
 **violates**, **complies** or **unclear**, citing the rule's line and the
 hunk. Whether the PR body discloses the hazard, or older code already does
 the same, does not change which word applies: the word records what the rule
-says about this change. A **violates** row yields a `[Blocking]` candidate
-naming the rule. **unclear** is for a rule the evidence cannot settle.
+says about this change. Follow **violates** with who the violation can
+reach, `violates (reaches: others)` or `violates (reaches: author)`, by the
+test triage uses for a disclosed hazard: others when its failure can reach
+customers, on-call, other teams, a deploy or rollback someone else runs, or a
+shared environment ("rollback fails once a second row exists"); author when
+it stays with the author or reviewer, such as description wording, comment
+style or local hygiene ("the description does not name the test suite").
+When unsure, write others. A `reaches: others` row yields a `[Blocking]`
+candidate naming the rule; a `reaches: author` row yields an untagged
+candidate naming the rule. **unclear** is for a rule the evidence cannot
+settle.
 
 A candidate may carry a leading `[Blocking]` tag when you believe it blocks
 merge (correctness, security, or data integrity); leave the tag off
