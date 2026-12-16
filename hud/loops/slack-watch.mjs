@@ -14,8 +14,11 @@
 //       handles one item:
 //         request  queue each open PR that requests you or one of your
 //                  teams (or that you reviewed before; any PR in a DM to
-//                  you) on the review loop (`hud loop request`), react 👀 to
-//                  the message, watch its thread; nothing yours, no act
+//                  you) on the review loop (`hud loop request`, naming the
+//                  message as the request's source), react 👀 to the
+//                  message, watch its thread; nothing yours, no act. The
+//                  reaction is slack-react.mjs's, shared with the review
+//                  close-out that reacts again once the review is posted
 //         reply    a reply by someone else in a watched thread: a fix or a
 //                  re-request queues each open PR again; a question reaches
 //                  the operator through notify; a thanks, or every PR merged
@@ -31,6 +34,7 @@
 //     "commands": { "channel": "<id>", "prefix": ["cc:"] },
 //     "thread_days": 7, "lookback_hours": 24,
 //     "detector": { "model": "haiku", "budget_usd": "0.10" },
+//     "reactions": { "start": "eyes" },
 //     "notify": ["<cmd>", "{text}"] }
 //
 // State under $HUD_ROOT/watch/<loop>/: cursors.json (written only by
@@ -43,9 +47,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { reactArgv } from "../slack-react.mjs";
 
 const READ_TOOLS = ["mcp__claude_ai_Slack__slack_read_channel", "mcp__claude_ai_Slack__slack_read_thread", "mcp__claude_ai_Slack__slack_search_public_and_private"];
-const REACT_TOOL = "mcp__claude_ai_Slack__slack_add_reaction";
 const DAY = 24 * 60 * 60 * 1000;
 
 const readJSON = (p) => {
@@ -283,8 +287,12 @@ export async function act({
     for (const r of refs) if ((await prState(r)) === "OPEN") out.push(r);
     return out;
   };
-  const queue = async (list) => {
-    for (const r of list) await hud(["loop", "request", cfg.loop, r]);
+  // Each queued PR records the message that asked for it, so posting the
+  // review can react there (review close-out). A reply re-queues under the
+  // thread's own top message, the one that asked.
+  const queue = async (list, channel, ts, from) => {
+    const source = ["--slack-channel", channel, "--slack-ts", ts, ...(from && from !== "-" ? ["--from", from] : [])];
+    for (const r of list) await hud(["loop", "request", cfg.loop, r, ...source]);
   };
   const notify = async (text) => {
     if (!Array.isArray(cfg.notify) || !cfg.notify.length) return;
@@ -310,9 +318,8 @@ export async function act({
     }
     // Nothing the operator's: no queue, no reaction, no thread to watch.
     if (take.length) {
-      await queue(take);
-      const prompt = `Call ${REACT_TOOL} once with channel_id "${item.channel}", message_ts "${item.ts}", emoji "eyes". Output only OK or the error.`;
-      await runClaude(["claude", "-p", "--model", cfg.detector?.model ?? "haiku", "--max-budget-usd", "0.05", "--allowedTools", REACT_TOOL, "--", prompt]);
+      await queue(take, item.channel, item.ts, item.from);
+      await runClaude(reactArgv({ channel: item.channel, ts: item.ts, emoji: cfg.reactions?.start ?? "eyes", model: cfg.detector?.model ?? "haiku" }));
       fs.mkdirSync(threadsDir, { recursive: true });
       const until = new Date(now.getTime() + (cfg.thread_days ?? 7) * DAY).toISOString();
       fs.writeFileSync(threadFile(item.channel, item.ts), `${JSON.stringify({ channel: item.channel, ts: item.ts, refs: take, until }, null, 2)}\n`);
@@ -321,7 +328,7 @@ export async function act({
     const tf = threadFile(item.channel, item.thread);
     const live = await open();
     if (!live.length || item.class === "reply-done") fs.rmSync(tf, { force: true });
-    else if (item.class === "reply-fixed") await queue(live);
+    else if (item.class === "reply-fixed") await queue(live, item.channel, item.thread);
     else if (item.class === "reply-question") await notify(`question on ${refs.join(", ")} in a watched thread (${item.channel} ${item.thread}): ${item.text}`);
   } else if (item.kind === "command") {
     await notify(`command from Slack (${item.channel} ${item.ts}): ${item.text}`);
@@ -330,7 +337,10 @@ export async function act({
   }
   const done = dirOf(root, name, "done");
   fs.mkdirSync(done, { recursive: true });
-  const mark = { key: item.key, kind: item.kind, done: true, ...(skipped?.length ? { skipped } : {}) };
+  // A request's mark names its message and what it queued, so a later
+  // backfill (`hud loop sources --backfill`) can match it to review runs.
+  const asked = item.kind === "request" ? { channel: item.channel, ts: item.ts, refs: refs.filter((r) => !skipped?.some((x) => x.ref === r)), at: now.toISOString() } : {};
+  const mark = { key: item.key, kind: item.kind, done: true, ...asked, ...(skipped?.length ? { skipped } : {}) };
   fs.writeFileSync(path.join(done, `${safe(item.key)}.json`), `${JSON.stringify(mark, null, 2)}\n`);
 }
 
@@ -354,7 +364,7 @@ export async function main(argv) {
     return 0;
   }
   if (verb === "act") {
-    await act({ root, config: o.config, name: o.name, item: { kind: o.kind, key: o.key, channel: o.channel, ts: o.ts, thread: o.thread, class: o.class, refs: o.refs, text: o.text } });
+    await act({ root, config: o.config, name: o.name, item: { kind: o.kind, key: o.key, channel: o.channel, ts: o.ts, thread: o.thread, from: o.from, class: o.class, refs: o.refs, text: o.text } });
     return 0;
   }
   throw new Error(`unknown verb ${verb}`);

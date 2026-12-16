@@ -148,15 +148,17 @@ test("act on a request: queues each open PR, reacts, watches the thread, and lea
   fs.writeFileSync(cfg, JSON.stringify(CONFIG));
   const c = calls();
   await actOn(r, cfg, { kind: "request", key: "C_ONE-100.1", channel: "C_ONE", ts: "100.1", refs: "o/r#7 o/r#6", text: "x" }, c);
-  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#7"]], "a merged PR is not queued");
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#7", "--slack-channel", "C_ONE", "--slack-ts", "100.1"]], "a merged PR is not queued; the queued one names its message");
   const react = c.log.find((l) => l[0] === "claude");
   assert.match(react[1], /add_reaction/);
   assert.match(react[1], /C_ONE/);
   assert.match(react[1], /100\.1/);
+  assert.match(react[1], /emoji "eyes"/, "the start reaction defaults to eyes");
   const thread = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "threads", "C_ONE-100.1.json"), "utf8"));
   assert.deepEqual(thread.refs, ["o/r#7"], "only the PRs it queued are watched");
   assert.equal(thread.until, "2026-06-08T00:00:00.000Z");
-  assert.ok(fs.existsSync(path.join(r, "watch", "w", "done", "C_ONE-100.1.json")));
+  const mark = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "done", "C_ONE-100.1.json"), "utf8"));
+  assert.deepEqual([mark.channel, mark.ts, mark.refs], ["C_ONE", "100.1", ["o/r#7"]], "the mark names its message and what it queued, for a backfill");
 });
 
 test("act on a reply: a fix re-queues, a question reaches the operator, a thanks or merged PRs end the watch", async (t) => {
@@ -171,7 +173,7 @@ test("act on a reply: a fix re-queues, a question reaches the operator, a thanks
   watch(["o/r#5"]);
   let c = calls();
   await actOn(r, cfg, reply("reply-fixed"), c);
-  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#5"]]);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#5", "--slack-channel", "C_ONE", "--slack-ts", "90.0"]], "a re-queue names the thread's asking message");
 
   c = calls();
   await actOn(r, cfg, reply("reply-question", "why this way?"), c);
@@ -208,7 +210,7 @@ test("every item field an act names has a value, since the loop refuses an empty
     { source: "commands", channel: "D_SELF", ts: "102.0", thread: null, from: "U_ME", class: "command", text: "cc: status" },
   ];
   for (const it of toItems(hits, threads, CONFIG)) {
-    for (const k of ["kind", "key", "channel", "ts", "thread", "class", "refs", "text"]) assert.ok(it[k] !== undefined && it[k] !== null && it[k] !== "", `${it.kind}.${k} is empty`);
+    for (const k of ["kind", "key", "channel", "ts", "thread", "from", "class", "refs", "text"]) assert.ok(it[k] !== undefined && it[k] !== null && it[k] !== "", `${it.kind}.${k} is empty`);
   }
 });
 
@@ -237,7 +239,7 @@ test("act on a request: a PR is queued only when it requests you or one of your 
     "o/r#13": { state: "OPEN", requested: ["our-team"], reviewed: [] },
   });
   await actOn(r, cfg, requestItem("C_ONE", "o/r#10 o/r#11 o/r#12 o/r#13"), c);
-  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l.at(-1)), ["o/r#10", "o/r#11", "o/r#13"], "a team matches with or without its org");
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l[4]), ["o/r#10", "o/r#11", "o/r#13"], "a team matches with or without its org");
   const d = doneOf(r, "C_ONE-200.0");
   assert.deepEqual(d.skipped, [{ ref: "o/r#12", reason: "not requested from you or your teams" }]);
 });
@@ -249,7 +251,7 @@ test("act on a request: a PR you already reviewed counts as yours, since a revie
   const c = calls();
   c.prInfo = infoOf({ "o/r#14": { state: "OPEN", requested: ["o/other-team"], reviewed: ["me-gh"] } });
   await actOn(r, cfg, requestItem("C_ONE", "o/r#14"), c);
-  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l.at(-1)), ["o/r#14"]);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l[4]), ["o/r#14"]);
 });
 
 test("act on a request: nothing for you means no queue, no reaction, no thread, and a done mark that says why", async (t) => {
@@ -261,7 +263,7 @@ test("act on a request: nothing for you means no queue, no reaction, no thread, 
   await actOn(r, cfg, requestItem("C_ONE", "o/r#12"), c);
   assert.equal(c.log.length, 0, "no hud, claude or notify call");
   assert.equal(fs.existsSync(path.join(r, "watch", "w", "threads", "C_ONE-200.0.json")), false);
-  assert.deepEqual(doneOf(r, "C_ONE-200.0"), { key: "C_ONE-200.0", kind: "request", done: true, skipped: [{ ref: "o/r#12", reason: "not requested from you or your teams" }] });
+  assert.deepEqual(doneOf(r, "C_ONE-200.0"), { key: "C_ONE-200.0", kind: "request", done: true, channel: "C_ONE", ts: "200.0", refs: [], at: "2026-06-01T00:00:00.000Z", skipped: [{ ref: "o/r#12", reason: "not requested from you or your teams" }] });
 });
 
 test("act on a request: a direct message to you is exempt, since asking you directly is the request", async (t) => {
@@ -271,7 +273,7 @@ test("act on a request: a direct message to you is exempt, since asking you dire
   const c = calls();
   c.prInfo = infoOf({ "o/r#12": { state: "OPEN", requested: ["o/other-team"], reviewed: [] } });
   await actOn(r, cfg, requestItem("D_FRIEND", "o/r#12"), c);
-  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l.at(-1)), ["o/r#12"]);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l[4]), ["o/r#12"]);
 });
 
 test("act on a request: a PR that can't be read is not queued, and the done mark says so", async (t) => {

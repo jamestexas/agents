@@ -138,7 +138,7 @@ test("pending lists a result awaiting you, with its verdict, head and the check'
   assert.deepEqual(r.loops, ["reviews"]);
   assert.ok(r.since, "when the result was rendered: the mark's time");
   assert.deepEqual(calls, [["checker", path.join(root, "projects/p/prs/PR-1/raw"), "1"]], "the check is filled with the run directory and the item's vars");
-  assert.deepEqual(doc.summary, { total: 1, by_kind: { awaiting: 1 }, by_verdict: { APPROVE: 1 } });
+  assert.deepEqual(doc.summary, { total: 1, by_kind: { awaiting: 1 }, by_verdict: { APPROVE: 1 }, closed: 0 });
 });
 
 test("a result handled since the last tick drops off on the next call: posted by hand (the check), or posted through the tools (the mark)", async (t) => {

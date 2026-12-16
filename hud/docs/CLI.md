@@ -600,10 +600,15 @@ a session a person supervises:
   review of it, stages that review with the review skill's `post.mjs`, and
   returns exactly what would be posted, or why it may not be.
 - `review_post {pr, head}` posts what was staged, only if the PR is still
-  open at `head`.
-- `review_request {pr, loop?}` asks a review loop to review the PR now, the
-  same as `hud loop request`: through the loop's own checks, not a run
-  started beside it.
+  open at `head`, then closes it out: every Slack message recorded as asking
+  for the PR gets a reaction (approve, or comment for any other event), and
+  the result names the review and each asking message. A failed reaction is
+  reported and recorded, never fails the post; close-out sends no message.
+- `review_request {pr, loop?, source?}` asks a review loop to review the PR
+  now, the same as `hud loop request`: through the loop's own checks, not a
+  run started beside it. `source` (`{kind: "slack", channel, ts,
+  permalink?, from?}`) records where it was asked, so posting can close it
+  out there. See [Closing out a review asked for in Slack](LOOPS.md#closing-out-a-review-asked-for-in-slack).
 
 Neither tool writes a body or picks a verdict. Both come from the review's
 run in the tree, so a caller can only publish a review that already exists,
