@@ -116,11 +116,13 @@
 #                send <host>[/<session>] <subject> (body on stdin;
 #                --from-session or $HUD_SESSION; uploaded at once), show <id>,
 #                done <id> [reply], poll [--once] [--interval <s>] (the fast
-#                poller the built-in `mail` job runs), --hook for a SessionStart hook (silent when nothing
-#                waits), --hook --event prompt|stop for one Claude Code
-#                session's UserPromptSubmit/Stop hooks, --install-hooks to add
-#                those to ~/.claude/settings.json; bare, lists and archives
-#                (mail.mjs)
+#                poller the built-in `mail` job runs), watch --session <name>
+#                (wait for that session's mail, print it, exit: what wakes an
+#                idle session), --hook for a SessionStart hook (silent when nothing
+#                waits), --hook --event prompt|stop|start for one Claude Code
+#                session's UserPromptSubmit/Stop/SessionStart hooks,
+#                --install-hooks to add those to ~/.claude/settings.json; bare,
+#                lists and archives (mail.mjs)
 #   index        rebuild the mache index (hud-index.mjs)
 #   lint         report tags that restate a path, status or ticket, and notes
 #                that belong in one PR folder or one note (hud-lint.mjs);
