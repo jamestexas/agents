@@ -285,10 +285,27 @@ test("stop --all stops what [jobs] run lists and any other job still running", a
 
 test("--all with nothing listed does nothing and says so; a name with --all is refused", async (t) => {
   const root = tree(t, listed([]));
-  const s = systemd(t, { "systemctl --user is-active": { stdout: "inactive\n", status: 3 } });
+  const s = systemd(t, { "systemctl --user is-active": { stdout: "inactive\n", status: 3 }, "systemctl --user is-enabled": { stdout: "disabled\n", status: 1 } });
   const r = await cli(root, ["start", "--all"], { manager: s.manager });
   assert.equal(r.code, 0);
   assert.match(r.out, /nothing to do/);
   assert.equal((await cli(root, ["stop", "reviews", "--all"], { manager: s.manager })).code, 1);
-  assert.equal(s.calls.filter((c) => /enable|disable/.test(c)).length, 0);
+  assert.equal(s.calls.filter((c) => / (enable --now|disable --now|restart) /.test(c)).length, 0);
+});
+
+test("--all with nothing listed fails and names an older unit still running the work, rather than reporting nothing to do", async (t) => {
+  const root = tree(t, listed([]));
+  const s = systemd(t, {
+    "systemctl --user is-active hud-loop@reviews.service": { stdout: "active\n" },
+    "systemctl --user is-active": { stdout: "inactive\n", status: 3 },
+    "systemctl --user is-enabled": { stdout: "disabled\n", status: 1 },
+  });
+  for (const verb of ["start", "restart", "stop"]) {
+    const r = await cli(root, [verb, "--all"], { manager: s.manager });
+    assert.equal(r.code, 1, verb);
+    assert.doesNotMatch(r.out, /nothing to do/, verb);
+    assert.match(r.err, /lists no jobs, but older units still run HUD work/, verb);
+    assert.match(r.err, /hud-loop@reviews\.service is active \(the work of job reviews\)/, verb);
+  }
+  assert.equal(s.calls.filter((c) => / (enable --now|disable --now|restart) /.test(c)).length, 0, "nothing was started or stopped");
 });

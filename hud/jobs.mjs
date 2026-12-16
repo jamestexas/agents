@@ -574,7 +574,21 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
           }
         }
         if (!names.length) {
-          out("nothing to do: [jobs] run in hud.local.toml lists no jobs\n");
+          // An empty list is only "nothing to do" when nothing else runs the
+          // work either. A unit from before jobs (hud-loop@<name>, hud-remote)
+          // still running is the HUD running unmanaged, on whatever code it
+          // started with: say so and fail, rather than report success.
+          const old = [];
+          for (const job of reg.jobs.values()) {
+            try {
+              old.push(...(await manager.legacy(job)).map((o) => ({ ...o, job: job.name })));
+            } catch {}
+          }
+          if (old.length) {
+            err(`[jobs] run in hud.local.toml lists no jobs, but older units still run HUD work:\n${old.map((o) => `  ${o.unit} is ${o.state} (the work of job ${o.job}): ${o.fix}`).join("\n")}\nList the jobs in [jobs] run and stop those units, so one thing runs each piece of work.\n`);
+            return 1;
+          }
+          out("nothing to do: [jobs] run in hud.local.toml lists no jobs, and no older unit runs HUD work\n");
           return 0;
         }
         // Each job on its own: one refusal does not stop the rest, and the exit

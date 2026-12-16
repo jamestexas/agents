@@ -585,7 +585,11 @@ a service manager.
 `--all` turns the whole machine on or off in one command: `start --all` starts
 every job `[jobs] run` lists, and `stop --all` stops those and any other job
 still running. Each job is checked on its own, so one refusal does not stop the
-rest; the exit is 1 if any job failed.
+rest; the exit is 1 if any job failed. When the list is empty, `--all` says
+"nothing to do" and exits 0 only if no older unit (`hud-loop@<name>`,
+`hud-remote`) still runs HUD work. If one does, it exits 1 and names each unit
+and how to stop it: an empty list with the old units running is the HUD running
+unmanaged, and calling that success would hide it.
 
 `start` refuses rather than run work twice: while an older unit for the same
 work is active (it names the unit and how to stop it), and for a loop that a
