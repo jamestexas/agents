@@ -1953,13 +1953,14 @@ export function stats(root, name, { now = new Date() } = {}) {
       modes,
     };
   }
-  return { schema: STATS_SCHEMA, loop: name, at: now.toISOString(), budget_usd_per_day: def?.caps.usd_per_day ?? null, today: def ? spendLine(state, def, now) : null, windows };
+  return { schema: STATS_SCHEMA, loop: name, at: now.toISOString(), budget_usd_per_day: def?.caps.usd_per_day ?? null, today: def ? spendLine(state, def, now) : null, warnings: def ? costWarnings(root, name, def) : [], windows };
 }
 
 /** stats() as lines for a person. */
 export function statsText(doc) {
   const out = [`# ${doc.loop}: stats, from loops/${doc.loop}/acts.jsonl and state.json (as of ${doc.at})`];
   if (doc.today) out.push(doc.today);
+  for (const w of doc.warnings ?? []) out.push(`warning: ${w}`);
   const mix = (o) => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(", ");
   for (const [label, w] of Object.entries(doc.windows)) {
     out.push("", `## last ${label}`);
@@ -2347,12 +2348,37 @@ export function discoverWarnings(root, name) {
  */
 export function configWarnings(root, name) {
   const { def } = loadDef(root, name);
-  const aw = def?.done?.awaiting;
-  if (!aw || aw.check || def.inherited?.includes("done.awaiting")) return [];
+  if (!def) return [];
+  const out = [...costWarnings(root, name, def)];
+  const aw = def.done?.awaiting;
+  if (!aw || aw.check || def.inherited?.includes("done.awaiting")) return out;
   const dflt = loadDefaults(root).value?.done?.awaiting;
-  return isObject(dflt) && strList(dflt.check) && dflt.check.length
-    ? [`its own done.awaiting has no check, while ${DEFAULTS_FILE}'s has one: hud loop pending lists its results unchecked; add the check, or drop the block to inherit the default`]
-    : [];
+  if (isObject(dflt) && strList(dflt.check) && dflt.check.length) {
+    out.push(`its own done.awaiting has no check, while ${DEFAULTS_FILE}'s has one: hud loop pending lists its results unchecked; add the check, or drop the block to inherit the default`);
+  }
+  return out;
+}
+
+/** How many settled acts in a row reporting no cost make the cost_field suspect. */
+export const UNREPORTED_RUN = 3;
+
+/**
+ * A budget the loop cannot enforce, said out loud: caps.usd_per_day with no
+ * act.cost_field reads no act's cost, so spend stays "not reported" and the
+ * budget never holds anything; and a cost_field that the last few settled
+ * acts all failed to report is pointing at nothing (an act that does not end
+ * with `claude -p --output-format json`'s result, or a field of another name).
+ */
+export function costWarnings(root, name, def) {
+  const cap = def.caps.usd_per_day ?? null;
+  if (cap !== null && !def.act.cost_field) {
+    return [`caps.usd_per_day is $${cap} but act.cost_field is not set, so no act's cost is read and the budget never holds anything: add "cost_field": "total_cost_usd" to act, with an act whose last output line is claude -p --output-format json's result`];
+  }
+  if (!def.act.cost_field) return [];
+  const settled = readActs(root, name).filter((a) => a.outcome !== "triage-skip");
+  const tail = settled.slice(-UNREPORTED_RUN);
+  if (tail.length < UNREPORTED_RUN || tail.some((a) => typeof a.cost_usd === "number")) return [];
+  return [`the last ${UNREPORTED_RUN} acts reported no cost at act.cost_field "${def.act.cost_field}"${cap !== null ? ", so the budget is not counting them" : ""}: check that the act's last output line is a JSON object with that field (claude -p --output-format json prints total_cost_usd)`];
 }
 
 /** Pulls "--flag value" pairs out of argv; the rest, minus bare flags, is positional. */

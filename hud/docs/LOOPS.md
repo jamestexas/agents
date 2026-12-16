@@ -352,6 +352,12 @@ cost today, which is not a claim of $0. There is no fallback that estimates
 a cost from a transcript's tokens: the repository carries no price table,
 and tokens are not dollars.
 
+A budget the loop cannot count is a warning in `hud loop status`,
+`hud loop list` and `hud loop stats`, not a quiet `not reported`: either
+`caps.usd_per_day` is set with no `act.cost_field`, or the last 3 settled acts
+all reported nothing at the field (usually an act whose last output line is
+not `claude -p --output-format json`'s result).
+
 `caps.usd_per_day` is checked in planning, before each dispatch. The
 projected cost of the next act is the median of the last 20 reported act
 costs in the ledger, capped by the act's own `--max-budget-usd` when its
