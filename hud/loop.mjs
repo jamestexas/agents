@@ -111,12 +111,12 @@ export function validateDef(raw, name) {
       continue;
     }
     const match = isObject(l.match) ? l.match : {};
-    for (const k of ["paths", "tickets", "repos", "authors", "groups"]) {
+    for (const k of ["paths", "tickets", "repos", "authors", "groups", "modes"]) {
       if (match[k] !== undefined && !strList(match[k])) errors.push(`lanes[${i}].match.${k} must be a list of strings`);
     }
     if (l.vars !== undefined && !(isObject(l.vars) && Object.values(l.vars).every((v) => typeof v === "string"))) errors.push(`lanes[${i}].vars must map names to strings`);
     if (l.name === OTHER) errors.push(`lanes[${i}] cannot be named "${OTHER}": that is where items matching no lane go`);
-    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [], authors: match.authors ?? [], groups: match.groups ?? [] }, vars: l.vars ?? {} });
+    lanes.push({ name: l.name, match: { paths: match.paths ?? [], tickets: match.tickets ?? [], repos: match.repos ?? [], authors: match.authors ?? [], groups: match.groups ?? [], modes: match.modes ?? [] }, vars: l.vars ?? {} });
   }
   if (d.lanes !== undefined && !Array.isArray(d.lanes)) errors.push("lanes must be a list");
   if (!strList(d.discover) || d.discover.length === 0) errors.push("discover must be a command: a non-empty list of strings");
@@ -154,19 +154,31 @@ export function validateDef(raw, name) {
   if (done && done.stores !== undefined && typeof done.stores !== "boolean") errors.push("done.stores must be true or false");
   if (done && done.not !== undefined && !isObject(done.not)) errors.push("done.not must be an object of field: value");
   const awaiting = done && done.awaiting !== undefined && done.awaiting !== null ? done.awaiting : undefined;
-  if (
-    awaiting !== undefined &&
-    !(
-      isObject(awaiting) &&
-      isObject(awaiting.equals) &&
-      Object.keys(awaiting.equals).length > 0 &&
-      Object.values(awaiting.equals).every((v) => !Array.isArray(v) || v.length > 0) &&
-      (awaiting.reason === undefined || typeof awaiting.reason === "string") &&
-      (awaiting.hold_kind === undefined || (typeof awaiting.hold_kind === "string" && awaiting.hold_kind)) &&
-      (awaiting.check === undefined || (strList(awaiting.check) && awaiting.check.length > 0))
-    )
-  )
-    errors.push("done.awaiting must be { equals: {field: value or [values]}, reason?: string, hold_kind?: string, check?: command }");
+  if (awaiting !== undefined && !awaitingOk(awaiting)) errors.push("done.awaiting must be { equals: {field: value or [values]}, reason?: string, hold_kind?: string, check?: command }");
+  // done.modes: a done test of its own for an act run in a named mode (the
+  // pull-request command's follow-up leaves a different mark than a review).
+  const modes = {};
+  if (done && done.modes !== undefined) {
+    if (!isObject(done.modes)) errors.push("done.modes must map a mode to { file?, equals?, not?, awaiting? }");
+    else
+      for (const [m, o] of Object.entries(done.modes)) {
+        const at = `done.modes.${m}`;
+        if (!isObject(o)) {
+          errors.push(`${at} must be { file?, equals?, not?, awaiting? }`);
+          continue;
+        }
+        if (o.file !== undefined && (typeof o.file !== "string" || !o.file)) errors.push(`${at}.file must name the file the act leaves behind`);
+        if (o.equals !== undefined && !(isObject(o.equals) && Object.values(o.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push(`${at}.equals must be an object of field: value or field: [values]`);
+        if (o.not !== undefined && !isObject(o.not)) errors.push(`${at}.not must be an object of field: value`);
+        if (o.awaiting !== undefined && o.awaiting !== null && !awaitingOk(o.awaiting)) errors.push(`${at}.awaiting must be null or { equals, reason?, hold_kind?, check? }`);
+        modes[m] = {
+          ...(typeof o.file === "string" && o.file ? { file: o.file } : {}),
+          ...(isObject(o.equals) ? { equals: o.equals } : {}),
+          ...(isObject(o.not) ? { not: o.not } : {}),
+          ...(o.awaiting === null ? { awaiting: null } : isObject(o.awaiting) ? { awaiting: normAwaiting(o.awaiting) } : {}),
+        };
+      }
+  }
   return {
     errors,
     def: {
@@ -192,18 +204,52 @@ export function validateDef(raw, name) {
             equals: done.equals ?? {},
             not: done.not ?? {},
             stores: done.stores === true,
-            awaiting: isObject(done.awaiting)
-              ? {
-                  equals: done.awaiting.equals,
-                  reason: typeof done.awaiting.reason === "string" ? done.awaiting.reason : null,
-                  hold_kind: done.awaiting.hold_kind || "you",
-                  check: strList(done.awaiting.check) && done.awaiting.check.length ? done.awaiting.check : null,
-                }
-              : null,
+            awaiting: isObject(done.awaiting) ? normAwaiting(done.awaiting) : null,
+            modes,
           }
         : null,
     },
   };
+}
+
+/** Whether a done.awaiting block has the shape the loop reads. */
+function awaitingOk(a) {
+  return (
+    isObject(a) &&
+    isObject(a.equals) &&
+    Object.keys(a.equals).length > 0 &&
+    Object.values(a.equals).every((v) => !Array.isArray(v) || v.length > 0) &&
+    (a.reason === undefined || typeof a.reason === "string") &&
+    (a.hold_kind === undefined || (typeof a.hold_kind === "string" && a.hold_kind)) &&
+    (a.check === undefined || (strList(a.check) && a.check.length > 0))
+  );
+}
+
+/** A done.awaiting block as the loop keeps it. */
+function normAwaiting(a) {
+  return {
+    equals: a.equals,
+    reason: typeof a.reason === "string" ? a.reason : null,
+    hold_kind: a.hold_kind || "you",
+    check: strList(a.check) && a.check.length ? a.check : null,
+  };
+}
+
+/**
+ * The done test for an act, from its vars: the loop's own, with the parts a
+ * `done.modes` entry for the act's mode replaces (an `awaiting` of null
+ * there drops the base's). An item that names its own `mode` is tested by
+ * its mode's entry; any other mode, or none, by the base.
+ */
+export function doneFor(def, vars) {
+  const modes = def.done?.modes ?? {};
+  const m = typeof vars?.mode === "string" && Object.hasOwn(modes, vars.mode) ? modes[vars.mode] : null;
+  return m ? { ...def.done, ...m } : def.done;
+}
+
+/** Whether any done test of the loop has an awaiting block: the base's or a mode's. */
+export function hasAwaiting(def) {
+  return Boolean(def.done?.awaiting) || Object.values(def.done?.modes ?? {}).some((m) => Boolean(m.awaiting));
 }
 
 /** The modes a triage decides between: no act, a fast act, a full act. */
@@ -296,7 +342,8 @@ const under = (file, prefix) => {
  * order, so first match is also highest rank. Within a lane, any one key
  * matching is enough: a repo by equality; a path by prefix, whole segments; a
  * ticket by equality, or by prefix when the pattern ends in `*`; an author by
- * equality; a group when the item lists it in its `groups`.
+ * equality; a group when the item lists it in its `groups`; a mode when the
+ * item names it as its own `mode` (a follow-up).
  */
 export function laneOf(item, lanes) {
   if (typeof item.lane === "string" && lanes.some((l) => l.name === item.lane)) return item.lane;
@@ -316,7 +363,8 @@ export function lanesMatching(item, lanes) {
         l.match.paths.some((p) => paths.some((f) => under(f, p))) ||
         l.match.tickets.some(ticketHit) ||
         (typeof item.author === "string" && l.match.authors.includes(item.author)) ||
-        l.match.groups.some((g) => groups.includes(g)),
+        l.match.groups.some((g) => groups.includes(g)) ||
+        (typeof item.mode === "string" && (l.match.modes ?? []).includes(item.mode)),
     )
     .map((l) => l.name);
 }
@@ -486,7 +534,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // say the act finished but its result waits on the operator (a verdict
     // rendered, not posted). Such an item is held, never re-run, and comes
     // back to done once the mark moves on.
-    const doneBy = rec.status !== "done" || def.done?.awaiting ? doneAlready(item) : false;
+    const doneBy = rec.status !== "done" || hasAwaiting(def) ? doneAlready(item) : false;
     if (isObject(doneBy) && typeof doneBy.awaiting === "string") {
       const kind = typeof doneBy.hold_kind === "string" && doneBy.hold_kind ? doneBy.hold_kind : "you";
       if (doneBy.awaiting !== (rec.awaiting ?? null)) notices.push({ id: item.id, lane, kind: "hold", hold_kind: kind, text: doneBy.awaiting, url: rec.url, title: rec.title });
@@ -668,10 +716,11 @@ export function doneMark(root, def, vars) {
 
 /** As doneMark, with the file it came from: `{file, data}`, or null. */
 export function doneMarkFile(root, def, vars) {
-  const pattern = fill(def.done.file, vars);
+  const done = doneFor(def, vars);
+  const pattern = fill(done.file, vars);
   const filled = (v) => (typeof v === "string" ? fill(v, vars) : v);
-  const want = Object.fromEntries(Object.entries(def.done.equals).map(([k, v]) => [k, Array.isArray(v) ? v.map(filled) : filled(v)]));
-  const refuse = Object.fromEntries(Object.entries(def.done.not ?? {}).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
+  const want = Object.fromEntries(Object.entries(done.equals ?? {}).map(([k, v]) => [k, Array.isArray(v) ? v.map(filled) : filled(v)]));
+  const refuse = Object.fromEntries(Object.entries(done.not ?? {}).map(([k, v]) => [k, typeof v === "string" ? fill(v, vars) : v]));
   for (const file of globFiles(root, pattern)) {
     let data;
     try {
@@ -697,7 +746,7 @@ export function awaitingFor(root, def, vars) {
 
 /** As awaitingFor, with the done mark it read: `{awaiting, hold_kind, file, data}`, or null. */
 export function awaitingMark(root, def, vars) {
-  const aw = def.done?.awaiting;
+  const aw = def.done ? doneFor(def, vars).awaiting : null;
   if (!aw) return null;
   const mark = doneMarkFile(root, def, vars);
   const data = mark?.data;
@@ -1304,7 +1353,9 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   const laneVars = laneVarsFor(item, lane, def.lanes);
   const vars = varsFor(item, { ...def.vars, ...laneVars, session, lane, root, ...(mode ? { mode } : {}) });
   const argv = def.act.cmd.map((a) => fill(a, vars));
-  const env = { ...process.env, HUD_ROOT: root, ...(mode ? { HUD_REVIEW_MODE: mode } : {}) };
+  // The generation goes to the act too, so a mark it writes can name the
+  // generation it was for (the review skill's follow-up does).
+  const env = { ...process.env, HUD_ROOT: root, HUD_LOOP_GENERATION: String(item.generation), ...(mode ? { HUD_REVIEW_MODE: mode } : {}) };
   for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
   const dir = logDir(root, def.name);
   fs.mkdirSync(dir, { recursive: true });
@@ -1343,6 +1394,11 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
 }
 
 // ------------------------------------------------------------------ triage
+
+/** The mode an item names for its own act, or null: a non-empty string `mode`. */
+export function itemMode(item) {
+  return typeof item?.mode === "string" && item.mode ? item.mode : null;
+}
 
 /** How much of an item's text a triage command is shown. */
 const TRIAGE_PATHS = 100;
@@ -1552,6 +1608,13 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   };
   p.state.last_tick = lastTick();
   delete p.state.tick_in_progress;
+  // An item that names its own mode (the pull-request command's follow-up)
+  // runs in it: a triage decides how much act a change needs, and such an
+  // item has already said. Neither triage nor a `mode` in vars overrides it.
+  for (const d of p.dispatch) {
+    const own = itemMode(d.item);
+    if (own) d.mode = own;
+  }
   if (dryRun) return { def, ...p };
   // Triage: each act the plan picked gets its mode before it starts. A
   // "skip" settles the item for this generation without an act and gives
@@ -1560,6 +1623,10 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     const day = localDay(now, def.hours?.tz);
     const kept = [];
     for (const d of p.dispatch) {
+      if (d.mode) {
+        kept.push(d);
+        continue;
+      }
       const rec = p.state.items[d.item.id];
       const t = await triageFor(root, def, d.item, runTriage ? { runTriage } : {});
       rec.triage = { ...t, generation: d.item.generation, at: new Date().toISOString() };
@@ -1953,13 +2020,14 @@ export function stats(root, name, { now = new Date() } = {}) {
       modes,
     };
   }
-  return { schema: STATS_SCHEMA, loop: name, at: now.toISOString(), budget_usd_per_day: def?.caps.usd_per_day ?? null, today: def ? spendLine(state, def, now) : null, windows };
+  return { schema: STATS_SCHEMA, loop: name, at: now.toISOString(), budget_usd_per_day: def?.caps.usd_per_day ?? null, today: def ? spendLine(state, def, now) : null, warnings: def ? costWarnings(root, name, def) : [], windows };
 }
 
 /** stats() as lines for a person. */
 export function statsText(doc) {
   const out = [`# ${doc.loop}: stats, from loops/${doc.loop}/acts.jsonl and state.json (as of ${doc.at})`];
   if (doc.today) out.push(doc.today);
+  for (const w of doc.warnings ?? []) out.push(`warning: ${w}`);
   const mix = (o) => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(", ");
   for (const [label, w] of Object.entries(doc.windows)) {
     out.push("", `## last ${label}`);
@@ -2047,7 +2115,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
       // discover holds for another reason (a team hold, checks running) all
       // leave a rendered, unposted result behind a status that is not
       // `held`+`awaiting`. Read-only: the record is not changed here.
-      const mark = def?.done?.awaiting ? findAwaiting(trees, tree, def, rec, id) : null;
+      const mark = def?.done && hasAwaiting(def) ? findAwaiting(trees, tree, def, rec, id) : null;
       if (mark && kinds.includes(mark.hold_kind)) {
         const row = { ...base, kind: "awaiting", hold_kind: mark.hold_kind, reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
         items.push(row);
@@ -2078,10 +2146,11 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   // With done.awaiting.check, the command confirms the row still waits now:
   // exit 0 yes, HANDLED no (it drops), anything else keeps it unverified.
   function queueCheck(row, mark, rec, tree, def) {
-    if (!check || !def.done.awaiting.check) return;
+    const awCheck = doneFor(def, recVars(rec, row.id)).awaiting?.check;
+    if (!check || !awCheck) return;
     let argv;
     try {
-      argv = def.done.awaiting.check.map((a) => fill(a, { ...recVars(rec, row.id), machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));
+      argv = awCheck.map((a) => fill(a, { ...recVars(rec, row.id), machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));
     } catch (e) {
       row.unverified = `the check could not be filled: ${e.message}`;
       return;
@@ -2347,12 +2416,37 @@ export function discoverWarnings(root, name) {
  */
 export function configWarnings(root, name) {
   const { def } = loadDef(root, name);
-  const aw = def?.done?.awaiting;
-  if (!aw || aw.check || def.inherited?.includes("done.awaiting")) return [];
+  if (!def) return [];
+  const out = [...costWarnings(root, name, def)];
+  const aw = def.done?.awaiting;
+  if (!aw || aw.check || def.inherited?.includes("done.awaiting")) return out;
   const dflt = loadDefaults(root).value?.done?.awaiting;
-  return isObject(dflt) && strList(dflt.check) && dflt.check.length
-    ? [`its own done.awaiting has no check, while ${DEFAULTS_FILE}'s has one: hud loop pending lists its results unchecked; add the check, or drop the block to inherit the default`]
-    : [];
+  if (isObject(dflt) && strList(dflt.check) && dflt.check.length) {
+    out.push(`its own done.awaiting has no check, while ${DEFAULTS_FILE}'s has one: hud loop pending lists its results unchecked; add the check, or drop the block to inherit the default`);
+  }
+  return out;
+}
+
+/** How many settled acts in a row reporting no cost make the cost_field suspect. */
+export const UNREPORTED_RUN = 3;
+
+/**
+ * A budget the loop cannot enforce, said out loud: caps.usd_per_day with no
+ * act.cost_field reads no act's cost, so spend stays "not reported" and the
+ * budget never holds anything; and a cost_field that the last few settled
+ * acts all failed to report is pointing at nothing (an act that does not end
+ * with `claude -p --output-format json`'s result, or a field of another name).
+ */
+export function costWarnings(root, name, def) {
+  const cap = def.caps.usd_per_day ?? null;
+  if (cap !== null && !def.act.cost_field) {
+    return [`caps.usd_per_day is $${cap} but act.cost_field is not set, so no act's cost is read and the budget never holds anything: add "cost_field": "total_cost_usd" to act, with an act whose last output line is claude -p --output-format json's result`];
+  }
+  if (!def.act.cost_field) return [];
+  const settled = readActs(root, name).filter((a) => a.outcome !== "triage-skip");
+  const tail = settled.slice(-UNREPORTED_RUN);
+  if (tail.length < UNREPORTED_RUN || tail.some((a) => typeof a.cost_usd === "number")) return [];
+  return [`the last ${UNREPORTED_RUN} acts reported no cost at act.cost_field "${def.act.cost_field}"${cap !== null ? ", so the budget is not counting them" : ""}: check that the act's last output line is a JSON object with that field (claude -p --output-format json prints total_cost_usd)`];
 }
 
 /** Pulls "--flag value" pairs out of argv; the rest, minus bare flags, is positional. */

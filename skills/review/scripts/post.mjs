@@ -42,6 +42,15 @@
 // line when that line is in the diff, and a bullet in the body otherwise:
 // GitHub refuses a review whose comment sits off the diff.
 //
+// A follow-up directory (state.json mode `followup`, from followup.mjs) is
+// staged by its own rules: followup.mjs check instead of check.mjs, refused
+// for FULL REVIEW or a moved head, and always a COMMENT with no inline
+// comments (an APPROVE verdict is posted as a comment and says so). send
+// lets it through over the operator's own review at this head, the one it
+// follows up, and records it in the follow-up's state.json.
+//
+// send refuses any APPROVE while the live PR is a draft.
+//
 // send refuses unless the staged payload is for <head>, the live PR is open
 // at <head>, the run is not posted yet, and the PR is not the operator's own
 // (stage only, by policy), and, for an approval staged over failing checks,
@@ -92,6 +101,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { classifyChecks, REVIEW_GATED } from './freshness.mjs';
+import { check as followupCheck } from './followup.mjs';
 import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
@@ -152,9 +162,11 @@ const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUE
  * The payload for a run, or the reasons it may not be posted.
  * @returns {{ok: true, payload: object} | {ok: false, reasons: string[]}}
  */
-export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck = defaultCheck, autoMerge = defaultAutoMerge, runRender = defaultRender } = {}) {
+export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck, autoMerge = defaultAutoMerge, runRender = defaultRender } = {}) {
   const reasons = [];
   const s = readJSON(path.join(run, 'state.json')) ?? {};
+  if (s.mode === 'followup') return stageFollowup(run, s, { root, runCheck: runCheck ?? ((d) => followupCheck(d).ok) });
+  runCheck ??= defaultCheck;
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
   if (s.verdict === 'PRELIMINARY' || s.mode === 'fast') reasons.push('a --fast first look (PRELIMINARY) is never posted');
   if (s.pinned) reasons.push(`the run is pinned to an earlier head (${String(s.pinned).slice(0, 12)}): a replay is never posted`);
@@ -281,6 +293,51 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
 }
 
 /** true when auto-merge is set on the PR, false when it is not, null when unknown. */
+/** Why a follow-up is only ever a comment, said where it is capped. */
+export const FOLLOWUP_CAP = 'APPROVE posted as COMMENT: a follow-up never approves; approve by hand once you agree';
+
+/**
+ * A follow-up pass (followup.mjs) as a payload. A follow-up answers replies
+ * to a review the operator already posted at this head, without re-reading
+ * the code, so it is posted as a COMMENT and never as an approval or a block:
+ * those stay a full review's, or the operator's own by hand. An APPROVE
+ * verdict (every point settled) is posted as a comment that says so.
+ */
+function stageFollowup(run, s, { root, runCheck }) {
+  const reasons = [];
+  if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the follow-up has not finished (phase ${s.phase ?? 'unknown'}); run followup.mjs finish`);
+  if (s.posted) reasons.push(`the follow-up was already posted: ${s.posted.url ?? 'see state.json'}`);
+  if (!runCheck(run)) reasons.push('followup.mjs check fails; fix the draft before posting');
+  const doc = readJSON(path.join(run, 'evidence', 'followup.json'));
+  if (!doc) reasons.push('no evidence/followup.json; run followup.mjs gather first');
+  else if (!doc.same_head) reasons.push('the head moved since your review: a follow-up is never posted over new code; run a full review');
+  if (s.verdict === 'FULL REVIEW') reasons.push('the follow-up escalates to a full review: run one; the follow-up itself is not posted');
+  else if (s.verdict !== 'APPROVE' && s.verdict !== 'COMMENT') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
+  const policy = parsePolicy(readText(path.join(root, 'review-policy.md')));
+  const author = doc?.author ?? null;
+  const viewer = s.viewer ?? doc?.viewer ?? null;
+  const own = Boolean(author && viewer && author === viewer);
+  if (!policy) reasons.push(`no posting policy at ${path.join(root, 'review-policy.md')}; nothing is posted without one`);
+  else if (author && policy.discuss_only.some((p) => glob(p, author))) reasons.push(`${author} is discuss-only in the policy: present the review, never post it`);
+  const body = readText(path.join(run, 'work', 'post.md'))?.trim();
+  if (!body) reasons.push('no work/post.md: the body is written before staging');
+  if (reasons.length) return { ok: false, reasons };
+  return {
+    ok: true,
+    payload: {
+      repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
+      followup: true,
+      event: 'COMMENT', capped: s.verdict === 'APPROVE' ? FOLLOWUP_CAP : null,
+      approved_over_failing: null, render: null, auto_merge: null, new_activity: [], objections: null,
+      // Your last review: every other person's review since it must be named, as send checks.
+      since: s.since ?? doc.since ?? null,
+      staged_at: new Date().toISOString(),
+      viewer,
+      body: withPrefix(policy.prefix, body), comments: [],
+    },
+  };
+}
+
 function defaultAutoMerge(repo, pr) {
   const r = gh(['pr', 'view', String(pr), '-R', repo, '--json', 'autoMergeRequest']);
   const v = r.status === 0 ? readJSONText(r.stdout) : undefined;
@@ -306,18 +363,37 @@ function gh(args, input) {
  * The live PR's checks as {name, state}, from `gh pr view --json
  * statusCheckRollup`: a check run (name, conclusion once complete, else its
  * status) or a commit status (context, state). null when GitHub gave none.
+ *
+ * The rollup lists every run at the head, so a check re-run after a failure
+ * appears twice. Only the latest run of each check decides, as in
+ * `gh pr checks` (which stage reads): one per workflow and name, the latest
+ * by when it completed (else started), a later entry winning a tie. Reading
+ * the earlier failed run refused an approval over a check that had passed.
  */
 export function rollupChecks(rollup) {
   if (!Array.isArray(rollup)) return null;
-  return rollup.map((c) => ({ name: c?.name ?? c?.context ?? '?', state: c?.conclusion || c?.state || c?.status || '' }));
+  const latest = new Map();
+  const when = (c) => Date.parse(c?.completedAt || c?.startedAt || '') || 0;
+  rollup.forEach((c) => {
+    const name = c?.name ?? c?.context ?? '?';
+    const key = `${c?.workflowName ?? ''}\u0000${name}`;
+    const prev = latest.get(key);
+    if (!prev || when(c) >= when(prev.c)) latest.set(key, { c, name });
+  });
+  return [...latest.values()].map(({ c, name }) => ({ name, state: c?.conclusion || c?.state || c?.status || '' }));
 }
 
 /** Posts a staged payload if the live PR is still open at head. */
-export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record = defaultRecord } = {}) {
+export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record } = {}) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
   if (!payload) return { ok: false, reasons: ['nothing staged: run `post.mjs <run> stage` first'] };
+  // Read from the run as well as the payload, so an edited payload cannot
+  // turn a follow-up into an approval.
+  const followup = s.mode === 'followup' || payload.followup === true;
+  record ??= followup ? recordFollowup : defaultRecord;
+  if (followup && payload.event !== 'COMMENT') reasons.push(`a follow-up is posted only as a COMMENT, not ${payload.event}; stage it again`);
   if (!head || head !== payload.head) reasons.push(`the staged review is for ${payload.head}, not ${head || '(no head given)'}`);
   if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
   if (payload.stage_only) reasons.push('the operator\'s own PR: staged, not posted');
@@ -331,14 +407,20 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     if (!payload.stage_only && author && viewer && author === viewer && policy.own !== 'send') reasons.push('the operator\'s own PR: staged, not posted');
   }
   if (reasons.length) return { ok: false, reasons };
-  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
+  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,isDraft,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
   const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
+  // A draft is not asking to be merged yet: nothing approves one.
+  if (payload.event === 'APPROVE' && now.isDraft === true) reasons.push('the PR is a draft: nothing approves a draft; send once it is marked ready for review');
   // Posted by hand since staging (the web UI, gh api): a second review at the
   // same head would duplicate it. Record it instead, so the run shows posted.
-  const mine = postedAtHead(now.reviews, payload.viewer ?? s.viewer, payload.head);
+  // A follow-up answers the review you already posted at this head, so only
+  // a review of yours after that one (the follow-up's `since`) is a duplicate.
+  // Without a `since`, the strict rule: any review of yours at this head.
+  const atHead = followup && payload.since ? (Array.isArray(now.reviews) ? now.reviews : []).filter((r) => String(r?.submittedAt ?? r?.submitted_at ?? '') > payload.since) : now.reviews;
+  const mine = postedAtHead(atHead, payload.viewer ?? s.viewer, payload.head);
   if (mine) {
     // `gh pr view` carries no review url; the PR's page is the link then.
     const url = mine.url ?? `https://github.com/${payload.repo}/pull/${payload.pr}`;
@@ -391,6 +473,17 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
 }
 
 const readJSONText = (t) => { try { return JSON.parse(t); } catch { return undefined; } };
+
+/**
+ * A posted follow-up, written into its own state.json: a follow-up directory
+ * is not a /review run, so state.mjs's phase machine is not its record.
+ * `phase: posted` is what followup.mjs still-waiting reads as handled.
+ */
+export function recordFollowup(run, url, state) {
+  const file = path.join(run, 'state.json');
+  const s = readJSON(file) ?? {};
+  fs.writeFileSync(file, `${JSON.stringify({ ...s, phase: 'posted', posted: { url, state, at: new Date().toISOString() } }, null, 2)}\n`);
+}
 
 function defaultRecord(run, url, state) {
   spawnSync('node', [path.join(here, 'state.mjs'), run, 'posted', `url=${url}`, `state=${state}`], { stdio: 'inherit' });

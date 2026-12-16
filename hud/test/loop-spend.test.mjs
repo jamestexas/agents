@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { addRequest, emptyState, localDay, main, maxBudgetOf, parseTriage, pending, plan, projectedCost, readActs, readRequests, requestEnv, spendLine, stats, statsText, tick, triageFor, validateDef } from "../loop.mjs";
+import { addRequest, configWarnings, emptyState, localDay, main, maxBudgetOf, parseTriage, pending, plan, projectedCost, readActs, readRequests, requestEnv, spendLine, stats, statsText, tick, triageFor, validateDef } from "../loop.mjs";
 import { parseArgs, toItem } from "../loops/github-prs.mjs";
 import { sourcesFor } from "../review-sources.mjs";
 
@@ -145,6 +145,35 @@ test("spend today reads $X of $Y with a budget, $X without, and not reported whe
 });
 
 // ------------------------------------------------------------- the budget
+
+test("a budget with no act.cost_field is a warning in status, list and stats: nothing it could hold", async (t) => {
+  const root = loopTree(t, { caps: { ...RAW.caps, usd_per_day: 150 } });
+  const [w] = configWarnings(root, "example");
+  assert.match(w, /caps\.usd_per_day is \$150 but act\.cost_field is not set/);
+  assert.match(w, /"cost_field": "total_cost_usd"/);
+  assert.deepEqual(stats(root, "example").warnings, [w]);
+  assert.match(statsText(stats(root, "example")), /warning: caps\.usd_per_day is \$150/);
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (c) => (out.push(String(c)), true);
+  try {
+    await main(["status", "example"], root);
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.match(out.join(""), /warning: caps\.usd_per_day is \$150 but act\.cost_field is not set/);
+});
+
+test("a cost_field the last 3 acts all failed to report is a warning; one report clears it", (t) => {
+  const root = loopTree(t, { caps: { ...RAW.caps, usd_per_day: 150 }, act: { ...RAW.act, cost_field: "total_cost_usd" } });
+  const at = new Date().toISOString();
+  ledger(root, [1, 2].map((n) => ({ id: `i${n}`, started: at, settled: at, outcome: "done", cost_usd: null })));
+  assert.deepEqual(configWarnings(root, "example"), [], "two is not yet a pattern");
+  ledger(root, [{ id: "i3", started: at, settled: at, outcome: "done", cost_usd: null }]);
+  assert.match(configWarnings(root, "example")[0], /last 3 acts reported no cost at act\.cost_field "total_cost_usd", so the budget is not counting them/);
+  ledger(root, [{ id: "i4", started: at, settled: at, outcome: "done", cost_usd: 0.4 }]);
+  assert.deepEqual(configWarnings(root, "example"), []);
+});
 
 test("caps.usd_per_day is optional and must be a positive number", () => {
   assert.equal(validateDef(RAW, "example").def.caps.usd_per_day, undefined);

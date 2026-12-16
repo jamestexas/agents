@@ -6,7 +6,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { diffLines, parsePolicy, send, stage } from '../scripts/post.mjs';
+import { diffLines, parsePolicy, rollupChecks, send, stage } from '../scripts/post.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HEAD = 'abc123';
@@ -165,11 +165,11 @@ function staged(over = {}, autoMerge = () => false) {
 // tree, never the default one.
 const sendTo = (run, head, o = {}) => send(run, head, { root: rootOf.get(run) ?? path.join(os.tmpdir(), 'rv-post-no-tree'), ...o });
 const threadsReply = (nodes = [], hasNextPage = false) => JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
-const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+const fakeGh = ({ state = 'OPEN', isDraft = false, head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, isDraft, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
     if (args[0] === 'api' && args[1] === 'graphql') return graphql ?? { status: 0, stdout: threadsReply(threads), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
@@ -366,12 +366,40 @@ test('send: an approval with a check failing now that it did not weigh is refuse
   assert.doesNotMatch(r.reasons.join(), /codeowners|slow/, 'a review gate and a running check do not count');
 });
 
+test('send: nothing approves a draft PR; a comment on one still posts', () => {
+  const gh = fakeGh({ isDraft: true });
+  const r = sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /the PR is a draft: nothing approves a draft/);
+  assert.ok(!gh.calls.some((c) => c.args[0] === 'api' && c.args[1] !== 'graphql'), 'nothing was sent');
+  const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: fakeGh({ isDraft: true }), record: () => {} });
+  assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
+});
+
 test('send: a failing check refuses an approval, never a comment; a weighed one does not refuse', () => {
   const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: fakeGh({ statusCheckRollup: failingRollup }), record: () => {} });
   assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
   const over = { fresh: failingFresh(['ci / e2e']), policy: IF_AUTO };
   const weighed = sendTo(staged(over), HEAD, { runGh: fakeGh({ statusCheckRollup: failingRollup }), record: () => {} });
   assert.equal(weighed.ok, true, JSON.stringify(weighed.reasons));
+});
+
+test('send: a check re-run after a failure is judged by its latest run, as gh pr checks does', () => {
+  // Two runs of one check at one head: the failure first, the success later.
+  const rerun = [
+    { __typename: 'CheckRun', name: 'attest', workflowName: 'build', status: 'COMPLETED', conclusion: 'FAILURE', startedAt: '2026-01-02T00:00:00Z', completedAt: '2026-01-02T00:01:00Z' },
+    { __typename: 'CheckRun', name: 'attest', workflowName: 'build', status: 'COMPLETED', conclusion: 'SUCCESS', startedAt: '2026-01-02T00:05:00Z', completedAt: '2026-01-02T00:05:12Z' },
+  ];
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ statusCheckRollup: rerun }), record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  // Listed newest first, it is still the latest run that decides.
+  assert.deepEqual(rollupChecks([...rerun].reverse()), [{ name: 'attest', state: 'SUCCESS' }]);
+  // And the other way round: a pass, then a failed re-run, still refuses.
+  const failedRerun = [{ ...rerun[1], completedAt: '2026-01-02T00:01:00Z', startedAt: '2026-01-02T00:00:00Z' }, { ...rerun[0], startedAt: '2026-01-02T00:05:00Z', completedAt: '2026-01-02T00:05:12Z' }];
+  const f = sendTo(staged(), HEAD, { runGh: fakeGh({ statusCheckRollup: failedRerun }), record: () => {} });
+  assert.match(f.reasons.join(), /a check is failing now that the staged approval did not weigh \(attest\)/);
+  // Same name in two workflows: two checks, each by its own latest run.
+  assert.equal(rollupChecks([{ ...rerun[0], workflowName: 'a' }, { ...rerun[1], workflowName: 'b' }]).length, 2);
 });
 
 test('send: a person who reviewed since the run read the PR, unnamed in the staged body, is refused', () => {

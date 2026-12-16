@@ -98,12 +98,15 @@ A loop is content, so it lives in the tree beside everything else:
 | `done.awaiting` | `{ equals, reason?, hold_kind?, check? }`: a done mark that also matches `equals` means the act finished but its result waits on the operator (a verdict rendered, not posted). The item is `held` with `reason` (filled from the mark's fields, then the item's) and `hold_kind` (default `you`, so `notify` can name it), never re-run, and a request for it stands until the mark moves on. Items recorded `done` are checked again each pass, so a result that only rendered comes back into view. `check` is a command `hud loop pending` runs to ask whether the result still waits, now (see [What waits on you](#what-waits-on-you)) | off |
 | `done.not` | fields that file's JSON must not have at these values: for a mark that looks finished but isn't the work, such as a preliminary pass | none |
 | `notify.cmd`, `notify.hold_kinds`, `notify.attention_kinds`, `notify.outcomes` | a command (argv, no shell) run once each time an item is newly held with one of the named `hold_kind`s (`["you", "team"]`: holds that wait on you, or on a team you named with `--team`), or gets new attention of one of the named `attention_kind`s (`["blocking"]`: your changes-requested review stands at an older head), or an act ends in one of the named `outcomes` (`["deadletter"]`: the loop gave up on an item after its attempts, so work does not vanish silently; add `"failed"` to hear of each failed attempt too). At least one list. Filled with `{id}`, `{url}`, `{title}`, `{text}`, `{hold_kind}` and `{kind}` (the hold or attention kind, or the outcome). Fire and forget: a failure is an `error` event | none |
+| `done.modes` | optional: `{ "<mode>": { file?, equals?, not?, awaiting? } }`, a done test of its own for an item that names that `mode`, each key replacing the loop's own (`awaiting: null` drops it). An item without a matching mode is tested by the loop's own. See [Follow-ups](#follow-ups) | none |
 | `done.stores` | also look for the done mark in every read-only store (`[read.<name>]`, such as another machine's synced tree), so work done there is not repeated here | false |
 
 Placeholders like `{url}` are filled from, last one winning: the item's own
 string and number fields, the loop's `vars`, its lane's `vars`, and then
 `{session}` (a fresh UUID per act), `{lane}`, `{root}` and `{machinery}` (this
-directory, for the bundled adapters). A placeholder with no value refuses the
+directory, for the bundled adapters), and `{mode}` when the item names its
+own mode or a triage decided one. Each act also gets `HUD_LOOP_GENERATION`,
+the generation it is for, in its environment. A placeholder with no value refuses the
 act rather than running a half-built command. So one lane can run its acts
 differently, `{"vars": {"mode": "--deep"}}` against a loop-wide
 `{"vars": {"mode": "--default"}}` and an act of `[..., "/review {url} {mode}"]`.
@@ -133,6 +136,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `hold_kind` | what the hold waits on, for `notify` to match: the bundled pull-request command says `you`, `team` or `ci` |
 | `hold_by`, `hold_review`, `hold_for` | who the hold is about: who reviewed at the head, what they did (`approved`, `requested changes`) and what it still waits on (`you` or a team). Kept on the record while the hold stands, so `pending` labels a team hold "sam approved; waits on your team org/owners" |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched. Announced apart from a hold, so news never masks one |
+| `mode` | the mode the item's act runs in, decided by discover: it fills `{mode}` and `HUD_REVIEW_MODE`, wins over a `mode` in `vars`, and no triage runs for the item. Its done test is `done.modes.<mode>` when the loop has one. The bundled pull-request command says `followup` (see [Follow-ups](#follow-ups)) |
 | `attention_kind` | what the attention is about, for `notify` to match: the bundled pull-request command says `blocking` when your latest review asked for changes at a head the PR has since moved past. That item is dispatched, not held or skipped: the review checks whether your blockers are fixed (see the review skill's prior-only re-review) |
 
 Any other field is available to the templates.
@@ -155,6 +159,8 @@ matches:
 - `authors`: the item's `author` is one listed.
 - `groups`: the item lists one of these in its `groups` (a discover command
   decides what a group is; the GitHub one uses teams).
+- `modes`: the item names one of these as its own `mode` (the GitHub one's
+  follow-ups say `followup`), so a lane can give such acts their own `vars`.
 
 An item that matches no lane goes to `other`, ranked last; no lane may take
 that name. A growing
@@ -183,6 +189,7 @@ item not dispatched:
 | `held: budget reached: $X/$Y, …` | the act would take the day past `caps.usd_per_day`; it resumes tomorrow, or with `hud loop request <name> <ref> --over-budget` |
 | `skipped by triage: …` | `act.triage` decided this generation needs no act, with its why; a new generation is triaged again |
 | `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
+| `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a re-request or a thread of yours resolved by someone else makes it a follow-up item instead |
 | anything else | discover's own `skip` reason |
 
 Before dispatching, a pass checks each item's done mark on disk, so work
@@ -352,6 +359,12 @@ cost today, which is not a claim of $0. There is no fallback that estimates
 a cost from a transcript's tokens: the repository carries no price table,
 and tokens are not dollars.
 
+A budget the loop cannot count is a warning in `hud loop status`,
+`hud loop list` and `hud loop stats`, not a quiet `not reported`: either
+`caps.usd_per_day` is set with no `act.cost_field`, or the last 3 settled acts
+all reported nothing at the field (usually an act whose last output line is
+not `claude -p --output-format json`'s result).
+
 `caps.usd_per_day` is checked in planning, before each dispatch. The
 projected cost of the next act is the median of the last 20 reported act
 costs in the ledger, capped by the act's own `--max-budget-usd` when its
@@ -422,6 +435,10 @@ passes 512 KB it is cut to its last 30 days.
   so. Without `cmd`, `full`.
 - The mode fills `{mode}` in `act.cmd` and is set as `HUD_REVIEW_MODE` in the
   act's environment (with triage on, it wins over a `mode` in `vars`).
+- An item that names its own `mode` is not triaged: that mode fills `{mode}`
+  and `HUD_REVIEW_MODE`, whatever the triage or `vars` would say. The
+  pull-request command's follow-ups (`followup`) work this way, so a
+  follow-up never becomes a `full` review and is never skipped by triage.
 - `skip` starts nothing: the item is settled as skipped by triage for this
   generation, with its why, shown by `status` and `pending`, and triaged
   again when the generation moves. Its slot is given back to the day's cap.
@@ -434,6 +451,87 @@ passes 512 KB it is cut to its last 30 days.
   that reports a cost in `act.cost_field` adds it to the day's spend.
 
 A `--dry-run` pass does not run the triage command: it would spend.
+
+## Follow-ups
+
+When you have reviewed a pull request's current head and the author answers
+in threads, or re-requests your review, without pushing, the item used to stay
+`skipped — you reviewed this head` until a push, and the only way to act on
+the replies was a full re-review. With `--followup`, the pull-request command
+turns that into light work:
+
+- **Trigger.** The head is the one your latest review is at, and since that
+  review another person (not a bot, not you) replied in a review thread or
+  the conversation, or reviewed; or your review was re-requested; or a
+  thread you opened was resolved by someone other than you. GitHub does not
+  say when a thread was resolved, so any such thread counts, and the
+  generation names the resolved threads.
+- **Generation.** `<head>:followup:<latest activity>` (plus
+  `:resolved:<path@line,...>` when threads were resolved). A new reply
+  re-arms it; reading the same replies again does not. With nothing new the
+  item stays `skipped — you reviewed this head`, and a push makes it an
+  ordinary review again.
+- **Mode.** The item carries `mode: "followup"`, so its act runs with `{mode}`
+  and `HUD_REVIEW_MODE` set to `followup` whatever `vars` or `act.triage`
+  say. The review skill's followup mode reads your last review and the
+  replies, not the code: no evidence script, readers, refute pass or
+  `--deep`. It drafts an answer per point and a short follow-up body, and
+  recommends a full review when the replies change what the code means.
+- **Item fields.** `followup` holds `since` (your review), `at`, up to 20
+  `replies` (`by`, `at`, `kind`), `rerequested_at`, the `resolved` threads
+  (`path`, `line`, `by`, `by_author`) and `flags`, one per thread the
+  author resolved instead of you. `followup_since` is the same time, as a
+  string a template can use.
+- **Done mark.** A follow-up leaves its own mark, so the loop needs a done
+  test for the mode. Without one, the review's mark at this head satisfies
+  the loop's own test, so the item reads done and nothing runs (and nothing
+  is spent).
+- **Lanes, caps, holds.** As for any item: it ranks in its lane, counts
+  against `caps.per_day`, `caps.concurrent` and `caps.usd_per_day`, waits for
+  `hours`, and the `--ci` hold applies. Another person's review at this head
+  does not hold it: weighing that review is part of what the follow-up does.
+- **Budget.** A follow-up reads a few replies, so give its act a small
+  `--max-budget-usd` of its own, well under a full review's: the act command
+  names a `{budget}` var, and a lane matching `modes: ["followup"]` sets it
+  (below). No dollar amount lives in code. The cost is reported through
+  `act.cost_field` like any other act, counts in the day's spend. The budget projection (the median of recent
+  act costs) is capped by `--max-budget-usd` as filled from the loop's own
+  `vars`, not a lane's, so it errs high, never low, for a follow-up.
+- **Posting.** Nothing is posted by the act. The draft waits on you, as
+  `done.awaiting` reports it, and posts through the review skill's
+  `post.mjs` when you say so: always as a COMMENT, never an approval.
+
+```json
+"discover": ["node", "{machinery}/loops/github-prs.mjs", "--query", "is:open is:pr reviewed-by:@me archived:false", "--followup"],
+"request":  ["node", "{machinery}/loops/github-prs.mjs", "--pr", "{ref}", "--followup"],
+"vars": { "mode": "--default", "budget": "15" },
+"lanes": [
+  { "name": "followups", "match": { "modes": ["followup"] }, "vars": { "budget": "<small>" } },
+  { "name": "project-one", "match": { "paths": ["services/one/"] } }
+],
+"act": {
+  "cmd": ["claude", "-p", "/review {url} {mode}", "--session-id", "{session}",
+          "--permission-mode", "auto", "--output-format", "json", "--max-budget-usd", "{budget}"],
+  "cost_field": "total_cost_usd"
+},
+"done": {
+  "file": "projects/*/prs/PR-{number}/raw/state.json",
+  "equals": { "head": "{head}", "phase": ["rendered", "posted"] },
+  "modes": {
+    "followup": {
+      "file": "projects/*/prs/PR-{number}/followup/state.json",
+      "equals": { "followup": "{generation}", "phase": ["rendered", "posted"] },
+      "awaiting": { "equals": { "phase": "rendered" }, "reason": "follow-up drafted ({verdict}) at {head}, not posted",
+                    "check": ["node", "{machinery}/../skills/review/scripts/followup.mjs", "still-waiting", "{run}"] }
+    }
+  }
+}
+```
+
+The `followups` lane comes first here, so follow-ups (cheap, and someone is
+waiting on the answer) rank ahead of reviews. Placed last instead, it still
+gives them its `budget`, since every lane an item matches contributes its
+`vars`, unless the lane that owns the item sets `budget` itself.
 
 ## Closing out a review asked for in Slack
 
@@ -560,7 +658,7 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
                                       [--skip-reviewed-at-head] [--bot-max-lines N]
                                       [--ci] [--review-gated <regex>]
                                       [--requested] [--request-source slack|hand]
-                                      [--despite-changes-requested]
+                                      [--despite-changes-requested] [--followup]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -603,8 +701,11 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   first pass after the checks go green. Checks that wait on a review (a
   codeowners or approval gate, or the names `--review-gated` matches) don't
   count. **checks** carries the head's rollup state.
+- **followup** (`--followup`): a head you already reviewed that someone
+  answered since is an item with `mode: "followup"` and a generation of its
+  own. See [Follow-ups](#follow-ups).
 - **skip**: drafts, your own pull requests, one you already reviewed at its
-  current head, and optionally one another person
+  current head (with `--followup`, only while nobody answered since), and optionally one another person
   already reviewed at its current head when nothing waits on you, or a bot's
   pull request over N lines.
 
