@@ -314,6 +314,43 @@ test('complies passes; unclear passes only when the summary lists the row as unv
   assert.match(unresolved.stdout, /rules: 1 rule row\(s\): 0 violates, 0 complies, 1 unclear — ok/);
 });
 
+// Who a violation reaches. A row with no audience, or `reaches: others`,
+// gates as it always did; `reaches: author` lets an APPROVE stand once any
+// finding raises it.
+const notCiting = [{ tag: 'Non-blocking', title: 'naming nit', file_line: 'db.go:12', blast: 'readability', rows: [1], claims: ['c1'] }];
+
+test('a violation with no audience, or one reaching others, still needs a Blocking finding: a Non-blocking one does not do', () => {
+  for (const decision of ['**violates** — the old index is dropped in the same release', '**violates** (reaches: others) — rollback fails once a second row exists']) {
+    const r = runDir(withRuleRow(decision, { verdict: 'APPROVE', findings: noBlocking }));
+    assert.equal(r.status, 1, `${decision}: ${r.stdout}`);
+    assert.match(r.stdout, /rules: row 4 settles that the change violates db\/AGENTS\.md, but the verdict approves with no Blocking finding citing it/);
+  }
+});
+
+test('a violation reaching only the author lets an APPROVE stand once a Non-blocking finding cites it', () => {
+  for (const decision of ['**violates** (reaches: author) — the description does not name the test suite', 'violates (reaches: author) — doc comment wording', '**violates (reaches: author)** — doc comment wording']) {
+    const r = runDir(withRuleRow(decision, { verdict: 'APPROVE', findings: noBlocking }));
+    assert.equal(r.status, 0, `${decision}: ${r.stdout}`);
+    assert.match(r.stdout, /rules: 1 rule row\(s\): 1 violates, 0 complies, 0 unclear — ok/);
+  }
+  const named = runDir(withRuleRow('violates (reaches: author) — wording', { verdict: 'APPROVE', findings: [{ ...notCiting[0], title: 'see db/AGENTS.md:14' }] }));
+  assert.equal(named.status, 0, named.stdout);
+});
+
+test('a violation reaching only the author is never dropped: an APPROVE with no finding citing it fails, with its own message', () => {
+  const r = runDir(withRuleRow('**violates** (reaches: author) — the description does not name the test suite', { verdict: 'APPROVE', findings: notCiting }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /rules: row 4 settles that the change violates db\/AGENTS\.md \(reaching the author only\), but no finding cites it and no operator waiver in waivers\.json covers it; raise it, Non-blocking is enough/);
+});
+
+test('an operator waiver still lets an APPROVE stand over either audience', () => {
+  for (const decision of ['violates (reaches: others) — dropped', 'violates (reaches: author) — wording']) {
+    const r = runDir(withRuleRow(decision, { verdict: 'APPROVE', findings: notCiting, waivers: [{ rule: 'db/AGENTS.md', reason: 'agreed with the author out of band' }] }));
+    assert.equal(r.status, 0, `${decision}: ${r.stdout}`);
+    assert.match(r.stdout, /rules: row 4 violates db\/AGENTS\.md, waived by the operator/);
+  }
+});
+
 test('a rule row whose decision is not violates, complies or unclear fails', () => {
   const r = runDir(withRuleRow('Mostly fine, disclosed in the body', { verdict: 'APPROVE', findings: noBlocking }));
   assert.equal(r.status, 1);

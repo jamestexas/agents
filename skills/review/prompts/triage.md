@@ -35,10 +35,14 @@ once a second row exists" reaches whoever runs the rollback, so it is a
 finding; "the dev script leaves a temp dir behind" stays with the author, so
 it is mitigated.
 
-A ledger row settled **violates** stays Blocking unless the code at this
-head no longer breaks the rule: `check.mjs` refuses an APPROVE over it
+A ledger row settled **violates** whose harm reaches others (`violates
+(reaches: others)`, or no audience at all) stays Blocking unless the code at
+this head no longer breaks the rule: `check.mjs` refuses an APPROVE over it
 without a Blocking finding that cites the row or the rule, and only the
-operator can waive one.
+operator can waive one. One settled `violates (reaches: author)` is ranked
+like any other finding, by the audience test above, and a refute verdict of
+`narrows (to: non-blocking)` holds; it is still raised, citing the row or
+the rule, since `check.mjs` refuses an APPROVE that drops it.
 
 When a rule in `rules.json` forbids a hazard, existing code with the same
 shape does not mitigate it and is not a "status quo" drop: the precedent may
