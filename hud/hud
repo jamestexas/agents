@@ -134,7 +134,9 @@
 #                | pending [--json] [--no-check] [--kind K] (what waits on you,
 #                checked now) | pending --audit [--json] (every rendered review
 #                run against that list; exit 1 if one is hidden) | request <name> <ref> [--slack-channel C
-#                --slack-ts T] (with where it was asked) | sources <ref> |
+#                --slack-ts T] (with where it was asked) [--over-budget]
+#                [--despite-changes-requested] (this request only) | stats <name>
+#                [--json] (24h and 7d: acts, posted, verdicts, spend) | sources <ref> |
 #                sources --backfill [--dry-run|--write] (read-only unless
 #                --write). loops/_defaults.json is what every loop inherits.
 #                A loop is loops/<name>.json in the tree: a discover command, lanes

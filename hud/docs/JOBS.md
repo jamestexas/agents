@@ -210,7 +210,13 @@ the day. A settle done later by `reap`, after a restart, reads the same log.
 An act that reports nothing is counted as not reported and the event says
 `"cost": "not reported"`: the page shows "not reported", never $0, because an
 act that did not say what it cost did not cost nothing. A crash that loses
-the log loses the cost the same way.
+the log loses the cost the same way. No estimate stands in for a missing
+report: tokens are not dollars, and there is no price table here.
+
+With `caps.usd_per_day` the line reads `spend today: $X of $Y`, and the loop
+holds acts that would go past it (see [LOOPS.md](LOOPS.md#spend-and-the-daily-budget)).
+Each settled act is also a line in `loops/<name>/acts.jsonl`, which
+`hud loop stats <name>` reads for its 24-hour and 7-day figures.
 
 ## Several loops over one discover
 

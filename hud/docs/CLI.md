@@ -560,8 +560,14 @@ job keeps going; `hud loop status` shows every item by lane with its state
 and why, as of the last pass; `hud loop pending [--json]` lists what waits on
 you across every loop and store, checked now, and `hud loop pending --audit`
 proves that list against every rendered review run on disk (exit 1 when one
-is hidden). Details, including the bundled GitHub pull-request discover command:
-[LOOPS.md](LOOPS.md).
+is hidden). `hud loop stats <name> [--json]` reports the last 24 hours and 7
+days from the loop's act ledger: acts started, done, posted, the verdict
+mix, spend, spend per item and the median time to done. `hud loop request
+<name> <ref>` asks for one item by hand; `--over-budget` takes it past the
+loop's `caps.usd_per_day`, and `--despite-changes-requested` past another
+reviewer's changes-requested at the head, each for that request only.
+Details, including the daily budget, triage and the bundled GitHub
+pull-request discover command: [LOOPS.md](LOOPS.md).
 
 ## What runs on its own: jobs
 
