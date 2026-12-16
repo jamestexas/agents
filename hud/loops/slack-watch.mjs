@@ -50,8 +50,11 @@
 // discover, only after a good detector run, each moved to the newest message
 // the detector reported from that source; a source with none yet starts
 // `lookback_hours` (default 24) ago), threads/<channel>-<ts>.json
-// (one file per watched thread, written by the act that started it), and
-// done/<key>.json. One file per thread, so concurrent acts never share one.
+// (one file per watched thread, written by the act that started it),
+// done/<key>.json, and backlog.json: every item found and not yet acted on,
+// which discover offers again each pass until its done mark appears (or it
+// is older than `backlog_days`, default thread_days), since the cursor has
+// already moved past it. One file per thread, so concurrent acts never share one.
 import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
@@ -334,10 +337,48 @@ export async function discover({ root, config, name, runClaude = (argv) => exec(
   fs.mkdirSync(path.dirname(warningsFile(root, name)), { recursive: true });
   fs.writeFileSync(warningsFile(root, name), `${JSON.stringify({ at: now.toISOString(), warnings }, null, 2)}\n`);
 
-  const items = toItems(admitted, threads, cfg);
+  // The backlog first, then what this pass found: an item stays in the
+  // backlog until its act leaves a done mark, so an ask the loop could not
+  // take this tick (caps, concurrency, a hold) is offered again next tick.
+  // Without it the cursor, already past the hit, means it is never found
+  // again and the ask is lost.
+  const items = backlogMerge(root, name, toItems(admitted, threads, cfg), { now, days: cfg.backlog_days ?? cfg.thread_days ?? 7, warnings });
+  fs.writeFileSync(warningsFile(root, name), `${JSON.stringify({ at: now.toISOString(), warnings }, null, 2)}\n`);
   fs.mkdirSync(path.dirname(cursorsFile), { recursive: true });
   fs.writeFileSync(cursorsFile, `${JSON.stringify(advanceCursors(cursors, hits), null, 2)}\n`);
   return items;
+}
+
+/**
+ * Items found on earlier passes and not yet acted on, merged with this pass's
+ * (this pass's copy wins), minus every item whose done mark exists, and minus
+ * a carried-over one older than `days` by its message ts, which is reported
+ * as a warning rather than dropped silently. What this pass found is never
+ * aged out: the detector just saw it. Writes watch/<loop>/backlog.json and returns
+ * the merged list, oldest message first.
+ */
+export function backlogMerge(root, name, fresh, { now = new Date(), days = 7, warnings = [] } = {}) {
+  const file = dirOf(root, name, "backlog.json");
+  const prior = readJSON(file);
+  const byId = new Map();
+  for (const it of Array.isArray(prior) ? prior : []) if (it?.id && it.key) byId.set(it.id, it);
+  const found = new Set(fresh.map((it) => it.id));
+  for (const it of fresh) byId.set(it.id, it);
+  const doneDir = dirOf(root, name, "done");
+  const oldest = now.getTime() / 1000 - days * 86400;
+  const keep = [];
+  for (const it of byId.values()) {
+    if (fs.existsSync(path.join(doneDir, `${safe(it.key)}.json`))) continue;
+    if (!found.has(it.id) && Number(String(it.ts).split(".")[0]) < oldest) {
+      warnings.push(`dropped an ask never acted on within ${days} day(s): ${it.channel} ${it.ts}`);
+      continue;
+    }
+    keep.push(it);
+  }
+  keep.sort((a, b) => (tsLater(a.ts, b.ts) ? 1 : tsLater(b.ts, a.ts) ? -1 : 0));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify(keep, null, 2)}\n`);
+  return keep;
 }
 
 const defaultPrState = async (ref) => {

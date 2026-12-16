@@ -604,5 +604,11 @@ author or email. Group and team lookups are commands (no model), cached.
 
 State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
 `threads/<channel>-<ts>.json` (one per watched thread, written by the act
-that started it, so concurrent acts never share a file) and `done/<key>.json`
-(the done marks; a request's names its channel, ts and the PRs it queued).
+that started it, so concurrent acts never share a file), `done/<key>.json`
+(the done marks; a request's names its channel, ts and the PRs it queued) and
+`backlog.json`. The cursor moves past every hit a good pass reports, so an ask
+the loop could not take that tick (`concurrent`, a cap, a hold) would never be
+found again. `backlog.json` keeps every item found and not yet acted on, and
+discover offers it again each pass until its done mark appears. One carried
+longer than `backlog_days` (default `thread_days`) is dropped and named in
+`discover-warnings.json`.
