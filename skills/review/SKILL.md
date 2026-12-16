@@ -566,14 +566,19 @@ an APPROVE settles each standing objection by name. As with `check.mjs`,
 fix the files, never the verdict, to pass it; after two attempts finish
 anyway, and the failing gate is recorded.
 
-**Posting.** The follow-up is drafted, not posted. `post.mjs send` refuses a
-review at a head the operator already reviewed (it records the earlier
-review as the decision), and `stage` needs `check.mjs`'s review gates, which
-a follow-up has no ledger for; `post.mjs` is the only route to the PR, so
-`--post` with a follow-up stops here and says so. The operator posts the
-draft by hand, or answers in the threads. `followup.mjs still-waiting <dir>`
-(a loop's `done.awaiting.check`) reads it as handled once the operator posts
-a review at this head after the draft, the PR closes, or the head moves.
+**Posting.** The follow-up posts through `post.mjs` like a review, with the
+operator's go: `post.mjs <dir> stage`, then `send <head>`. It is always a
+COMMENT. A follow-up re-reads replies, not code, so it never approves or
+requests changes: an APPROVE verdict (every point settled) is posted as a
+comment and `stage` says so, and the approval stays the operator's to give by
+hand. `stage` holds a follow-up to `followup.mjs check`, not `check.mjs`, and
+refuses FULL REVIEW, a moved head, or no `post.md`. `send` lets it through
+over the operator's own review at this head (the one it follows up), and
+refuses it if the operator posted again since. A posted follow-up is
+recorded in its `state.json` at phase `posted`. `followup.mjs still-waiting
+<dir>` (a loop's `done.awaiting.check`) reads it as handled once it is
+posted, the operator posts a review at this head after the draft, the PR
+closes, or the head moves.
 
 **Hand-over.** The verdict; the points table; the author-resolved threads;
 the escalation when there is one; the draft; the check lines; and the path of

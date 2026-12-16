@@ -195,49 +195,98 @@ test('still-waiting: waits until you post at this head after the draft, the PR c
 // ------------------------------------------------- what post.mjs does with it
 
 const POLICY = '---\nprefix: ""\nown: stage\n---\n';
-/** A follow-up draft laid out the way post.mjs reads a run. */
-function postable(t, { body, verdict = 'APPROVE' }) {
+/** A finished follow-up directory, laid out as followup.mjs leaves it. */
+function postable(t, { body = 'Thanks octo-author: all answered.', verdict = 'COMMENT', sameHead = true } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-followup-p-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   fs.writeFileSync(path.join(root, 'review-policy.md'), POLICY);
-  const run = path.join(root, 'run');
+  const run = path.join(root, 'followup');
   fs.mkdirSync(path.join(run, 'work'), { recursive: true });
-  fs.mkdirSync(path.join(run, 'evidence', 'pr'), { recursive: true });
-  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ repo: 'owner/repo', pr: 123, head: HEAD, phase: 'rendered', verdict, mode: 'followup', viewer: 'me' }));
-  fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify({ state: { value: 'OPEN', open: true }, head: { then: HEAD, now: HEAD, moved: false }, verdict_cap: null, activity: [] }));
-  fs.writeFileSync(path.join(run, 'work', 'findings.json'), '[]');
+  fs.mkdirSync(path.join(run, 'evidence'), { recursive: true });
+  const doc = { ...build(response(), { generation: 'g1' }), same_head: sameHead };
+  fs.writeFileSync(path.join(run, 'evidence', 'followup.json'), JSON.stringify(doc));
+  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ schema: 'review.followup-state/1', mode: 'followup', repo: 'owner/repo', pr: 123, head: HEAD, viewer: 'me', since: SINCE, phase: 'rendered', verdict }));
   fs.writeFileSync(path.join(run, 'work', 'post.md'), body);
-  fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({
-    pr: { author: 'octo-author' },
-    reviews: { status: 'ok', items: [{ kind: 'review', author: 'octo-peer', state: 'CHANGES_REQUESTED', submitted_at: '2026-06-01T12:00:00Z', commit: HEAD }] },
-    threads: { status: 'ok', items: [] },
-  }));
   return { root, run };
 }
 
-test('post.mjs: a standing changes-requested from someone else still blocks a follow-up approve', (t) => {
-  const { root, run } = postable(t, { body: 'Thanks octo-author, all answered.' });
-  const r = stage(run, { root, runCheck: () => true });
-  assert.equal(r.ok, false);
-  assert.ok(r.reasons.some((x) => /octo-peer's changes-requested stands/.test(x)), r.reasons.join('\n'));
-  const settled = postable(t, { body: 'Thanks octo-author, all answered.\nSettles @octo-peer: the test landed' });
-  assert.equal(stage(settled.run, { root: settled.root, runCheck: () => true }).ok, true);
+/** A live PR for send: my review at SINCE, plus whatever `reviews` adds. */
+function liveGh(sent, { reviews = [], isDraft = false } = {}) {
+  return (args) => {
+    sent.push(args);
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state: 'OPEN', isDraft, headRefOid: HEAD, autoMergeRequest: null, statusCheckRollup: [], reviews: [{ author: { login: 'me' }, state: 'COMMENTED', submittedAt: SINCE, commit: { oid: HEAD } }, ...reviews] }), stderr: '' };
+    return { status: 0, stdout: JSON.stringify({ html_url: 'https://github.com/owner/repo/pull/123#pullrequestreview-9', state: 'COMMENTED' }), stderr: '' };
+  };
+}
+
+const staged = (t, o) => {
+  const p = postable(t, o);
+  const r = stage(p.run, { root: p.root, runCheck: () => true });
+  assert.equal(r.ok, true, r.ok ? '' : r.reasons.join('\n'));
+  fs.writeFileSync(path.join(p.run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
+  return { ...p, payload: r.payload };
+};
+
+test('post.mjs stage: a follow-up is a COMMENT; an APPROVE verdict is posted as one and says why', (t) => {
+  const c1 = staged(t, { verdict: 'COMMENT' });
+  assert.equal(c1.payload.event, 'COMMENT');
+  assert.equal(c1.payload.capped, null);
+  assert.deepEqual(c1.payload.comments, []);
+  assert.equal(c1.payload.since, SINCE);
+  const a = staged(t, { verdict: 'APPROVE' });
+  assert.equal(a.payload.event, 'COMMENT');
+  assert.match(a.payload.capped, /a follow-up never approves/);
 });
 
-test('post.mjs: send refuses a follow-up at a head you already reviewed, so a follow-up is drafted, not posted', (t) => {
-  const { root, run } = postable(t, { body: 'Thanks octo-author.', verdict: 'COMMENT' });
-  const staged = stage(run, { root, runCheck: () => true });
-  assert.equal(staged.ok, true, staged.ok ? '' : staged.reasons.join('\n'));
-  fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(staged.payload));
-  const sent = [];
-  const runGh = (args) => {
-    sent.push(args);
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state: 'OPEN', headRefOid: HEAD, autoMergeRequest: null, statusCheckRollup: [], reviews: [{ author: { login: 'me' }, state: 'COMMENTED', submittedAt: SINCE, commit: { oid: HEAD } }] }), stderr: '' };
-    return { status: 0, stdout: '{}', stderr: '' };
+test('post.mjs stage: a follow-up is refused when it escalates, the head moved, its gates fail or it has no body', (t) => {
+  const reasons = (o, runCheck = () => true) => {
+    const p = postable(t, o);
+    const r = stage(p.run, { root: p.root, runCheck });
+    assert.equal(r.ok, false);
+    return r.reasons.join('\n');
   };
-  const recorded = [];
-  const r = send(run, HEAD, { root, runGh, record: (...a) => recorded.push(a) });
+  assert.match(reasons({ verdict: 'FULL REVIEW' }), /escalates to a full review/);
+  assert.match(reasons({ sameHead: false }), /head moved since your review/);
+  assert.match(reasons({}, () => false), /followup\.mjs check fails/);
+  assert.match(reasons({ body: '' }), /no work\/post\.md/);
+});
+
+test('post.mjs stage: by default a follow-up is held to followup.mjs check, not a full run\'s check', (t) => {
+  const p = postable(t);
+  const r = stage(p.run, { root: p.root });
   assert.equal(r.ok, false);
-  assert.match(r.reasons[0], /you already posted COMMENTED at this head/);
+  assert.match(r.reasons.join('\n'), /followup\.mjs check fails/);
+  assert.ok(!r.reasons.some((x) => /freshness/.test(x)), r.reasons.join('\n'));
+});
+
+test('post.mjs send: posts a follow-up over your own earlier review at this head, as a COMMENT, and records it', (t) => {
+  const p = staged(t);
+  const sent = [];
+  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent) });
+  assert.equal(r.ok, true, r.ok ? '' : r.reasons.join('\n'));
+  const post = sent.find((a) => String(a[1]).endsWith('/reviews'));
+  assert.ok(post, 'the review was sent');
+  const s = JSON.parse(fs.readFileSync(path.join(p.run, 'state.json'), 'utf8'));
+  assert.equal(s.phase, 'posted');
+  assert.equal(s.posted.state, 'COMMENTED');
+  assert.equal(stillWaiting(p.run, { runGh: () => { throw new Error('not read'); } }).why, 'posted');
+});
+
+test('post.mjs send: a review of yours after the one followed up is a duplicate; nothing is sent', (t) => {
+  const p = staged(t);
+  const sent = [];
+  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent, { reviews: [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-06-04T00:00:00Z', commit: { oid: HEAD } }] }), record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons[0], /you already posted APPROVED at this head/);
   assert.ok(!sent.some((a) => String(a[1]).endsWith('/reviews')), 'nothing was sent');
+});
+
+test('post.mjs send: a follow-up payload edited into an approval is refused before GitHub is asked', (t) => {
+  const p = staged(t);
+  fs.writeFileSync(path.join(p.run, 'work', 'post.payload.json'), JSON.stringify({ ...p.payload, event: 'APPROVE', followup: false }));
+  const sent = [];
+  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent) });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join('\n'), /only as a COMMENT, not APPROVE/);
+  assert.equal(sent.length, 0);
 });

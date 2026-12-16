@@ -165,11 +165,11 @@ function staged(over = {}, autoMerge = () => false) {
 // tree, never the default one.
 const sendTo = (run, head, o = {}) => send(run, head, { root: rootOf.get(run) ?? path.join(os.tmpdir(), 'rv-post-no-tree'), ...o });
 const threadsReply = (nodes = [], hasNextPage = false) => JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
-const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+const fakeGh = ({ state = 'OPEN', isDraft = false, head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, isDraft, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
     if (args[0] === 'api' && args[1] === 'graphql') return graphql ?? { status: 0, stdout: threadsReply(threads), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
@@ -364,6 +364,16 @@ test('send: an approval with a check failing now that it did not weigh is refuse
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /a check is failing now that the staged approval did not weigh \(ci \/ e2e\); stage again/);
   assert.doesNotMatch(r.reasons.join(), /codeowners|slow/, 'a review gate and a running check do not count');
+});
+
+test('send: nothing approves a draft PR; a comment on one still posts', () => {
+  const gh = fakeGh({ isDraft: true });
+  const r = sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /the PR is a draft: nothing approves a draft/);
+  assert.ok(!gh.calls.some((c) => c.args[0] === 'api' && c.args[1] !== 'graphql'), 'nothing was sent');
+  const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: fakeGh({ isDraft: true }), record: () => {} });
+  assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
 });
 
 test('send: a failing check refuses an approval, never a comment; a weighed one does not refuse', () => {

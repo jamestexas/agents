@@ -497,9 +497,9 @@ turns that into light work:
   `act.cost_field` like any other act, counts in the day's spend. The budget projection (the median of recent
   act costs) is capped by `--max-budget-usd` as filled from the loop's own
   `vars`, not a lane's, so it errs high, never low, for a follow-up.
-- **Posting.** Nothing is posted by the act. The review skill's `post.mjs`
-  refuses a second review at a head you already reviewed, so the draft
-  waits on you, as `done.awaiting` reports it.
+- **Posting.** Nothing is posted by the act. The draft waits on you, as
+  `done.awaiting` reports it, and posts through the review skill's
+  `post.mjs` when you say so: always as a COMMENT, never an approval.
 
 ```json
 "discover": ["node", "{machinery}/loops/github-prs.mjs", "--query", "is:open is:pr reviewed-by:@me archived:false", "--followup"],
