@@ -24,7 +24,7 @@ const PATCH = [
 ].join('\n');
 const POLICY = '---\nprefix: "[bot] "\ndiscuss_only: [quiet*, other]\nown: stage\n---\n\n# prose for the model\n';
 
-function runDir({ state = {}, fresh = {}, findings = [], body = 'TL;DR: fine.', author = 'someone', policy = POLICY } = {}) {
+function runDir({ state = {}, fresh = {}, findings = [], body = 'TL;DR: fine.', author = 'someone', policy = POLICY, context = {}, recheck = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-post-'));
   const run = path.join(base, 'run');
   fs.cpSync(path.join(here, 'fixtures', 'good'), run, { recursive: true });
@@ -35,7 +35,11 @@ function runDir({ state = {}, fresh = {}, findings = [], body = 'TL;DR: fine.', 
   fs.mkdirSync(path.join(run, 'evidence', 'git'), { recursive: true });
   fs.writeFileSync(path.join(run, 'evidence', 'git', 'diff.patch'), PATCH);
   fs.mkdirSync(path.join(run, 'evidence', 'pr'), { recursive: true });
-  fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, threads: { status: 'ok', items: [] } }));
+  fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, reviews: { status: 'empty', items: [] }, threads: { status: 'ok', items: [] }, ...context }));
+  if (recheck) {
+    fs.mkdirSync(path.join(run, 'recheck', 'evidence', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(run, 'recheck', 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, reviews: { status: 'empty', items: [] }, threads: { status: 'ok', items: [] }, ...recheck }));
+  }
   const root = path.join(base, 'hud');
   fs.mkdirSync(root);
   if (policy !== null) fs.writeFileSync(path.join(root, 'review-policy.md'), policy);
@@ -160,11 +164,13 @@ function staged(over = {}, autoMerge = () => false) {
 // send reads the policy from the tree it is given: the run's own synthetic
 // tree, never the default one.
 const sendTo = (run, head, o = {}) => send(run, head, { root: rootOf.get(run) ?? path.join(os.tmpdir(), 'rv-post-no-tree'), ...o });
-const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+const threadsReply = (nodes = [], hasNextPage = false) => JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
+const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
     if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
+    if (args[0] === 'api' && args[1] === 'graphql') return graphql ?? { status: 0, stdout: threadsReply(threads), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
   fn.calls = calls;
@@ -177,7 +183,7 @@ test('send: posts the staged payload at the named head and records it', () => {
   const recorded = [];
   const r = sendTo(run, HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
-  const post = gh.calls.find((c) => c.args[0] === 'api');
+  const post = gh.calls.find((c) => c.args[0] === 'api' && c.args[1] !== 'graphql');
   assert.deepEqual(post.args.slice(0, 2), ['api', 'repos/owner/repo/pulls/1/reviews']);
   const review = JSON.parse(post.input);
   assert.equal(review.commit_id, HEAD);
@@ -203,7 +209,7 @@ test('send: a review the operator already posted by hand at this head is recorde
   const r = sendTo(staged(), HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /you already posted APPROVED at this head: https:\/\/github.com\/owner\/repo\/pull\/1; recorded/);
-  assert.equal(gh.calls.filter((c) => c.args[0] === 'api').length, 0, 'nothing is posted');
+  assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
   assert.deepEqual(recorded[0].slice(1), ['https://github.com/owner/repo/pull/1', 'APPROVED']);
 });
 
@@ -376,4 +382,124 @@ test('send: a person who reviewed since the run read the PR, unnamed in the stag
   assert.match(r.reasons.join(), /peer reviewed since the review, and the staged body does not name them/);
   const named = staged({ fresh: { since: '2026-01-01T00:00:00Z' }, body: 'TL;DR: fine. peer approved too.' });
   assert.equal(sendTo(named, HEAD, { runGh: fakeGh({ reviews }), record: () => {} }).ok, true);
+});
+
+// ---- another reviewer's standing objection: an approval names it or waits
+
+const cr = (over = {}) => ({ kind: 'review', author: 'octo-reviewer', is_bot: false, state: 'CHANGES_REQUESTED', at: '2026-01-01T00:00:00Z', commit: 'older1', url: 'https://example.test/rv/1', body: 'please add the nil check', ...over });
+const thread = (over = {}, first = {}) => ({ path: 'svc/a.go', line: 11, state: 'unresolved', resolved: false, outdated: false, comments: [{ author: 'octo-reviewer', is_bot: false, at: '2026-01-01T00:00:00Z', url: 'https://example.test/t/1', body: 'why?', ...first }], ...over });
+const reviewsOf = (...items) => ({ reviews: { status: 'ok', items } });
+
+test('stage: an APPROVE over another reviewer\'s changes-requested (older head) is refused; a Settles line passes', () => {
+  const refused = stage(runDir({ context: reviewsOf(cr()) }).run, { root: runDir().root, runCheck: ok });
+  assert.equal(refused.ok, false);
+  assert.match(refused.reasons.join('\n'), /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`, or post COMMENT\/REQUEST_CHANGES/);
+  const { run, root } = runDir({ context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.' });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.deepEqual(r.payload.objections, [{ login: 'octo-reviewer', kind: 'changes_requested', url: 'https://example.test/rv/1' }]);
+});
+
+test('stage: a login merely mentioned, or a longer login that starts the same, does not settle', () => {
+  for (const body of ['TL;DR: fine. octo-reviewer asked for a nil check.', 'TL;DR: fine.\nSettles @octo-reviewer-two: other.', 'TL;DR: fine.\nSettles @octo-reviewer:', 'TL;DR: fine. Settles @octo-reviewer: mid-line.']) {
+    const { run, root } = runDir({ context: reviewsOf(cr()), body });
+    assert.equal(stage(run, { root, runCheck: ok }).ok, false, body);
+  }
+  const { run, root } = runDir({ context: reviewsOf(cr()), body: 'TL;DR: fine.\n- settles @Octo-Reviewer : fixed in abc.' });
+  assert.equal(stage(run, { root, runCheck: ok }).ok, true, 'a bullet, any case, spaces before the colon');
+});
+
+test('stage: a later APPROVED or DISMISSED clears it; a later COMMENTED does not; bots and the author never count', () => {
+  const pass = (items, author = 'someone') => {
+    const { run, root } = runDir({ context: reviewsOf(...items), author });
+    return stage(run, { root, runCheck: ok });
+  };
+  assert.equal(pass([cr(), cr({ state: 'APPROVED', at: '2026-01-02T00:00:00Z' })]).ok, true);
+  assert.equal(pass([cr({ state: 'DISMISSED' })]).ok, true, 'GitHub shows a dismissed changes-requested as DISMISSED');
+  assert.equal(pass([cr(), cr({ state: 'COMMENTED', at: '2026-01-02T00:00:00Z' })]).ok, false, 'COMMENTED takes no position');
+  assert.equal(pass([cr({ author: 'scanner[bot]' }), cr({ author: 'linter', is_bot: true })]).ok, true);
+  assert.equal(pass([cr({ author: 'someone' })], 'someone').ok, true, 'the PR author');
+  assert.equal(pass([cr({ author: 'me' })]).ok, true, 'the operator\'s own earlier changes-requested');
+  assert.equal(pass([{ ...cr(), kind: 'comment', state: null }]).ok, true, 'a PR comment is not a review');
+});
+
+test('stage: an unresolved thread another person started is an objection; resolved or outdated is not', () => {
+  const run1 = runDir({ context: { threads: { status: 'ok', items: [thread(), thread({}, { url: 'https://example.test/t/2' })] } } });
+  const r = stage(run1.run, { root: run1.root, runCheck: ok });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join('\n'), /octo-reviewer's 2 open thread\(s\) stand; settle it/);
+  for (const t of [thread({ state: 'resolved', resolved: true }), thread({ outdated: true }), thread({}, { author: 'someone' }), thread({}, { author: 'scanner[bot]' })]) {
+    const { run, root } = runDir({ context: { threads: { status: 'ok', items: [t] } } });
+    assert.equal(stage(run, { root, runCheck: ok }).ok, true, JSON.stringify(t));
+  }
+  const both = runDir({ context: { ...reviewsOf(cr()), threads: { status: 'ok', items: [thread()] } } });
+  assert.match(stage(both.run, { root: both.root, runCheck: ok }).reasons.join('\n'), /octo-reviewer's changes-requested and 1 open thread\(s\) stand/);
+});
+
+test('stage: the recheck\'s context is the newer read and wins', () => {
+  const { run, root } = runDir({ recheck: reviewsOf(cr()) });
+  assert.match(stage(run, { root, runCheck: ok }).reasons.join('\n'), /octo-reviewer's changes-requested stands/);
+  const cleared = runDir({ context: reviewsOf(cr()), recheck: reviewsOf(cr(), cr({ state: 'APPROVED', at: '2026-01-03T00:00:00Z' })) });
+  assert.equal(stage(cleared.run, { root: cleared.root, runCheck: ok }).ok, true);
+});
+
+test('stage: threads that could not be read refuse an approval', () => {
+  const { run, root } = runDir({ context: { threads: { status: 'unavailable', items: [] } } });
+  assert.match(stage(run, { root, runCheck: ok }).reasons.join('\n'), /could not read review threads \(unavailable\); not approving blind/);
+});
+
+test('stage: COMMENT and REQUEST_CHANGES are never refused by the objection rule', () => {
+  for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
+    const { run, root } = runDir({ state: { verdict }, context: { ...reviewsOf(cr()), threads: { status: 'unavailable', items: [] } } });
+    const r = stage(run, { root, runCheck: ok });
+    assert.equal(r.ok, true, `${verdict}: ${JSON.stringify(r.reasons)}`);
+    assert.equal(r.payload.objections, null);
+  }
+});
+
+test('stage: a render that drops the Settles line gets it added back', () => {
+  const { run, root } = runDir({ policy: RENDER, context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: fixed in abc1234.' });
+  const p = stage(run, { root, runCheck: ok, runRender: () => ({ status: 0, stdout: 'Themed.' }) }).payload;
+  assert.match(p.body, /^\[bot\] Themed\.\n\nSettles @octo-reviewer: fixed in abc1234\.$/);
+  assert.equal(p.render.restored, 1);
+});
+
+const liveCR = (over = {}) => ({ author: { login: 'octo-reviewer' }, state: 'CHANGES_REQUESTED', submittedAt: '2000-01-01T00:00:00Z', commit: { oid: 'older1' }, ...over });
+const liveThread = (over = {}) => ({ isResolved: false, isOutdated: false, path: 'svc/a.go', line: 11, comments: { nodes: [{ author: { login: 'octo-reviewer', __typename: 'User' }, url: 'https://example.test/t/1', createdAt: '2000-01-01T00:00:00Z' }] }, ...over });
+
+test('send: a changes-requested that landed after staging is refused, even with the login named loosely', () => {
+  const run = staged({ body: 'TL;DR: fine. octo-reviewer had asked about nil checks.' });
+  const later = new Date(Date.now() + 60_000).toISOString();
+  const gh = fakeGh({ reviews: [liveCR({ submittedAt: later })] });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join('\n'), /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`/);
+  assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
+});
+
+test('send: an older live changes-requested, unsettled, is refused; settled (behind the prefix) it posts', () => {
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
+  assert.match(r.reasons.join('\n'), /octo-reviewer's changes-requested stands/);
+  const settled = staged({ context: reviewsOf(cr()), body: 'Settles @octo-reviewer: fixed in abc1234.\n\nTL;DR: fine.' });
+  const ok2 = sendTo(settled, HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
+  assert.equal(ok2.ok, true, JSON.stringify(ok2.reasons));
+});
+
+test('send: an open live thread by another person refuses an approval; resolved or outdated does not', () => {
+  assert.match(sendTo(staged(), HEAD, { runGh: fakeGh({ threads: [liveThread()] }), record: () => {} }).reasons.join('\n'), /octo-reviewer's 1 open thread\(s\) stands/);
+  for (const t of [liveThread({ isResolved: true }), liveThread({ isOutdated: true })]) {
+    assert.equal(sendTo(staged(), HEAD, { runGh: fakeGh({ threads: [t] }), record: () => {} }).ok, true);
+  }
+});
+
+test('send: unreadable review threads refuse an APPROVE and leave a COMMENT alone', () => {
+  for (const graphql of [{ status: 1, stdout: '', stderr: 'HTTP 502' }, { status: 0, stdout: threadsReply([], true), stderr: '' }, { status: 0, stdout: '{}', stderr: '' }]) {
+    const r = sendTo(staged(), HEAD, { runGh: fakeGh({ graphql }), record: () => {} });
+    assert.equal(r.ok, false);
+    assert.match(r.reasons.join('\n'), /could not read review threads \(.+\); not approving blind/);
+  }
+  const gh = fakeGh({ graphql: { status: 1, stdout: '', stderr: 'HTTP 502' }, reviews: [liveCR()] });
+  const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
+  assert.equal(gh.calls.filter((c) => c.args[1] === 'graphql').length, 0, 'a COMMENT does not ask for threads');
 });

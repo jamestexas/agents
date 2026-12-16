@@ -280,6 +280,18 @@ if [ "$MODE" = pr ]; then
             cp "$OUTDIR/probes/core/pr-context.out" "$OUTDIR/pr/context.json"
         fi
     fi
+    # Other reviewers' standing objections (a latest changes-requested, an
+    # unresolved thread they started), from the context just written: its
+    # reviews and review threads come from the same paged GraphQL reads, and a
+    # pinned replay's context is already cut at the pinned head. Without a
+    # context the probe exits 127 and is UNAVAILABLE. post.mjs refuses an
+    # APPROVE that does not settle each one (scripts/objections.mjs).
+    # shellcheck disable=SC2016  # expands inside the probe's bash, by design
+    probe core objections --env "OBJECTIONS=$HERE/objections.mjs" --env "CONTEXT=$OUTDIR/pr/context.json" -- bash -c \
+        '[ -f "$CONTEXT" ] || { echo "no pr/context.json (core/pr-context did not run)" >&2; exit 127; }; node "$OBJECTIONS" evidence "$CONTEXT" "$1"' _ "$HEAD"
+    if [ "$(status_of core/objections)" = RAN ]; then
+        cp "$OUTDIR/probes/core/objections.out" "$OUTDIR/pr/objections.json"
+    fi
     if [ -n "$PIN" ]; then
         # pr-shas carries today's title and state; give it the pinned title,
         # or none, and drop the state (review decision, open/merged, draft),

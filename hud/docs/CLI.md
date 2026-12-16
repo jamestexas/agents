@@ -631,8 +631,11 @@ Add it to sessions you supervise. Whether `review_post` asks is your choice:
   them on every post, whether or not `review_preview` ran first: the PR is
   still open, its head is the one you name and has not moved, no person
   reviewed since the review without the body naming them, no check fails
-  that an approval did not weigh, and the posting policy, read again at
-  send, does not make the author discuss-only or the PR your own.
+  that an approval did not weigh, an approval names every other reviewer's
+  standing changes-requested or open thread with a `Settles @<login>: <why>`
+  line (threads it cannot read refuse the approval), and the posting policy,
+  read again at send, does not make the author discuss-only or the PR your
+  own.
 
 Either way, never give this server to an unattended loop's runs. A loop
 whose act passes `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`

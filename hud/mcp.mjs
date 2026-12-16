@@ -33,8 +33,11 @@
 // makes on every post, whether or not review_preview ran first: the PR is
 // still open at the head you name, the head has not moved, no person reviewed
 // since the review without the body naming them, no check fails that the
-// approval did not weigh, and the posting policy, read again at send, does
-// not make the author discuss-only or the PR your own.
+// approval did not weigh, an approval settles every other reviewer's
+// standing changes-requested or open thread by name (`Settles @<login>:
+// <why>` in the body; unreadable threads refuse it), and the posting policy,
+// read again at send, does not make the author discuss-only or the PR your
+// own. review_preview reports the same refusals, from post.mjs stage.
 //
 // A long-lived server keeps running the code it started with. Each call
 // compares the checkout (git HEAD, and the newest hud/*.mjs mtime) with what
@@ -241,7 +244,8 @@ function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.home
   if (name === 'review_post') {
     if (!SHA.test(args.head ?? '')) return { text: 'head must be the full 40-character sha review_preview showed', isError: true };
     // post.mjs send makes every check (open, head, policy, new reviews,
-    // failing checks) on its own, so this tool is safe without a preview.
+    // failing checks, other reviewers' standing objections) on its own, so
+    // this tool is safe without a preview.
     const sent = node('post.mjs', 'send', args.head);
     if (sent.status !== 0) return { text: sent.out, isError: true };
     // Close-out runs only after GitHub took the review. When it cannot run

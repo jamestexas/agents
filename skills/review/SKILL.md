@@ -221,6 +221,16 @@ rule file the PR edits or adds is copied to `evidence/rules/head/` and
 flagged (`changed_in_pr`, `at: "head-only"`), never in place of the base
 copy, so a change cannot relax the rules it is reviewed against.
 
+`core/objections` writes `evidence/pr/objections.json`: other people's
+standing objections to the PR, from `pr/context.json` (scripts/objections.mjs).
+One is a person's latest review that took a position (APPROVED,
+CHANGES_REQUESTED or DISMISSED; COMMENTED takes none) being
+CHANGES_REQUESTED, at any head, or an unresolved, non-outdated review thread
+they started. Bots and the PR's author are left out; the operator's own login
+is not (it is unknown at phase 1) and `post.mjs` drops it. `threads_known:
+false` means the thread query did not run, and an approval cannot be staged
+then. With no context the probe is UNAVAILABLE.
+
 `init --pending` goes first, so the run's HUD row appears at dispatch
 and stays visible while evidence runs (about a minute). It records the
 session that owns the run, which is how a reader tells a live run from a
@@ -930,7 +940,18 @@ policy's prose rules. A body for a COMMENT or REQUEST_CHANGES keeps the
 summary's "mostly good, but" shape: what held, then each thing that blocks
 approval with who raised it and the route to approval. An open blocker raised
 in someone else's thread is named there with its link and not repeated as an
-inline comment. To word a finding's inline comment yourself, put it in
+inline comment.
+
+An APPROVE goes over another reviewer's standing objection only by name.
+Read `evidence/pr/objections.json` (and, after a recheck,
+`<run>/recheck/evidence/pr/objections.json`, the newer read), skip the
+operator's own login, and give each other login listed one line of its own
+in `post.md`: `Settles @<login>: <why it no longer blocks>` (the commit that
+fixed it, the answer in its thread). That line is posted publicly and the
+`@` mentions them, so word it for them. If an objection is not settled,
+the verdict is not APPROVE: post COMMENT or REQUEST_CHANGES and name it as
+an open blocker. `stage` and `send` refuse an approval that leaves a login
+unsettled; naming them elsewhere in the body does not count. To word a finding's inline comment yourself, put it in
 `<run>/work/post.comments.json` keyed by the finding's title; otherwise its
 tag, title and blast are used.
 
@@ -946,7 +967,11 @@ node $SKILL/scripts/post.mjs <run> send <head>    # posts it, records it
 `--fast` look, was already posted, fails `check.mjs`, has no
 `work/freshness.json` or one that says the PR closed or the head moved, has
 no policy file, the author is discuss-only in it, or a person reviewed or
-opened a thread since the snapshot and the body does not name them. It caps APPROVE at
+opened a thread since the snapshot and the body does not name them, or the
+verdict is APPROVE and another person's standing objection (a latest
+changes-requested at any head, or an open thread they started; read from the
+recheck's context when there is one) has no `Settles @<login>: <why>` line in
+the body, one refusal per login, or the review threads could not be read. It caps APPROVE at
 COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
 while auto-merge is on or unknown), prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
@@ -963,7 +988,11 @@ weigh it), and records the URL with `state.mjs <run> posted`. It also asks
 again what `stage` asked, against the policy as it is now and the live PR:
 no policy, a discuss-only author, the operator's own PR, a person who
 reviewed since the snapshot and whom the staged body does not name, and, for
-an approval, a check failing now that the payload did not weigh. So a
+an approval, a check failing now that the payload did not weigh, and
+another person's standing objection on the live PR (reviews from `gh pr
+view`, threads from GraphQL) that the staged body does not settle, which
+catches a changes-requested that landed after staging; threads it cannot
+read refuse an approval, never a COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).

@@ -164,6 +164,7 @@ function fakeGhPath(t, live) {
 const fs = require("fs");
 fs.appendFileSync(${JSON.stringify(log)}, process.argv.slice(2).join(" ") + "\\n");
 if (process.argv[2] === "pr") { process.stdout.write(${JSON.stringify(JSON.stringify({ state: "OPEN", headRefOid: SHA, autoMergeRequest: null, reviews: [], statusCheckRollup: [], ...live }))}); process.exit(0); }
+if (process.argv[2] === "api" && process.argv[3] === "graphql") { process.stdout.write(${JSON.stringify(JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage: false }, nodes: live.threads ?? [] } } } } }))}); process.exit(0); }
 process.stdout.write(JSON.stringify({ html_url: "https://example.test/r/1", state: "APPROVED" }));
 `, { mode: 0o755 });
   const path0 = process.env.PATH;
@@ -172,7 +173,7 @@ process.stdout.write(JSON.stringify({ html_url: "https://example.test/r/1", stat
   return () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").trim().split("\n") : []);
 }
 
-const posts = (calls) => calls().filter((l) => l.startsWith("api ")).length;
+const posts = (calls) => calls().filter((l) => l.startsWith("api ") && !l.startsWith("api graphql")).length;
 
 test("review_post alone refuses a discuss-only author (policy changed since staging)", (t) => {
   const calls = fakeGhPath(t, {});
@@ -213,4 +214,36 @@ test("review_post alone posts when every check holds", (t) => {
   assert.equal(r.isError, false, r.text);
   assert.match(r.text, /posted APPROVED: https:\/\/example\.test\/r\/1/);
   assert.equal(posts(calls), 1);
+});
+
+test("review_post alone refuses an approval over another reviewer's changes-requested it does not settle", (t) => {
+  const calls = fakeGhPath(t, { reviews: [{ author: { login: "octo-reviewer" }, submittedAt: "2000-01-01T00:00:00Z", state: "CHANGES_REQUESTED", commit: { oid: "old" } }] });
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, { root: postFixture(), listStores: () => [] });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`/);
+  assert.equal(posts(calls), 0);
+});
+
+// review_preview through the real post.mjs stage: the recheck, freshness and
+// postable are stubbed, stage runs as it would.
+test("review_preview surfaces stage's refusal of an approval over an unsettled objection", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const root = postFixture();
+  const run = path.join(root, "projects/p/prs/PR-7/raw");
+  fs.rmSync(path.join(run, "work/post.payload.json"));
+  fs.writeFileSync(path.join(run, "work/post.md"), "TL;DR: fine. octo-reviewer asked for a nil check.");
+  fs.writeFileSync(path.join(run, "work/freshness.json"), JSON.stringify({ state: { value: "OPEN", open: true }, head: { then: SHA, now: SHA, moved: false }, verdict_cap: null }));
+  fs.writeFileSync(path.join(run, "evidence/pr/context.json"), JSON.stringify({
+    pr: { author: "someone" },
+    reviews: { status: "ok", items: [{ kind: "review", author: "octo-reviewer", is_bot: false, state: "CHANGES_REQUESTED", at: "2026-01-01T00:00:00Z", commit: "old" }] },
+    threads: { status: "ok", items: [] },
+  }));
+  const exec = (cmd, args, opts) => {
+    if (path.basename(args[0] ?? "") !== "post.mjs") return { status: 0, out: `${path.basename(args[0] ?? cmd)} stubbed` };
+    const r = spawnSync(cmd, args, { encoding: "utf8", env: opts?.env });
+    return { status: r.status, out: `${r.stdout ?? ""}${r.stderr ?? ""}`.trim() };
+  };
+  const r = call("review_preview", { pr: "o/r#7" }, { root, run: exec });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /refused: octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`, or post COMMENT\/REQUEST_CHANGES/);
 });

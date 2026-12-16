@@ -24,7 +24,17 @@
 //   - work/post.md is missing or empty;
 //   - a person (not a bot) reviewed or opened a thread since the run read the
 //     PR, and work/post.md does not name them: the operator okayed the review
-//     they saw, so what came in after goes back to them and into the body.
+//     they saw, so what came in after goes back to them and into the body;
+//   - the verdict is APPROVE and another person (not the operator, not the
+//     author, not a bot) holds a standing objection that work/post.md does
+//     not settle: their latest review that took a position is
+//     CHANGES_REQUESTED (at any head; COMMENTED does not clear it), or a
+//     thread they started is unresolved and not outdated. A line
+//     `Settles @<login>: <why>` settles every objection of that login; one
+//     refusal per login otherwise. Read from the recheck's PR context when
+//     there is one, else the run's; unreadable threads refuse the approval
+//     too. Skipped when a failed check caps the approval at COMMENT anyway.
+//     See scripts/objections.mjs.
 // The event is the run's verdict, capped at COMMENT when freshness saw a
 // failed check, unless the policy says `failed_checks: cap_if_automerge` and
 // auto-merge is off on the PR: then nothing merges on the approval alone, the
@@ -45,7 +55,12 @@
 // or the operator's own PR under `own: stage`; a person who reviewed since the
 // run read the PR and whom the staged body does not name; and, for an
 // approval, a check failing now that the payload did not weigh (stage would
-// cap it, or name it with auto-merge off). Whoever calls send without
+// cap it, or name it with auto-merge off), and another person's standing
+// objection on the live PR (its reviews, and its review threads over GraphQL)
+// that the staged body does not settle with a `Settles @<login>:` line, so a
+// changes-requested that landed after staging is caught however loosely the
+// body names them. Threads that cannot be read refuse an approval, never a
+// COMMENT or REQUEST_CHANGES. Whoever calls send without
 // previewing first is held to every check a preview would have made.
 //
 // The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
@@ -80,6 +95,7 @@ import { classifyChecks, REVIEW_GATED } from './freshness.mjs';
 import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
+import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, settleLines, standingObjections, THREADS_QUERY } from './objections.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
@@ -178,6 +194,24 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
 
   const verdict = EVENTS[s.verdict];
   if (!verdict && s.verdict !== 'PRELIMINARY') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
+
+  // Another reviewer's standing objection: an approval goes over it only when
+  // the body names it and says why it is settled. The recheck's context is
+  // the newer read of the PR when there is one. A cap that will turn this
+  // approval into a COMMENT whatever happens makes the question moot.
+  const surelyCapped = fresh?.verdict_cap === 'COMMENT' && policy?.failed_checks === 'cap';
+  let objections = null;
+  if (verdict === 'APPROVE' && !surelyCapped) {
+    const recheckContext = readJSON(path.join(run, 'recheck', 'evidence', 'pr', 'context.json'));
+    const ctx = recheckContext ?? context;
+    if (!ctx) reasons.push('no PR context to check other reviewers\' objections against; not approving blind');
+    else {
+      const c = fromContext(ctx);
+      if (!c.threadsKnown) reasons.push(`could not read review threads (${ctx.threads?.status ?? 'missing'}); not approving blind`);
+      objections = standingObjections({ reviews: c.reviews, threads: c.threads, viewer: s.viewer ?? null, author: c.author ?? author, head: s.head ?? null });
+      if (body) reasons.push(...refusals(settledIn(body, objections).unsettled));
+    }
+  }
   if (reasons.length) return { ok: false, reasons };
 
   const failing = Array.isArray(fresh.checks?.failing) ? fresh.checks.failing : [];
@@ -216,8 +250,11 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       // What the render dropped that the post must still say goes back in.
       const dropped = posted.filter((f) => offDiff.some((l) => l.includes(f.title)) && !out.includes(f.title)).map((f) => offDiff.find((l) => l.includes(f.title)));
       const unnamedNow = overFailing ? failing.filter((c) => !out.includes(c)) : [];
-      finalBody = [out, ...(dropped.length ? ['', ...dropped] : []), ...(unnamedNow.length ? ['', checksSentence] : [])].join('\n');
-      render = { command: policy.render, status: 'rendered', restored: dropped.length + (unnamedNow.length ? 1 : 0) };
+      // A settle line the approval stands on, if the render lost it.
+      const settles = event === 'APPROVE' && objections?.length ? settleLines(body, [...new Set(objections.map((o) => o.login))]) : [];
+      const lostSettles = settles.filter((l) => !settledIn(out, [{ login: l.match(/Settles\s+@([\w-]+)/i)?.[1] ?? '' }]).settled.length);
+      finalBody = [out, ...(dropped.length ? ['', ...dropped] : []), ...(unnamedNow.length ? ['', checksSentence] : []), ...(lostSettles.length ? ['', ...lostSettles] : [])].join('\n');
+      render = { command: policy.render, status: 'rendered', restored: dropped.length + (unnamedNow.length ? 1 : 0) + lostSettles.length };
     } else {
       render = { command: policy.render, status: `fell back to the plain body: ${r.timedOut ? 'timed out' : r.status !== 0 ? `exit ${r.status}` : 'empty output'}` };
     }
@@ -232,6 +269,8 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       render,
       auto_merge: auto ?? null,
       new_activity: newActivity,
+      // Other reviewers' objections this approval settles by name (null: not an approval).
+      objections: objections ? objections.map((o) => ({ login: o.login, kind: o.kind, url: o.url ?? null })) : null,
       // When the run read the PR: send weighs reviews after it the same way.
       since: fresh.since ?? null,
       staged_at: new Date().toISOString(),
@@ -326,6 +365,21 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   if (payload.since) {
     const unnamed = new Set(humans.filter((r) => r.submittedAt > payload.since && !late.has(r.author.login) && !String(payload.body ?? '').includes(r.author.login)).map((r) => r.author.login));
     for (const who of unnamed) reasons.push(`${who} reviewed since the review, and the staged body does not name them; stage again and weigh it`);
+  }
+  // Another reviewer's standing objection, read from the live PR: a
+  // changes-requested that landed after staging, or one the body names only
+  // loosely, is caught here by the same rule stage applies. Threads come from
+  // GraphQL (gh pr view has no resolved state); unreadable, no approval.
+  if (payload.event === 'APPROVE') {
+    const t = runGh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, '-F', `o=${payload.repo.split('/')[0]}`, '-F', `r=${payload.repo.split('/')[1]}`, '-F', `n=${payload.pr}`]);
+    const threads = t.status === 0 ? fromLiveThreads(readJSONText(t.stdout)) : { error: t.stderr.trim().split('\n').pop() || 'gh failed' };
+    if (threads.error) reasons.push(`could not read review threads (${threads.error}); not approving blind`);
+    else {
+      const objections = standingObjections({ reviews: fromLiveReviews(now.reviews), threads: threads.threads, viewer, author, head: payload.head });
+      const prefix = policy?.prefix ?? '';
+      const body = String(payload.body ?? '');
+      reasons.push(...refusals(settledIn(prefix && body.startsWith(prefix) ? body.slice(prefix.length) : body, objections).unsettled));
+    }
   }
   if (reasons.length) return { ok: false, reasons };
   const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };

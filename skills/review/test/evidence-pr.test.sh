@@ -81,6 +81,10 @@ bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --core-only --out "$run1/reche
 [ ! -d "$wt1" ] || { echo "a --core-only recheck must not check the PR out again"; exit 1; }
 jq -e '.worktree == ""' "$run1/recheck/evidence/target.json" >/dev/null || { echo "recheck target.json must name no worktree"; exit 1; }
 [ "$(st "$run1/recheck" core/merge-base)" = RAN ] || { echo "recheck must still compute git facts"; exit 1; }
+# the fake gh answers no pr-context query, so there is no context to read
+# objections from: recorded UNAVAILABLE, not absent, and no objections.json
+[ "$(st "$run1/recheck" core/objections)" = UNAVAILABLE ] || { echo "objections without a context: $(st "$run1/recheck" core/objections)"; exit 1; }
+[ ! -f "$run1/recheck/evidence/pr/objections.json" ] || { echo "no objections.json without a context"; exit 1; }
 
 # 3. a recheck dir left by an older run (one that did check out) is cleaned too
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run1b" 2>/dev/null
