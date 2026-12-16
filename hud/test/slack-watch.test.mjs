@@ -50,6 +50,11 @@ test("refsIn finds owner/repo#N and pull URLs, once each", () => {
   assert.deepEqual(refsIn("see <https://github.com/o/r/pull/7|o/r#7> and o/s#3 and https://github.com/o/r/pull/7"), ["o/r#7", "o/s#3"]);
 });
 
+test("refsIn finds a pull URL glued to an emoji code before it, with or without a label", () => {
+  assert.deepEqual(refsIn(":pr:<https://github.com/o/r/pull/12> : please take a look"), ["o/r#12"]);
+  assert.deepEqual(refsIn(":pr:<https://github.com/o/r/pull/12|o/r#12>: please"), ["o/r#12"]);
+});
+
 test("toItems: a top-level post with a PR is a request, a PR already watched included (act adds it as a source); a thread reply or your own post is not", () => {
   const threads = [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }];
   const hits = [
@@ -351,6 +356,17 @@ test("detectorArgv: a search is bounded by the after parameter, read oldest firs
   assert.match(prompt, /sort_dir asc/);
   assert.match(prompt, /next page/i);
   assert.match(prompt, /"since":"1765300000.000100"/);
+});
+
+test("detectorArgv: history on a channel search also reads those channels for pull links the search missed; off, or without channels, it does not", () => {
+  const withHistory = { ...CONFIG, searches: [{ ...CONFIG.searches[0], history: true }, { ...CONFIG.searches[1], history: true }] };
+  const prompt = detectorArgv(withHistory, {}, []).at(-1);
+  assert.match(prompt, /"id":"requests"[^}]*"history":true/);
+  assert.doesNotMatch(prompt, /"id":"dms"[^}]*"history"/, "a DM search names no channels to read");
+  assert.match(prompt, /slack_read_channel on each channel in its `in`/);
+  assert.match(prompt, /whether or not the search returned it/);
+  assert.match(prompt, /Report a message once/);
+  assert.doesNotMatch(detectorArgv(CONFIG, {}, []).at(-1), /"history":true/);
 });
 
 test("detectorArgv: a source with no cursor starts a bounded lookback ago, not at the beginning of time", () => {

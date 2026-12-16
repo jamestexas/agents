@@ -189,6 +189,8 @@ item not dispatched:
 | `held: budget reached: $X/$Y, …` | the act would take the day past `caps.usd_per_day`; it resumes tomorrow, or with `hud loop request <name> <ref> --over-budget` |
 | `skipped by triage: …` | `act.triage` decided this generation needs no act, with its why; a new generation is triaged again |
 | `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
+| `<login> approved at this head; still waiting on you` | the pull-request command, an item nobody asked for: another person approved the current head while a review request to you stands. An ask (Slack or `hud loop request`) is not held for this; it is dispatched with `[asked: <login>'s approval at this head does not hold an ask]` |
+| `<login> requested changes at this head; …` | the pull-request command, an asked-for item: another person blocked the current head. A push re-arms the ask, or request again with `--despite-changes-requested` |
 | `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a re-request or a thread of yours resolved by someone else makes it a follow-up item instead |
 | anything else | discover's own `skip` reason |
 
@@ -676,21 +678,23 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   wants your call, often a quick approval, not another full review. A
   requested item (the loop runs its `request` command with
   `HUD_LOOP_REQUEST=1`, or pass `--requested`) is never skipped for this,
-  and whether it is held depends on who asked (`HUD_LOOP_REQUEST_SOURCE`, or
-  `--request-source slack|hand`):
-  - **asked in Slack**: when another person (not the author, not a bot, not
-    you) approved or requested changes at the current head, it is held,
-    `<login> approved this head; waiting on new commits or your call`, kind
-    `you` (or `team` when it waits on a `--team` of yours). The source is
-    still recorded. The hold is on the head, so a push re-arms the standing
-    request.
-  - **asked by hand**: it goes past another person's approval. Over another
-    person's changes-requested at the current head it is held, unless the
+  the rules are the same whoever asked (`HUD_LOOP_REQUEST_SOURCE`, or
+  `--request-source slack|hand`, is recorded, not weighed):
+  - **another person approved at the current head**: the ask goes past it.
+    The item is dispatched with the attention
+    `asked: <login>'s approval at this head does not hold an ask`, shown in
+    `hud loop status` and on its `--dry-run` line, and the review names the
+    approval so the post weighs it.
+  - **another person requested changes at the current head**: held,
+    `<login> requested changes at this head; …`, kind `you`, unless the
     request said `--despite-changes-requested`
-    (`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`).
-  - A changes-requested at an older head holds neither: the review checks
+    (`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`). The hold is on the head, so a
+    push re-arms the standing request.
+  - A changes-requested at an older head does not hold: the review checks
     whether it was addressed (and the post step refuses an approval over a
     standing changes-requested).
+  - An ask still waits on running checks, the caps, the budget and a draft,
+    and is skipped when your own review is at the current head.
 
   Each item also carries **additions**, **deletions**, **changed_lines**, a
   600-character **body_excerpt** and a **reviews_summary**, for a loop's
@@ -826,9 +830,17 @@ and the config:
 ```json
 "searches": [
   { "id": "dms", "keywords": ["github.com/", "/pull/"], "channel_types": "im,mpim" },
-  { "id": "team-asks", "channels": ["<channel id>"], "from": "vip", "keywords": ["github.com/", "/pull/"] }
+  { "id": "team-asks", "channels": ["<channel id>"], "from": "vip", "keywords": ["github.com/", "/pull/"], "history": true }
 ]
 ```
+
+`"history": true` on a search with `in` or `channels` also reads those
+channels' history since the cursor and counts every top-level message
+naming a pull URL as a hit for that search, whether or not search returned
+it. Slack search can miss a link glued to the text before it, like
+`:emoji:<https://github.com/o/r/pull/12>`; the read is the backstop. It costs
+one channel read per channel per pass, so turn it on for the channels where
+asks come in, not for DMs.
 
 Refs come from each ask's message as read, in the order written: pull URLs
 (Slack's `<url|label>` markup included), bare `owner/repo#N`, and in a

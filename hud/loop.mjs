@@ -2498,7 +2498,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       const p = await tick(root, need(), { dryRun: flags.has("--dry-run") });
       const w = (s) => process.stdout.write(s + "\n");
       w(`${flags.has("--dry-run") ? "would dispatch" : "dispatched"} ${p.dispatch.length}${p.open ? "" : " (outside hours)"}:`);
-      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.oldest ? "  [oldest slot]" : ""}${d.mode ? `  [${d.mode}]` : ""}${d.item.title ? `  ${d.item.title}` : ""}`);
+      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.oldest ? "  [oldest slot]" : ""}${d.mode ? `  [${d.mode}]` : ""}${d.item.title ? `  ${d.item.title}` : ""}${d.item.attention ? `  [${d.item.attention}]` : ""}`);
       for (const n of p.notices) w(n.kind === "budget" ? `  budget: ${n.text}` : `  attention ${n.id}: ${n.text}`);
       w(`waiting ${p.skipped.length}:`);
       for (const s of p.skipped) w(`  ${s.lane.padEnd(14)} ${s.id}  — ${s.reason}`);

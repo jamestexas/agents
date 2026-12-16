@@ -42,14 +42,13 @@
 // With --requested, or HUD_LOOP_REQUEST=1 in the environment (the loop sets
 // it when it runs its `request` command), the item was asked for:
 // --skip-reviewed-at-head does not apply to it, and the --ci hold still does.
-// Whether another person's review at the head holds it depends on who asked
-// (--request-source, or HUD_LOOP_REQUEST_SOURCE, which the loop sets):
-//   slack  someone asked in Slack: another person's approval or
-//          changes-requested at this head holds it, waiting on new commits
-//          or your call; a push re-arms the request
-//   hand   you asked: it goes past an approval, and past another person's
-//          changes-requested at this head only with
-//          --despite-changes-requested (HUD_LOOP_DESPITE_CHANGES_REQUESTED=1)
+// Another person's approval at the head never holds it, whoever asked: an
+// ask usually comes because of that approval ("I have one, I need yours").
+// It is noted in `attention`. Another person's changes-requested at the head
+// holds it, waiting on new commits (a push re-arms the request), unless
+// --despite-changes-requested (HUD_LOOP_DESPITE_CHANGES_REQUESTED=1).
+// --request-source (HUD_LOOP_REQUEST_SOURCE, which the loop sets) says who
+// asked, slack or hand; holds treat both the same.
 // A changes-requested at an older head holds nothing: the review checks
 // whether it was addressed.
 //
@@ -386,19 +385,20 @@ export function toItem(pr, me, weight, opts) {
       // A follow-up reads replies to your own review: another person's
       // review at this head is one of the things it weighs, not a reason to
       // hold it. The --ci hold still applies to both.
-    } else if (opts.requested && opts.requestSource === "slack" && (crAtHead || approvedAtHead)) {
-      // A Slack ask is someone else asking, not the operator deciding: a
-      // person who already approved or blocked this head has answered it.
-      // Held on this head, so a push re-arms the standing request.
-      const r = crAtHead ?? approvedAtHead;
-      const kind = waiting && !waiting.login ? "team" : "you";
-      holdOn(r, `${r.author.login} ${r.state === "APPROVED" ? "approved this head" : "requested changes at this head"}; waiting on new commits or your call`, kind, kind === "team" ? waiting.combinedSlug : "you");
     } else if (opts.requested && crAtHead && !opts.despiteChangesRequested) {
-      // A hand request forces past an approval, but not past another
-      // person's block at this head unless the operator says so.
+      // An ask, from Slack or by hand, goes past an approval but not past
+      // another person's block at this head unless the operator says so.
+      // Held on this head, so a push re-arms the standing request.
       holdOn(crAtHead, `${crAtHead.author.login} requested changes at this head; waiting on new commits, or request again with --despite-changes-requested`, "you", "you");
     } else if (opts.requested) {
-      // The operator asked: reviewed by someone else at this head is noted, never held or skipped.
+      // Asked for: another person's approval at this head is noted, never
+      // held or skipped. An ask usually comes because of that approval ("I
+      // have one, I need yours"), so holding on it would hold every such ask.
+      // The review names the approval, so the post weighs it.
+      if (approvedAtHead) {
+        const note = `asked: ${approvedAtHead.author.login}'s approval at this head does not hold an ask`;
+        item.attention = item.attention ? `${item.attention}; ${note}` : note;
+      }
     } else if (by && waiting) {
       // Someone else reviewed this head and it still waits on you: a person's
       // call (often a quick approval), not another full review.

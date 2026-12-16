@@ -297,22 +297,20 @@ test("requestEnv says where a request came from and what it waived, one variable
   assert.throws(() => parseArgs(["--pr", "o/r#9", "--request-source", "bot"], {}), /slack or hand/);
 });
 
-test("a Slack ask on a head another person approved is held; a hand request forces past an approval", () => {
+test("an ask, from Slack or by hand, goes past another person's approval at this head, and says so", () => {
   const approved = pr({ reviews: { nodes: [review("sam", "APPROVED", "h2")] } });
-  const s = asked(SLACK, approved);
-  assert.equal(s.hold, "sam approved this head; waiting on new commits or your call");
-  assert.equal(s.hold_kind, "you");
-  assert.equal(s.hold_by, "sam");
-  assert.equal(s.skip, undefined);
-  const team = asked(SLACK, pr({ reviews: approved.reviews, reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: "org/owners" } }] } }));
-  assert.equal(team.hold_kind, "you", "the team was not named with --team: nothing waits on it here, so the call is yours");
-  const nothingWaits = asked(SLACK, pr({ reviews: approved.reviews, reviewRequests: { nodes: [] } }));
-  assert.equal(nothingWaits.hold_kind, "you", "nothing waits on you: still your call");
-  const h = asked(HAND, approved);
-  assert.equal(h.hold, undefined, "you asked: an approval does not hold it");
-  assert.equal(h.skip, undefined);
+  for (const row of [SLACK, HAND]) {
+    const it = asked(row, approved);
+    assert.equal(it.hold, undefined, "an approval does not hold an ask");
+    assert.equal(it.skip, undefined);
+    assert.equal(it.attention, "asked: sam's approval at this head does not hold an ask");
+  }
+  const unasked = toItem(approved, "me", 0, parseArgs(["--pr", "o/r#9"], {}).opts);
+  assert.equal(unasked.hold, "sam approved at this head; still waiting on you", "a pull request nobody asked about is held, as before");
   const moved = asked(SLACK, pr({ reviews: { nodes: [review("sam", "APPROVED", "h1")] } }));
-  assert.equal(moved.hold, undefined, "approved at an older head: a new head is new work");
+  assert.equal(moved.attention, undefined, "approved at an older head: nothing to say");
+  const mine = asked(SLACK, pr({ reviews: { nodes: [review("sam", "APPROVED", "h2"), review("me", "COMMENTED", "h2")] } }));
+  assert.equal(mine.skip, "you reviewed this head", "an ask you already answered at this head is skipped, as before");
 });
 
 test("a hand request over another person's changes-requested at this head is held unless --despite-changes-requested; at an older head it is not", () => {
@@ -321,7 +319,10 @@ test("a hand request over another person's changes-requested at this head is hel
   assert.match(h.hold, /^sam requested changes at this head; waiting on new commits, or request again with --despite-changes-requested$/);
   assert.equal(h.hold_kind, "you");
   assert.equal(asked({ ...HAND, despite_changes_requested: true }, blocked).hold, undefined);
-  assert.match(asked(SLACK, blocked).hold, /^sam requested changes at this head; waiting on new commits or your call$/, "a Slack ask is held too");
+  assert.equal(asked(SLACK, blocked).hold, h.hold, "a Slack ask is held the same way");
+  assert.equal(asked({ ...SLACK, despite_changes_requested: true }, blocked).hold, undefined);
+  const both = pr({ reviews: { nodes: [review("sam", "CHANGES_REQUESTED", "h2"), review("kim", "APPROVED", "h2")] } });
+  assert.match(asked(SLACK, both).hold, /^sam requested changes/, "another approval does not lift a block");
   const older = pr({ reviews: { nodes: [review("sam", "CHANGES_REQUESTED", "h1")] } });
   assert.equal(asked(HAND, older).hold, undefined, "the review checks whether an older block was addressed");
   assert.equal(asked(SLACK, older).hold, undefined);
@@ -342,13 +343,17 @@ test("a pull request item carries its diff size, a bounded body excerpt and a re
   assert.deepEqual(it.reviews_summary, [{ by: "sam", state: "APPROVED", at_head: true }]);
 });
 
-test("tick: a Slack ask on an approved head records its source and is held; a new head dispatches the standing request", async (t) => {
+test("tick: a Slack ask on an approved head dispatches; one on a blocked head is held until a push re-arms it", async (t) => {
   const root = loopTree(t, { act: ACT(0.1), request: ["node", "x.mjs", "--pr", "{ref}"] });
   await main(["request", "example", "o/r#9", "--slack-channel", "C0000000000", "--slack-ts", "1765300000.000100"], root);
   assert.equal(sourcesFor([root], "o/r#9").length, 1, "the source is recorded on the request path");
   assert.deepEqual(readRequests(root, "example")[0].slack, { channel: "C0000000000", ts: "1765300000.000100" });
   let head = pr({ reviews: { nodes: [review("sam", "APPROVED", "h2")] } });
   const discoverOne = async (ref, row) => [asked(row, head)];
+  const dry = await tick(root, "example", { dryRun: true, discover: async () => [], discoverOne });
+  assert.deepEqual(dry.dispatch.map((d) => d.item.id), ["o/r#9"], "another approval does not hold the ask");
+
+  head = pr({ reviews: { nodes: [review("sam", "CHANGES_REQUESTED", "h2")] } });
   let p = await tick(root, "example", { discover: async () => [], discoverOne });
   assert.equal(p.dispatch.length, 0, "not dispatched");
   assert.equal(readState(root).items["o/r#9"].status, "held");
