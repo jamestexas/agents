@@ -6,6 +6,7 @@
 //                       [--team org/slug] [--group org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
 //                       [--ci] [--review-gated <regex>] [--requested]
 //                       [--request-source slack|hand] [--despite-changes-requested]
+//                       [--followup]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -17,6 +18,13 @@
 // from people (not bots, not you) since your own last review are counted into
 // `replies` and announced as `attention`, which the loop reports and never
 // acts on: a reply wants a person's answer, not another review.
+//
+// With --followup, that answer can be drafted: a head you already reviewed
+// whose author (or anyone but a bot or you) replied since, re-requested your
+// review, or resolved a thread you opened, is an item again, with
+// `mode: "followup"` and the generation `<head>:followup:<latest activity>`.
+// The act reads the replies, not the code (the review skill's followup
+// mode). With nothing new since your review it stays skipped.
 //
 // Skipped, with the reason, rather than left out, so the loop can say why:
 // drafts; your own pull requests; one you already reviewed at its head; with
@@ -64,7 +72,17 @@ const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 /** How much of a pull request's description an item carries. */
 const BODY_EXCERPT = 600;
 
-const PR_FIELDS = `
+/**
+ * The fields asked for each pull request. With --followup, each review thread
+ * also says whether it is resolved, by whom, where, and who opened it, and
+ * the last few review requests say when they were made: what a follow-up
+ * needs, asked only by a loop that runs follow-ups.
+ */
+export function prFields({ followup = false } = {}) {
+  const thread = followup
+    ? "isResolved resolvedBy { login } path line opener: comments(first: 1) { nodes { author { login __typename } } } comments(last: 20) { nodes { author { login __typename } createdAt } }"
+    : "comments(last: 20) { nodes { author { login __typename } createdAt } }";
+  return `
       url number title body state isDraft createdAt updatedAt additions deletions headRefOid headRefName
       author { login __typename }
       repository { nameWithOwner }
@@ -73,7 +91,10 @@ const PR_FIELDS = `
       reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
       reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
-      reviewThreads(last: 50) { nodes { comments(last: 20) { nodes { author { login __typename } createdAt } } } }`;
+      reviewThreads(last: 50) { nodes { ${thread} } }${
+        followup ? "\n      timelineItems(last: 10, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } } }" : ""
+      }`;
+}
 
 /**
  * Results per page. Each result carries its files, reviews, comments and
@@ -82,20 +103,20 @@ const PR_FIELDS = `
  */
 const PAGE = 20;
 
-const QUERY = `query($q: String!, $after: String) {
+const searchQuery = (o) => `query($q: String!, $after: String) {
   viewer { login }
   search(query: $q, type: ISSUE, first: ${PAGE}, after: $after) {
     pageInfo { hasNextPage endCursor }
-    nodes { ... on PullRequest { ${PR_FIELDS} } }
+    nodes { ... on PullRequest { ${prFields(o)} } }
   }
 }`;
 
 /** Search results read per query, at most: pages of 50 until there are no more or this many. */
 export const MAX_RESULTS = 300;
 
-const ONE = `query($owner: String!, $name: String!, $number: Int!) {
+const oneQuery = (o) => `query($owner: String!, $name: String!, $number: Int!) {
   viewer { login }
-  repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${prFields(o)} } }
 }`;
 
 const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
@@ -152,6 +173,7 @@ export function parseArgs(argv, env = process.env) {
     // reviewer who already decided this head as an unrequested pass does.
     requestSource: env?.HUD_LOOP_REQUEST_SOURCE === "slack" ? "slack" : "hand",
     despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
+    followup: false,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -182,6 +204,7 @@ export function parseArgs(argv, env = process.env) {
       if (!["slack", "hand"].includes(s)) throw new Error(`--request-source takes slack or hand, not ${s}`);
       opts.requestSource = s;
     } else if (a === "--despite-changes-requested") opts.despiteChangesRequested = true;
+    else if (a === "--followup") opts.followup = true;
     else if (a === "--review-gated") opts.reviewGated = new RegExp(argv[++i], "i");
     else throw new Error(`unknown argument ${a}`);
   }
@@ -190,6 +213,54 @@ export function parseArgs(argv, env = process.env) {
 }
 
 const isBot = (a) => !a || a.__typename === "Bot" || /\[bot\]$/.test(a.login ?? "");
+
+/** How many of the new items a follow-up item lists; the gather script reads them all. */
+const FOLLOWUP_LIST = 20;
+
+/**
+ * What happened since your last review at a head that has not moved, or null
+ * when nothing did. Pure. Counts, each since `since` (your last review):
+ *   - a reply from another person (not a bot, not you): a review, a
+ *     conversation comment or a review-thread comment;
+ *   - a re-request of your review (the timeline's request event, or, when
+ *     the timeline was not read, a pending request to you, which GitHub
+ *     clears when you review);
+ *   - a thread you opened that someone else resolved. GitHub does not say
+ *     when a thread was resolved, so any such thread counts; it is named in
+ *     the generation, so a further resolution re-arms the follow-up and the
+ *     same ones do not.
+ * `at` is the latest timestamp among them (`since` when only resolutions
+ * are new). A resolution by the pull request's author, rather than by you
+ * who opened it, is flagged.
+ */
+export function followupOf(pr, me, since) {
+  if (!since) return null;
+  const author = pr.author?.login ?? null;
+  const person = (a) => a && !isBot(a) && a.login && a.login !== me;
+  const replies = [
+    ...(pr.reviews?.nodes ?? []).map((r) => ({ a: r.author, at: r.submittedAt, kind: "review" })),
+    ...(pr.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "comment" })),
+    ...(pr.reviewThreads?.nodes ?? []).flatMap((t) => (t.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "thread" }))),
+  ]
+    .filter((e) => person(e.a) && typeof e.at === "string" && e.at > since)
+    .map((e) => ({ by: e.a.login, at: e.at, kind: e.kind }))
+    .sort((x, y) => x.at.localeCompare(y.at));
+  const events = (pr.timelineItems?.nodes ?? []).filter((e) => e?.requestedReviewer?.login === me && typeof e.createdAt === "string");
+  const requests = events.filter((e) => e.createdAt > since).map((e) => e.createdAt).sort();
+  const pending = (pr.reviewRequests?.nodes ?? []).some((n) => n.requestedReviewer?.login === me);
+  // Without the timeline (an older query), a pending request to you after
+  // your review is a re-request: reviewing clears it.
+  const rerequested = requests.at(-1) ?? (pending ? since : null);
+  const resolved = (pr.reviewThreads?.nodes ?? [])
+    .filter((t) => t.isResolved && t.opener?.nodes?.[0]?.author?.login === me && t.resolvedBy?.login && t.resolvedBy.login !== me)
+    .map((t) => ({ path: t.path ?? null, line: t.line ?? null, by: t.resolvedBy.login, by_author: t.resolvedBy.login === author }));
+  if (!replies.length && !rerequested && !resolved.length) return null;
+  const at = [...replies.map((r) => r.at), ...(rerequested ? [rerequested] : [])].sort().at(-1) ?? since;
+  const flags = resolved
+    .filter((r) => r.by_author)
+    .map((r) => `your thread at ${r.path ?? "?"}${r.line ? `:${r.line}` : ""} was resolved by the author ${r.by}, not by you`);
+  return { since, at, replies, rerequested_at: rerequested, resolved, flags };
+}
 
 /** A search result's pull request as a loop item. Pure, so it is tested without GitHub. */
 export function toItem(pr, me, weight, opts) {
@@ -248,6 +319,31 @@ export function toItem(pr, me, weight, opts) {
   const latestMine = reviews.filter((r) => r.author?.login === me && r.state !== "PENDING").sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt))).at(-1);
   const blockingStale = latestMine?.state === "CHANGES_REQUESTED" && latestMine.commit?.oid && latestMine.commit.oid !== pr.headRefOid;
   if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;
+  // With --followup, a head you reviewed is new work again when someone
+  // answered since: a light pass over the replies, not another review. Its
+  // generation names the latest activity, so a new reply re-arms it and
+  // reading the same ones again does not; its mode tells the act which pass.
+  const followup = opts.followup && mineAtHead && !pr.isDraft && author !== me ? followupOf(pr, me, lastMine) : null;
+  if (followup) {
+    const resolvedKey = followup.resolved.length ? `:resolved:${followup.resolved.map((r) => `${r.path ?? "?"}@${r.line ?? "?"}`).sort().join(",")}` : "";
+    item.generation = `${pr.headRefOid}:followup:${followup.at}${resolvedKey}`;
+    item.mode = "followup";
+    item.followup_since = followup.since;
+    item.followup = {
+      since: followup.since,
+      at: followup.at,
+      replies: followup.replies.slice(-FOLLOWUP_LIST),
+      replies_total: followup.replies.length,
+      rerequested_at: followup.rerequested_at,
+      resolved: followup.resolved.slice(0, FOLLOWUP_LIST),
+      flags: followup.flags,
+    };
+    const parts = [];
+    if (followup.replies.length) parts.push(`${followup.replies.length} ${followup.replies.length === 1 ? "reply" : "replies"}`);
+    if (followup.rerequested_at) parts.push("your review re-requested");
+    if (followup.resolved.length) parts.push(`${followup.resolved.length} of your threads resolved by others`);
+    item.attention = `${parts.join(", ")} since your last review at this head; a follow-up pass reads them${followup.flags.length ? ` (${followup.flags.length} resolved by the author)` : ""}`;
+  }
   if (blockingStale) {
     item.blocking_stale = true;
     item.attention_kind = "blocking";
@@ -255,7 +351,7 @@ export function toItem(pr, me, weight, opts) {
   }
   if (pr.isDraft) item.skip = "draft";
   else if (author === me) item.skip = "your own pull request";
-  else if (mineAtHead) item.skip = "you reviewed this head";
+  else if (mineAtHead && !followup) item.skip = "you reviewed this head";
   else if (opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines) {
     item.skip = `a bot's pull request over ${opts.botMaxLines} lines`;
   } else {
@@ -285,8 +381,11 @@ export function toItem(pr, me, weight, opts) {
     };
     // A block of yours at an older head is yours to lift, so no rule below
     // applies to it: they exist to spare a review nobody asked for.
-    if (blockingStale) {
-      // reviewed by someone else at this head: noted, never held or skipped
+    if (blockingStale || followup) {
+      // reviewed by someone else at this head: noted, never held or skipped.
+      // A follow-up reads replies to your own review: another person's
+      // review at this head is one of the things it weighs, not a reason to
+      // hold it. The --ci hold still applies to both.
     } else if (opts.requested && opts.requestSource === "slack" && (crAtHead || approvedAtHead)) {
       // A Slack ask is someone else asking, not the operator deciding: a
       // person who already approved or blocked this head has answered it.
@@ -359,7 +458,7 @@ function graphqlOnce(args) {
  * Every page of a search, up to MAX_RESULTS: a search answers a page at a time,
  * and an older pull request that sorts past the first page is still waiting.
  */
-export async function searchAll(q, { page = (after) => graphql(["api", "graphql", "-f", `query=${QUERY}`, "-f", `q=${q}`, ...(after ? ["-f", `after=${after}`] : [])]) } = {}) {
+export async function searchAll(q, { followup = false, page = (after) => graphql(["api", "graphql", "-f", `query=${searchQuery({ followup })}`, "-f", `q=${q}`, ...(after ? ["-f", `after=${after}`] : [])]) } = {}) {
   let viewer = null;
   const nodes = [];
   let after = null;
@@ -374,12 +473,12 @@ export async function searchAll(q, { page = (after) => graphql(["api", "graphql"
 }
 
 /** One search, or one named pull request, as { viewer, search: { nodes } }. */
-function gh({ q, pr }) {
+function gh({ q, pr }, { followup = false } = {}) {
   let args;
   if (pr) {
     const [, owner, name, number] = PR_REF.exec(pr);
-    args = ["api", "graphql", "-f", `query=${ONE}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
-  } else return searchAll(q);
+    args = ["api", "graphql", "-f", `query=${oneQuery({ followup })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
+  } else return searchAll(q, { followup });
   return new Promise((resolve, reject) => {
     execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
@@ -434,7 +533,7 @@ export async function main(argv, { search = gh, members = teamMembers, checks = 
   opts.members = {};
   for (const g of opts.groups) opts.members[g] = await members(g);
   const results = [];
-  for (const query of queries) results.push({ data: await search(query), weight: query.weight });
+  for (const query of queries) results.push({ data: await search(query, { followup: opts.followup }), weight: query.weight });
   process.stdout.write(JSON.stringify(await holdForCi(merge(results, opts), opts, checks)) + "\n");
   return 0;
 }

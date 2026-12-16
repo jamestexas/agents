@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--again] [--at <sha> [--as-of <time>] [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--followup] [--again] [--at <sha> [--as-of <time>] [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -351,7 +351,8 @@ node $SKILL/scripts/prior-context.mjs <run> reuse "$HEAD" && exit   # prints `re
 When it prints `reuse:`, hand that run back as the result (its verdict,
 `review.md`, whether it was posted) and say no new review ran because the
 head has not moved. New threads or reviews since are weighed at post time,
-by `post.mjs`'s activity gate, not by reviewing the same code again.
+by `post.mjs`'s activity gate, not by reviewing the same code again, or, when
+the operator already posted, by a follow-up (`--followup`, below).
 `--deep` or an explicit request for a fresh review overrides this.
 
 **Phase 1 order.** Each step needs the one before it:
@@ -456,6 +457,127 @@ gives the "Since the last review" table and the new findings, if any. A
 fixed finding is never restated as new. When the author replied to a posted
 finding in a thread, answer in that thread through `gh api`, per the repo
 rule in the policy file.
+
+## Follow-up (`--followup`)
+
+The operator reviewed this head; since then the author answered in threads,
+someone else replied or reviewed, the review was re-requested, or a thread
+the operator opened was resolved, and nobody pushed. The question is "what
+is settled now?", not another review of code that has not changed. A
+variant of `--engage` that reads the conversation only.
+
+It is selected by `--followup`, by the bare word `followup` among the
+arguments (a HUD loop fills `{mode}` with it), or by `HUD_REVIEW_MODE=followup`
+in the environment. It takes precedence over `--fast`, `--light`, `--default`
+and `--deep`, and over the same-head reuse above. It runs **no** evidence
+script, worktree, explain pass, questions, readers, refute, triage or teach
+phase, and never goes deep: the head has not moved, so the code is the code
+that was reviewed. Do not open the code to settle a point; a point only the
+code can settle is an escalation (below). Cost is a few replies' reading; a
+loop gives these acts their own small `--max-budget-usd` (hud's LOOPS.md,
+Follow-ups), and cost is reported like any other act's.
+
+**Where.** The PR folder's `followup/` directory
+(`$HUD_ROOT/projects/<project>/prs/PR-N/followup/`, `<project>` resolved as
+under Run directory), beside `raw/`, never in it: the full review's run stays
+the one a later re-review reads as prior. `state.json` there is the follow-up's
+done mark (`mode: followup`, `followup: <generation>`, `phase`, `verdict`).
+
+**Gather (script, no model).**
+
+```bash
+F=$HUD_ROOT/projects/<project>/prs/PR-N/followup
+node $SKILL/scripts/followup.mjs gather <owner/repo#N> --out "$F" --new   # one GraphQL read
+```
+
+It writes `evidence/followup.json` and `evidence/followup.md`, and records
+`state.json` at `gathered` with the generation (`$HUD_LOOP_GENERATION`
+when a loop runs it, else `<head>:followup:<latest activity>`). It holds,
+all since the operator's last review:
+- that review's body and inline comments, and the points, numbered `p1`,
+  `p2`, ...: the review body, and every thread the operator opened that is
+  in it, still open, or resolved by someone else, with each reply since;
+- every review, conversation comment and thread comment by another person
+  (not a bot, not the operator), by login: the new items;
+- re-requests of the operator's review;
+- who resolved which thread, with a flag on each thread the PR's author
+  resolved rather than the reviewer who opened it;
+- the PR body's edits since, and the lines they added and removed;
+- other reviewers' standing objections (`scripts/objections.mjs`);
+- the logins the draft must name.
+
+When it says the operator has not reviewed the PR, this is not a follow-up:
+say so and stop. When it says the head moved, the verdict is FULL REVIEW.
+
+**Settle (the orchestrator, from `evidence/followup.md` alone).** Write
+`work/followup.md`:
+
+```markdown
+**Verdict** APPROVE | COMMENT | FULL REVIEW
+
+| Point | Status | Evidence / what is left |
+|---|---|---|
+| p1 — <one line> | settled | "<the reply's words>" <link> |
+| p2 — <one line> | partly settled | <what is answered>; left: <what is not> |
+| p3 — <one line> | unanswered | <resolved without a reply, or no reply> |
+
+## Resolved by the author
+- <path:line>: resolved by <author> — <answered in thread, or with no answer>
+
+## Escalation   (FULL REVIEW only)
+<why only a full review can settle it>
+```
+
+- **settled**: a reply or review answers the point; quote its words and link
+  it. A resolved thread is not an answer: resolving says the author thinks
+  it is settled, not why.
+- **partly settled**: say what is answered and what is left.
+- **unanswered**: no reply speaks to it.
+- Every thread under `## Resolved by the author` in the input is listed
+  here too, with whether the author answered before resolving.
+- **Escalate** (FULL REVIEW) when a reply changes what the code means ("I
+  changed X", "that path is dead now", "fixed in the next commit") while
+  the head is unchanged, or cites something the thread alone cannot check
+  (another PR, a doc, a test run). Recommend a full review in
+  `## Escalation`; do not start one. The operator, or a push, starts it.
+- APPROVE only when every point is settled. Otherwise COMMENT.
+
+Then, for APPROVE or COMMENT, write the short follow-up draft in
+`work/post.md`: an approval, or a comment holding only what is left, in the
+policy's prose rules. Name every login `followup.md` lists under "The draft
+must name" with how their item was weighed, so `post.mjs`'s new-activity
+rule is met by construction. An approval over another reviewer's standing
+objection carries `Settles @<login>: <why>` for each, as in Post. Never
+restate a settled point.
+
+**Check and finish.**
+
+```bash
+node $SKILL/scripts/followup.mjs check  "$F"   # fix what it names, then run it again
+node $SKILL/scripts/followup.mjs finish "$F"   # phase rendered, with the verdict and gate lines
+```
+
+`check` gates: a row per point with one of the three statuses (a settled row
+quotes its evidence, a partly settled one says what is left); every
+author-resolved thread named under `## Resolved by the author`; a verdict,
+FULL REVIEW alone when the head moved, an escalation for FULL REVIEW, and
+APPROVE only over settled points; `post.md` names every new item's author;
+an APPROVE settles each standing objection by name. As with `check.mjs`,
+fix the files, never the verdict, to pass it; after two attempts finish
+anyway, and the failing gate is recorded.
+
+**Posting.** The follow-up is drafted, not posted. `post.mjs send` refuses a
+review at a head the operator already reviewed (it records the earlier
+review as the decision), and `stage` needs `check.mjs`'s review gates, which
+a follow-up has no ledger for; `post.mjs` is the only route to the PR, so
+`--post` with a follow-up stops here and says so. The operator posts the
+draft by hand, or answers in the threads. `followup.mjs still-waiting <dir>`
+(a loop's `done.awaiting.check`) reads it as handled once the operator posts
+a review at this head after the draft, the PR closes, or the head moves.
+
+**Hand-over.** The verdict; the points table; the author-resolved threads;
+the escalation when there is one; the draft; the check lines; and the path of
+`work/followup.md`.
 
 ## Mode
 
