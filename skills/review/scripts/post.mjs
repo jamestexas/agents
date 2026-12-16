@@ -306,10 +306,24 @@ function gh(args, input) {
  * The live PR's checks as {name, state}, from `gh pr view --json
  * statusCheckRollup`: a check run (name, conclusion once complete, else its
  * status) or a commit status (context, state). null when GitHub gave none.
+ *
+ * The rollup lists every run at the head, so a check re-run after a failure
+ * appears twice. Only the latest run of each check decides, as in
+ * `gh pr checks` (which stage reads): one per workflow and name, the latest
+ * by when it completed (else started), a later entry winning a tie. Reading
+ * the earlier failed run refused an approval over a check that had passed.
  */
 export function rollupChecks(rollup) {
   if (!Array.isArray(rollup)) return null;
-  return rollup.map((c) => ({ name: c?.name ?? c?.context ?? '?', state: c?.conclusion || c?.state || c?.status || '' }));
+  const latest = new Map();
+  const when = (c) => Date.parse(c?.completedAt || c?.startedAt || '') || 0;
+  rollup.forEach((c) => {
+    const name = c?.name ?? c?.context ?? '?';
+    const key = `${c?.workflowName ?? ''}\u0000${name}`;
+    const prev = latest.get(key);
+    if (!prev || when(c) >= when(prev.c)) latest.set(key, { c, name });
+  });
+  return [...latest.values()].map(({ c, name }) => ({ name, state: c?.conclusion || c?.state || c?.status || '' }));
 }
 
 /** Posts a staged payload if the live PR is still open at head. */
