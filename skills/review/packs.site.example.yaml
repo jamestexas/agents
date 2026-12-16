@@ -9,7 +9,10 @@
 # checkout at the BASE ref (`git show "$BASE:.claude/review-packs.yaml"`),
 # never from the PR worktree. The PR author controls the worktree and these
 # probes run with the reviewer's credentials (gh, gcloud), so a pack taken
-# from the PR would run the author's commands as the reviewer.
+# from the PR would run the author's commands as the reviewer. For the same
+# reason a PR's repo packs are used only when it targets the repo's default
+# branch: its base is the author's choice, and anyone who can push a branch
+# could fill one with packs and open a PR against it.
 packs:
   deploy:
     question: "Is the PR's base commit included in the latest successful staging and production deploys?"

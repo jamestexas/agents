@@ -44,7 +44,9 @@ in `packs.yaml`, because this repo is public. Copy
 or `<repo>/.claude/review-packs.yaml` (for everyone reviewing that repo),
 and set the env vars the example names in your shell profile. A repo's file
 is read from your trusted checkout at the base commit, never from the PR,
-since probes run with your credentials. The files load in the order skill,
+since probes run with your credentials, and only for a PR that targets the
+repo's default branch: the base is the author's choice, so a PR on any other
+base gets no repo packs (the run's `repo-review-packs.skipped` says so). The files load in the order skill,
 repo, yours, and a later file replaces a pack of the same name whole, so a
 pack in `$HUD_ROOT/review-packs.yaml` overrides the repo's for you alone
 (a different remote name, a tool you lack, a probe too heavy for your disk).

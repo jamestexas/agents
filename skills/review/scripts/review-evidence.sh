@@ -111,6 +111,7 @@ cleanup() {
     exit 0
 }
 
+DEFAULT_BRANCH="" BASE_BRANCH=""
 MODE="" PR="" REPO="" REPO_DIR="" BASE="" BASE_LABEL="" HEAD="" RUN="" CORE_ONLY="" SINCE="" AT="" AS_OF="" LIVE_HEAD="" PIN="" TEXT_HISTORY="" CUTOFF="" BASE_TODAY="" BASE_AT=""
 ARGS=("$@")
 while [ $# -gt 0 ]; do
@@ -156,11 +157,12 @@ if [ "$MODE" = pr ]; then
     # one GraphQL query for the shas; REST is the fallback nobody wants at rate-limit time
     # shellcheck disable=SC2016  # $o/$r/$n are GraphQL variables, not shell ones
     probe core pr-shas --needs gh -- gh api graphql \
-        -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){number title state isDraft author{login} headRefOid baseRefOid baseRefName headRefName mergedAt mergeCommit{oid} reviewDecision changedFiles}}}' \
+        -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){defaultBranchRef{name} pullRequest(number:$n){number title state isDraft author{login} headRefOid baseRefOid baseRefName headRefName mergedAt mergeCommit{oid} reviewDecision changedFiles}}}' \
         -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR"
     if [ "$(jq -r '.probes[]|select(.name=="core/pr-shas")|.status' "$MANIFEST")" = RAN ]; then
         HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' "$OUTDIR/probes/core/pr-shas.out")"
         BASE_BRANCH="$(jq -r '.data.repository.pullRequest.baseRefName' "$OUTDIR/probes/core/pr-shas.out")"
+        DEFAULT_BRANCH="$(jq -r '.data.repository.defaultBranchRef.name // empty' "$OUTDIR/probes/core/pr-shas.out")"
         # the remote whose URL names this repo; in a fork setup that is usually `upstream`
         REMOTE="$(git -C "$REPO_DIR" remote -v | awk -v r="$REPO" '$3=="(fetch)" {
             u=$2; sub(/\.git$/, "", u); n=length(r)
@@ -561,7 +563,25 @@ PACK_FILES=("$SKILL_DIR/packs.yaml")
 # Repo-local packs come from the reviewer's trusted checkout at the BASE ref, never
 # from the PR worktree: the PR author controls the worktree and probes run with
 # the reviewer's credentials. A PR cannot add or change the packs that review it.
-if git -C "$REPO_DIR" show "$BASE:.claude/review-packs.yaml" > "$OUTDIR/repo-review-packs.yaml" 2>/dev/null; then
+#
+# Nor can it choose them through its base. The base branch is the author's
+# pick: anyone who can push a branch can put packs on it and open a PR
+# against it, and those packs would run with the reviewer's credentials. So a
+# PR's repo packs are read only when it targets the repo's default branch; a
+# PR on any other base, or one whose default branch could not be read, gets
+# none, and repo-review-packs.skipped says why. A path-mode run names its own
+# --base, so the reviewer chose it.
+rm -f "$OUTDIR/repo-review-packs.yaml" "$OUTDIR/repo-review-packs.skipped"
+PACKS_REF="$BASE"
+if [ -n "$BASE_BRANCH" ] && [ "$BASE_BRANCH" != "$DEFAULT_BRANCH" ]; then
+    PACKS_REF=""
+    if [ -z "$DEFAULT_BRANCH" ]; then why="the repo's default branch could not be read"; else why="the PR targets $BASE_BRANCH, not the default branch $DEFAULT_BRANCH"; fi
+    if git -C "$REPO_DIR" cat-file -e "$BASE:.claude/review-packs.yaml" 2>/dev/null; then
+        echo "repo packs not used: $why, and a PR's base is its author's choice" > "$OUTDIR/repo-review-packs.skipped"
+        echo "review-evidence: repo packs not used: $why" >&2
+    fi
+fi
+if [ -n "$PACKS_REF" ] && git -C "$REPO_DIR" show "$PACKS_REF:.claude/review-packs.yaml" > "$OUTDIR/repo-review-packs.yaml" 2>/dev/null; then
     PACK_FILES+=("$OUTDIR/repo-review-packs.yaml")
 else
     rm -f "$OUTDIR/repo-review-packs.yaml"
