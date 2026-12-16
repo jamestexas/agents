@@ -782,7 +782,7 @@ reply finds its way back. A session renamed after the message was sent no
 longer receives it.
 
 Two hooks deliver it at turn boundaries, so nothing ever types into a busy
-session:
+session (and a watch, below, wakes an idle one):
 
 | Hook | `hud mail --hook --event` | What it prints |
 | --- | --- | --- |
@@ -803,15 +803,60 @@ session:
   gets host-wide notices only.
 - **A hook never fails a turn**: it exits 0, and an error goes to stderr.
 
-To add both hooks to `~/.claude/settings.json`:
+### Waking an idle session
+
+The two hooks run only at a turn boundary, so a session sitting idle never
+sees its mail until someone types into it. A watch closes that gap:
+
+```
+hud mail watch --session orchestrator   # waits; prints the mail and exits when some arrives
+```
+
+The session runs it with the Bash tool's `run_in_background`. It reads only
+the local inbox the mail poller fills, every 2 seconds (`--interval`), so it
+costs nothing while it waits. When mail for that session or a reply to mail it
+sent arrives, it prints it as the prompt hook would, with the re-arm command,
+and exits. A background command that exits wakes its session even when idle,
+so the session handles the mail, then starts the watch again. With the poller
+at 5 seconds, a message reaches an idle session in about 10. (Claude Code's
+Monitor tool would do the same but expires after 30 minutes at most, waking
+the session just to re-arm it.)
+
+- **Only what the session would act on.** Mail to the session and replies to
+  its own mail wake it; host-wide mail and other sessions' mail never do, and
+  mail a hook already showed it does not wake it again. The record is the
+  same `.generated/mail/surfaced/<session>.json`, so the Stop hook does not
+  deliver a woken message twice.
+- **Never a reply to a reply.** The text a watch prints says so, and marks a
+  reply as one, so two sessions cannot keep waking each other.
+- **A cap.** At most 6 wakes per session an hour (`--cap`). Mail past it is
+  held, not dropped: the watch waits until the oldest wake in the hour ages
+  out, then delivers everything held together, and says on stderr (which wakes
+  nothing) that it is holding.
+- **One watch per session.** `.generated/mail/watch/<session>.pid` holds the
+  claim. A second watch says one is already armed and exits 0; a claim whose
+  process is gone (a session that ended) is taken over.
+
+The `SessionStart` hook (`hud mail --hook --event start`) arms it: for a named
+session it prints the exact watch command for this checkout and `$HUD_ROOT`,
+and asks the session to start it in the background; an unnamed session gets
+nothing. It runs on `startup`, `resume` and `clear`, not `compact`, since a
+session keeps its background watch through a compaction. A session renamed
+mid-way is armed from its next resume or `/clear`.
+
+### Installing the hooks
+
+To add the hooks to `~/.claude/settings.json`:
 
 ```
 hud mail --install-hooks --dry-run   # what it would add
 hud mail --install-hooks
 ```
 
-It adds one `UserPromptSubmit` and one `Stop` entry pointing at this checkout
-and `$HUD_ROOT`, and leaves every other hook alone. An existing entry running
+It adds one `UserPromptSubmit`, one `Stop` and one `SessionStart` entry (with
+matcher `startup|resume|clear`) pointing at this checkout and `$HUD_ROOT`, and
+leaves every other hook alone. On a machine that has the first two already,
+it adds only `SessionStart`. An existing entry running
 `hud mail --hook --event` counts as installed, so a second run changes nothing.
 A file that is not valid JSON is left alone and reported.
 

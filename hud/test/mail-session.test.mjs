@@ -170,7 +170,7 @@ test("a session id resolves to its name through the sessions directory", (t) => 
 
 // ------------------------------------------------------------ hook install
 
-test("install-hooks adds both hooks beside existing ones, and a second run changes nothing", (t) => {
+test("install-hooks adds the three hooks beside existing ones, and a second run changes nothing", (t) => {
   const dir = tmp(t, "settings");
   const file = path.join(dir, "settings.json");
   const existing = { model: "x", hooks: { Stop: [{ hooks: [{ type: "command", command: "other-stop" }] }], SessionStart: [{ hooks: [{ type: "command", command: "s" }] }] } };
@@ -180,19 +180,20 @@ test("install-hooks adds both hooks beside existing ones, and a second run chang
   assert.equal(commands.UserPromptSubmit, "HUD_ROOT='/home/me/hud' '/opt/agents/hud/hud' mail --hook --event prompt 2>/dev/null || true");
 
   const r = installHooks({ file, commands });
-  assert.deepEqual(r.added.sort(), ["Stop", "UserPromptSubmit"]);
+  assert.deepEqual(r.added.sort(), ["SessionStart", "Stop", "UserPromptSubmit"]);
   const got = JSON.parse(fs.readFileSync(file, "utf8"));
   assert.equal(got.model, "x");
   assert.equal(got.hooks.Stop[0].hooks[0].command, "other-stop", "the existing hook is untouched and first");
   assert.equal(got.hooks.Stop[1].hooks[0].command, commands.Stop);
   assert.equal(got.hooks.UserPromptSubmit[0].hooks[0].command, commands.UserPromptSubmit);
-  assert.deepEqual(got.hooks.SessionStart, existing.hooks.SessionStart);
+  assert.deepEqual(got.hooks.SessionStart[0], existing.hooks.SessionStart[0], "the existing SessionStart hook is untouched and first");
+  assert.deepEqual(got.hooks.SessionStart[1], { matcher: "startup|resume|clear", hooks: [{ type: "command", command: "HUD_ROOT='/home/me/hud' '/opt/agents/hud/hud' mail --hook --event start 2>/dev/null || true" }] });
   assert.equal(fs.statSync(file).mode & 0o777, 0o640, "the mode is kept");
 
   const before = fs.readFileSync(file, "utf8");
   const again = installHooks({ file, commands: hookCommands({ root: "/elsewhere", machinery: "/opt/agents/hud" }) });
   assert.deepEqual(again.added, []);
-  assert.deepEqual(again.present.sort(), ["Stop", "UserPromptSubmit"]);
+  assert.deepEqual(again.present.sort(), ["SessionStart", "Stop", "UserPromptSubmit"]);
   assert.equal(fs.readFileSync(file, "utf8"), before);
 });
 
@@ -201,7 +202,7 @@ test("install-hooks writes through a symlink, creates a missing file, and a dry 
   const commands = hookCommands({ root: "/r", machinery: "/m" });
 
   const fresh = path.join(dir, "new", "settings.json");
-  assert.deepEqual(installHooks({ file: fresh, commands, dryRun: true }).added.sort(), ["Stop", "UserPromptSubmit"]);
+  assert.deepEqual(installHooks({ file: fresh, commands, dryRun: true }).added.sort(), ["SessionStart", "Stop", "UserPromptSubmit"]);
   assert.equal(fs.existsSync(fresh), false);
   installHooks({ file: fresh, commands });
   assert.equal(JSON.parse(fs.readFileSync(fresh, "utf8")).hooks.Stop.length, 1);
