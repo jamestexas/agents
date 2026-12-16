@@ -92,6 +92,19 @@ test("review_request queues the PR on the one loop that takes requests, and refu
   assert.match(call("review_request", { pr: "o/r#7", loop: "plain" }, { root }).text, /does not take requests/);
 });
 
+test("review_request with a Slack source marks the request as a Slack ask, so it waits at a head someone else reviewed", () => {
+  const root = tree();
+  fs.mkdirSync(path.join(root, "loops"));
+  fs.writeFileSync(path.join(root, "loops/reviews.json"), JSON.stringify({ schema: "hud.loop/1", title: "t", every: "20m", caps: { per_day: 1, concurrent: 1, attempts: 1 }, lanes: [], discover: ["true"], request: ["node", "x.mjs", "--pr", "{ref}"], act: { cmd: ["true"] }, done: { file: "x" } }));
+  const r = call("review_request", { pr: "o/r#7", source: { kind: "slack", channel: "C0000000000", ts: "1765300000.000100" } }, { root });
+  assert.equal(r.isError, false, r.text);
+  const rows = fs.readFileSync(path.join(root, "loops/reviews/requests.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(rows.at(-1).slack, { channel: "C0000000000", ts: "1765300000.000100" });
+  call("review_request", { pr: "o/r#8" }, { root });
+  const hand = fs.readFileSync(path.join(root, "loops/reviews/requests.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)).at(-1);
+  assert.equal(hand.slack, undefined, "a request with no source is a hand request");
+});
+
 // ------------------------------------------------------------ stale server
 
 

@@ -214,12 +214,16 @@ function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.home
     const loop = requestLoop(root, args.loop);
     if (!loop) return { text: args.loop ? `loop ${args.loop} does not take requests (no "request" command)` : 'no single loop takes requests; name one', isError: true };
     let asked = '';
+    let slack = null;
     if (args.source !== undefined) {
       const added = addSource(root, args.pr, args.source, { now, roots: roots() });
       if (added.error) return { text: `source not recorded, nothing requested: ${added.error}`, isError: true };
       asked = added.added ? ` Recorded where it was asked (Slack ${added.source.channel} ${added.source.ts}).` : ' That message was already recorded as asking for it.';
+      slack = { channel: added.source.channel, ts: added.source.ts };
     }
-    addRequest(root, loop, args.pr);
+    // An ask from Slack is not a hand request: it waits when another person
+    // already reviewed the head, where a hand request goes through.
+    addRequest(root, loop, args.pr, now, slack ? { slack } : {});
     return { text: `requested ${args.pr} on ${loop}. It goes through the loop's own checks; follow it with \`hud loop status ${loop}\`.${asked}`, isError: false };
   }
   const found = findRun(root, args.pr);
