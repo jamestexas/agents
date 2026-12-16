@@ -113,7 +113,54 @@ test("discover: items from the detector, cursors saved only after a good run, an
   await assert.rejects(discover({ root: r, config: cfg, name: "w", runClaude: bad }), /detector failed: boom/);
   assert.equal(JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8")).requests, "100.1", "a failed run moves no cursor");
   const idle = async () => ({ status: 0, stdout: "CURSOR source=requests ts=100.1\n" });
-  assert.deepEqual(await discover({ root: r, config: cfg, name: "w", runClaude: idle }), []);
+  const now = new Date(200 * 1000);
+  assert.deepEqual((await discover({ root: r, config: cfg, name: "w", runClaude: idle, now })).map((i) => i.id), ["slack:C_ONE:100.1"], "not acted on yet: offered again");
+  fs.mkdirSync(path.join(r, "watch", "w", "done"), { recursive: true });
+  fs.writeFileSync(path.join(r, "watch", "w", "done", `${items[0].key}.json`), "{}");
+  assert.deepEqual(await discover({ root: r, config: cfg, name: "w", runClaude: idle, now }), [], "acted on: gone, and an idle pass is an empty list");
+});
+
+test("discover keeps every ask until it is acted on: 8 found at once with 2 taken per tick are all offered until each has a done mark", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const now = new Date(1765400000 * 1000);
+  const ts = (i) => `17653${i}0000.00000${i}`;
+  const hits = [1, 2, 3, 4, 5, 6, 7, 8].map((i) => `HIT source=requests channel=C_ONE ts=${ts(i)} thread=- from=U_A class=request text=https://github.com/o/r/pull/${i}`);
+  let first = true;
+  const detector = async (argv) => {
+    if (argv.includes("stream-json")) return { status: 0, stdout: "" };
+    const out = first ? [...hits, `CURSOR source=requests ts=${ts(8)}`] : [`CURSOR source=requests ts=${ts(8)}`];
+    first = false;
+    return { status: 0, stdout: out.join("\n") };
+  };
+  const doneDir = path.join(r, "watch", "w", "done");
+  fs.mkdirSync(doneDir, { recursive: true });
+  const acted = [];
+  for (let tick = 0; tick < 6; tick++) {
+    const items = await discover({ root: r, config: cfg, name: "w", runClaude: detector, now });
+    if (tick === 0) assert.equal(items.length, 8);
+    // The loop takes two (concurrent: 2), oldest first; the rest wait.
+    for (const it of items.slice(0, 2)) {
+      acted.push(it.refs);
+      fs.writeFileSync(path.join(doneDir, `${it.key}.json`), "{}");
+    }
+  }
+  assert.deepEqual(acted, [1, 2, 3, 4, 5, 6, 7, 8].map((i) => `o/r#${i}`), "every ask acted on once, in order");
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8")).requests, ts(8));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "backlog.json"), "utf8")), []);
+});
+
+test("discover drops a backlog ask never acted on past backlog_days, and says so in the warnings", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify({ ...CONFIG, backlog_days: 2 }));
+  const once = async (argv) => (argv.includes("stream-json") ? { status: 0, stdout: "" } : { status: 0, stdout: "HIT source=requests channel=C_ONE ts=1765300000.000001 thread=- from=U_A class=request text=https://github.com/o/r/pull/7\n" });
+  assert.equal((await discover({ root: r, config: cfg, name: "w", runClaude: once, now: new Date(1765300100 * 1000) })).length, 1);
+  const idle = async () => ({ status: 0, stdout: "" });
+  assert.deepEqual(await discover({ root: r, config: cfg, name: "w", runClaude: idle, now: new Date((1765300000 + 3 * 86400) * 1000) }), []);
+  const w = JSON.parse(fs.readFileSync(path.join(r, "loops", "w", "discover-warnings.json"), "utf8"));
+  assert.ok(w.warnings.some((x) => /never acted on within 2 day/.test(x)), JSON.stringify(w));
 });
 
 test("discover drops a watched thread past its window", async (t) => {
