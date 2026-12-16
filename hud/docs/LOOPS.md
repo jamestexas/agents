@@ -328,6 +328,17 @@ The emoji are the workspace's, so they are config, in
 `slack_url` only builds a permalink for a source recorded without one. With
 no emoji configured, the reaction is recorded as failed, never guessed.
 
+A message that asked for several PRs is closed out as one. Its final
+reaction waits until every PR it asked for is settled: posted, merged or
+closed. A PR that was not yours was never recorded, so it does not wait.
+Then it gets `approve` when each was approved or merged, and `comment`
+otherwise, once. With `"progress": "<emoji>"` in `_closeout.json`, the
+first post marks the message in the meantime. `hud loop pending` lists such
+a message once, under `asks` in `--json`, with its PRs and the ones still
+open. The check runs when a review is posted, so if the last unsettled PR
+merges after the last post, no post comes to finish the message: it stays
+under `asks` with that PR named, and needs a reaction by hand.
+
 `hud loop pending` shows each row's sources (`sources` in `--json`, each
 with its permalink). A PR closed out at the head its row is about drops off.
 
@@ -498,10 +509,55 @@ and the config:
   "thread_days": 7,
   "lookback_hours": 24,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
+  "senders": { "apps": "people", "vip": ["<user id>"], "groups": ["<user group id>"] },
+  "max_refs": 20,
   "reactions": { "start": "eyes" },
   "notify": ["<a command that reaches you>", "{text}"]
 }
 ```
+
+### Who an ask counts from
+
+`senders` (slack-senders.mjs) decides which messages are asks:
+
+- `apps`: a message a person sends through an app or agent is flagged by
+  Slack as a bot message, though it carries the person's user id. `people`
+  (the default) searches with bot messages included and keeps those whose
+  author's profile is a person, not a bot or app user. `vip` keeps them
+  only from VIP senders, and `none` leaves them out. Whether an author is a
+  person comes from the profile's flags, never the name. Each is looked up
+  once and cached under `watch/<name>/senders.json` for `ttl_hours`
+  (default 24).
+- VIP senders are `vip` ids, members of the user groups in `groups`, and the
+  members of `github_teams` that map to a Slack user exactly. Group members
+  come from `group_members_cmd` (`["<cmd>", "{group}"]`, printing member
+  ids), since the Slack read tools list no group members. A group it cannot
+  resolve counts as empty. A team member maps only when their public GitHub
+  email matches exactly one Slack user. Whatever does not resolve is
+  written to `loops/<name>/discover-warnings.json`, and `hud loop list`
+  shows it under the loop, which stays valid.
+- A channel watch is a search with `channels` and `from: "vip"`. Only VIP
+  senders count there, unless `mentions: true` also admits a message that
+  mentions you or one of your `groups`. Its PRs still pass the same
+  yours-or-your-teams check as any other ask.
+
+```json
+"searches": [
+  { "id": "dms", "keywords": ["github.com/", "/pull/"], "channel_types": "im,mpim" },
+  { "id": "team-asks", "channels": ["<channel id>"], "from": "vip", "keywords": ["github.com/", "/pull/"] }
+]
+```
+
+Refs come from each ask's message as read, in the order written: pull URLs
+(Slack's `<url|label>` markup included), bare `owner/repo#N`, and in a
+watched thread whose PRs share one repo, bare `#N`. A message naming more
+than `max_refs` (default 20) reaches you through `notify` instead of
+queueing. A message asking for a PR another message already asked for adds
+itself as a source of it (so close-out reacts there too) and queues nothing.
+
+Cost: a pass with no hits costs what it did, one detector run. A pass with
+hits adds one reader run, making one read per hit and one per uncached
+author or email. Group and team lookups are commands (no model), cached.
 
 State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
 `threads/<channel>-<ts>.json` (one per watched thread, written by the act

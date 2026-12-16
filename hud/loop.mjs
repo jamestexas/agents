@@ -38,7 +38,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { readStores } from "./server.mjs";
-import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, runExists, sourcesFor } from "./review-sources.mjs";
+import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, refsOfSource, runExists, sourcesFor } from "./review-sources.mjs";
 
 export const SCHEMA = "hud.loop/1";
 export const STATE_SCHEMA = "hud.loop-state/1";
@@ -1424,7 +1424,19 @@ export async function pending(root, { kinds = ["you"], check = true, listStores,
   for (const r of kept) if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
   const byKind = {};
   for (const r of kept) byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
-  return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict, closed } };
+  // A message that asked for several PRs is one ask: its PRs, and which have
+  // no close-out yet. Each PR's row still names it among its sources.
+  const asks = new Map();
+  for (const r of kept) {
+    for (const s of r.sources) {
+      const k = `${s.kind}:${s.channel}:${s.ts}`;
+      if (asks.has(k)) continue;
+      const refs = refsOfSource(roots, s);
+      if (refs.length < 2) continue;
+      asks.set(k, { channel: s.channel, ts: s.ts, permalink: s.permalink, refs, open: refs.filter((q) => !closeoutFor(roots, q)) });
+    }
+  }
+  return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, asks: [...asks.values()], summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict, closed } };
 }
 
 const fileTime = (file) => {
@@ -1446,10 +1458,21 @@ export function pendingText(doc) {
     if (r.url) out.push(`      ${r.url}`);
     for (const s of r.sources ?? []) out.push(`      asked: ${s.permalink ?? `slack ${s.channel} ${s.ts}`}`);
   }
+  for (const a of doc.asks ?? []) out.push(`asked together in ${a.permalink ?? `slack ${a.channel} ${a.ts}`}: ${a.refs.length} PRs, ${a.open.length ? `still open: ${a.open.join(", ")}` : "all closed out"}`);
   return out.join("\n");
 }
 
 // ------------------------------------------------------------------ cli
+
+/** What a discover command left in loops/<name>/discover-warnings.json, if anything. */
+export function discoverWarnings(root, name) {
+  try {
+    const w = JSON.parse(fs.readFileSync(path.join(loopsDir(root), name, "discover-warnings.json"), "utf8")).warnings;
+    return Array.isArray(w) ? w.map(String) : [];
+  } catch {
+    return [];
+  }
+}
 
 /** Pulls "--flag value" pairs out of argv; the rest, minus bare flags, is positional. */
 function valueFlags(argv, names) {
@@ -1486,6 +1509,9 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         const { errors } = loadDef(root, n);
         const t = readState(root, n).last_tick;
         process.stdout.write(`${n.padEnd(20)} ${errors.length ? "INVALID" : "ok     "} ${t ? `last tick ${t.at}, dispatched ${t.dispatched}` : "never ticked"}\n`);
+        // What the loop's discover could not resolve (a group, a mapping):
+        // the loop stays valid, and this is where a person hears about it.
+        for (const w of discoverWarnings(root, n)) process.stdout.write(`  warning: ${w}\n`);
       }
       return 0;
     }
