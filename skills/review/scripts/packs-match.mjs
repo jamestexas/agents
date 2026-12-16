@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // packs-match.mjs <packs.yaml> [<site.yaml> ...] < changed-files  →  packs.json
 //
-// Later files win per pack NAME (a site file can replace a generic pack whole;
+// Later files win per pack NAME (review-evidence.sh passes the skill's, then
+// the repo's, then the reviewer's own, so a site file can replace a generic
+// pack whole and a personal one can replace a repo's;
 // it cannot partially merge one, which keeps "what ran" readable from one
 // file). Output lists every pack (`all`) and the matched subset (`matched`)
 // with the glob→file pairs that matched, so the manifest can say why a pack

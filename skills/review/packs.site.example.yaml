@@ -1,7 +1,9 @@
 # packs.site.example.yaml — shapes for the packs that carry site knowledge.
 # Copy to $HUD_ROOT/review-packs.yaml (per person) or
 # <repo>/.claude/review-packs.yaml (per repo) and fill the env vars in your
-# shell profile. Nothing here names an organization.
+# shell profile. Nothing here names an organization. Load order is skill,
+# repo, $HUD_ROOT; a later file replaces a same-named pack whole, so your own
+# file overrides a repo's pack for you alone.
 #
 # Trust boundary: a repo-level file is read from the reviewer's trusted
 # checkout at the BASE ref (`git show "$BASE:.claude/review-packs.yaml"`),

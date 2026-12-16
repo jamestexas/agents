@@ -24,9 +24,12 @@
 // never in code:
 //
 //   { "reactions": { "approve": "<emoji>", "comment": "<emoji>" },
-//     "model": "haiku", "slack_url": "https://<workspace>.slack.com" }
+//     "progress": "<emoji>", "model": "haiku",
+//     "slack_url": "https://<workspace>.slack.com" }
 //
 // slack_url only builds a permalink for a source recorded without one.
+// progress (optional) marks a message that asked for several PRs once the
+// first is posted; its final reaction waits for all of them.
 // Nothing here posts a message, chooses a verdict or decides to post: close-out
 // runs after a review was posted, and only reacts.
 import fs from "node:fs";
@@ -154,13 +157,57 @@ export function permalinkOf(source, config = {}) {
 /** approve for an approving review, comment for every other posted state. */
 export const reactionFor = (state) => (/^approve/i.test(String(state ?? "")) ? "approve" : "comment");
 
+/** Every PR recorded as asked for by this message, across the trees, in the order recorded. */
+export function refsOfSource(roots, source) {
+  const want = sourceKey(source);
+  const out = [];
+  for (const root of [].concat(roots)) {
+    for (const r of readLedger(root)) {
+      if (r.type !== "source" || !r.source || sourceKey(r.source) !== want) continue;
+      const ref = normRef(r.ref);
+      if (ref && !out.some((x) => x.toLowerCase() === ref.toLowerCase())) out.push(ref);
+    }
+  }
+  return out;
+}
+
+/** Whether a reaction at this stage was already added to this message. */
+function reactedAt(roots, source, stage) {
+  for (const root of [].concat(roots)) {
+    for (const r of readLedger(root)) {
+      if (r.type !== "closeout") continue;
+      // A reaction recorded before stages existed was a single PR's final one.
+      if ((r.reacted ?? []).some((x) => x.channel === source.channel && x.ts === source.ts && (x.stage ?? "final") === stage)) return true;
+    }
+  }
+  return false;
+}
+
+/** MERGED, CLOSED or OPEN from gh through run, or null when it cannot tell. */
+function ghState(run, ref) {
+  const m = /^(.+)#(\d+)$/.exec(ref);
+  try {
+    const r = run(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state", "--jq", ".state"]);
+    const st = String(r?.out ?? "").trim().toUpperCase();
+    return r?.status === 0 && /^(OPEN|MERGED|CLOSED)$/.test(st) ? st : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Closes out a posted review: one reaction per Slack source, by the event,
- * then a closeout line in the ledger. A reaction that fails, or has no emoji
- * configured, is recorded as failed and never undoes the post. With no source
- * nothing is run and nothing recorded: the review closes as it always did.
+ * Closes out a posted review, per asking message rather than per PR. A
+ * message that asked for one PR gets its reaction now: approve for an
+ * approving review, comment for any other. A message that asked for several
+ * waits until every one of them is settled (posted, merged or closed; a PR
+ * that was not the operator's was never recorded as asked), then gets one
+ * final reaction: approve when each was approved or merged, comment
+ * otherwise. Until then it may get `progress` (from the config) on the first
+ * post. Every post writes a closeout line, reacted or not; a reaction that
+ * fails, or has no emoji configured, is recorded as failed and never undoes
+ * the post. With no source nothing is run and nothing recorded.
  *
- *   run(argv) -> { status, out }   runs reactArgv's argv (stubbed in tests)
+ *   run(argv) -> { status, out }   runs reactArgv's argv and gh (stubbed in tests)
  *
  * Returns null without sources, else the closeout record plus `links`.
  */
@@ -170,36 +217,58 @@ export function closeOut({ root, roots = [root], ref, head, state, reviewUrl, ru
   const sources = sourcesFor(roots, r);
   if (!sources.length) return null;
   const which = reactionFor(state);
-  const emoji = config.reactions?.[which];
   const reacted = [];
   const failed = [];
-  for (const s of sources) {
-    const at = { channel: s.channel, ts: s.ts, permalink: permalinkOf(s, config), emoji: emoji ?? null };
-    if (s.kind !== "slack") {
-      failed.push({ ...at, reason: `no reaction for a ${s.kind} source` });
-      continue;
-    }
-    if (!emoji) {
-      failed.push({ ...at, reason: `no reactions.${which} in loops/${CLOSEOUT_CONFIG}` });
-      continue;
-    }
-    let argv;
-    try {
-      argv = reactArgv({ channel: s.channel, ts: s.ts, emoji, model: typeof config.model === "string" ? config.model : undefined });
-    } catch (e) {
-      failed.push({ ...at, reason: e.message });
-      continue;
-    }
+  const waiting = [];
+  const react = (s, stage, kind, emoji) => {
+    const at = { channel: s.channel, ts: s.ts, permalink: permalinkOf(s, config), emoji: emoji ?? null, stage };
+    if (s.kind !== "slack") return failed.push({ ...at, reason: `no reaction for a ${s.kind} source` });
+    if (!emoji) return failed.push({ ...at, reason: `no reactions.${kind} in loops/${CLOSEOUT_CONFIG}` });
     let res;
     try {
-      res = reactOutcome(run(argv));
+      res = reactOutcome(run(reactArgv({ channel: s.channel, ts: s.ts, emoji, model: typeof config.model === "string" ? config.model : undefined })));
     } catch (e) {
       res = { ok: false, detail: e.message };
     }
     if (res.ok) reacted.push(at);
     else failed.push({ ...at, reason: res.detail });
+  };
+  for (const s of sources) {
+    const asked = refsOfSource(roots, s);
+    if (asked.length <= 1) {
+      react(s, "final", which, config.reactions?.[which]);
+      continue;
+    }
+    if (reactedAt(roots, s, "final")) continue;
+    const open = [];
+    let allGood = true;
+    for (const q of asked) {
+      if (q.toLowerCase() === r.toLowerCase()) {
+        if (which !== "approve") allGood = false;
+        continue;
+      }
+      const posted = closeoutFor(roots, q);
+      if (posted) {
+        if (reactionFor(posted.event) !== "approve") allGood = false;
+        continue;
+      }
+      const st = ghState(run, q);
+      if (st === "MERGED") continue;
+      if (st === "CLOSED") {
+        allGood = false;
+        continue;
+      }
+      open.push(q);
+    }
+    if (open.length) {
+      waiting.push({ channel: s.channel, ts: s.ts, permalink: permalinkOf(s, config), open });
+      if (typeof config.progress === "string" && config.progress && !reactedAt(roots, s, "progress")) react(s, "progress", "progress", config.progress);
+      continue;
+    }
+    const kind = allGood ? "approve" : "comment";
+    react(s, "final", kind, config.reactions?.[kind]);
   }
-  const rec = { type: "closeout", ref: r, head: head ?? null, event: state ?? null, reaction: which, review_url: reviewUrl ?? null, reacted, failed, closed_at: now.toISOString() };
+  const rec = { type: "closeout", ref: r, head: head ?? null, event: state ?? null, reaction: which, review_url: reviewUrl ?? null, reacted, failed, waiting, closed_at: now.toISOString() };
   append(root, rec);
   return { ...rec, links: { review: reviewUrl ?? null, slack: sources.map((s) => permalinkOf(s, config)).filter(Boolean) } };
 }
@@ -209,7 +278,8 @@ export function closeoutText(c) {
   if (!c) return "";
   const out = [`closed out ${c.ref} at ${c.closed_at}`];
   if (c.links.review) out.push(`  review: ${c.links.review}`);
-  for (const x of c.reacted) out.push(`  reacted :${x.emoji}: on ${x.permalink ?? `${x.channel} ${x.ts}`}`);
+  for (const x of c.reacted) out.push(`  reacted :${x.emoji}:${x.stage === "progress" ? " (progress)" : ""} on ${x.permalink ?? `${x.channel} ${x.ts}`}`);
+  for (const x of c.waiting ?? []) out.push(`  waiting on ${x.open.join(", ")} before the final reaction on ${x.permalink ?? `${x.channel} ${x.ts}`}`);
   for (const x of c.failed) out.push(`  reaction FAILED on ${x.permalink ?? `${x.channel} ${x.ts}`}: ${x.reason} (the review is posted; react by hand)`);
   return out.join("\n");
 }

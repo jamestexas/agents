@@ -50,7 +50,7 @@ test("refsIn finds owner/repo#N and pull URLs, once each", () => {
   assert.deepEqual(refsIn("see <https://github.com/o/r/pull/7|o/r#7> and o/s#3 and https://github.com/o/r/pull/7"), ["o/r#7", "o/s#3"]);
 });
 
-test("toItems: a top-level post with a PR is a request; a thread reply or a PR already watched is not", () => {
+test("toItems: a top-level post with a PR is a request, a PR already watched included (act adds it as a source); a thread reply or your own post is not", () => {
   const threads = [{ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"] }];
   const hits = [
     { source: "requests", channel: "C_ONE", ts: "100.1", thread: null, from: "U_A", class: "request", text: "https://github.com/o/r/pull/7" },
@@ -59,7 +59,7 @@ test("toItems: a top-level post with a PR is a request; a thread reply or a PR a
     { source: "requests", channel: "C_TWO", ts: "100.4", thread: null, from: "U_ME", class: "request", text: "mine https://github.com/o/r/pull/9" },
   ];
   const items = toItems(hits, threads, CONFIG);
-  assert.deepEqual(items.map((i) => [i.kind, i.refs]), [["request", "o/r#7"]]);
+  assert.deepEqual(items.map((i) => [i.kind, i.refs]), [["request", "o/r#7"], ["request", "o/r#5"]]);
   assert.equal(items[0].id, "slack:C_ONE:100.1");
   assert.equal(items[0].generation, "100.1");
 });
@@ -337,7 +337,7 @@ test("discover after a long stop: requests posted while stopped are found, and t
   fs.writeFileSync(path.join(r, "watch", "w", "cursors.json"), JSON.stringify({ requests: "1765300000.000100" }));
   let prompt = "";
   const detector = async (argv) => {
-    prompt = argv.at(-1);
+    if (!argv.includes("stream-json")) prompt = argv.at(-1);
     return {
       status: 0,
       stdout: [

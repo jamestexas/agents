@@ -44,7 +44,10 @@ in `packs.yaml`, because this repo is public. Copy
 or `<repo>/.claude/review-packs.yaml` (for everyone reviewing that repo),
 and set the env vars the example names in your shell profile. A repo's file
 is read from your trusted checkout at the base commit, never from the PR,
-since probes run with your credentials.
+since probes run with your credentials. The files load in the order skill,
+repo, yours, and a later file replaces a pack of the same name whole, so a
+pack in `$HUD_ROOT/review-packs.yaml` overrides the repo's for you alone
+(a different remote name, a tool you lack, a probe too heavy for your disk).
 
 **`--fast`, and the early signal.** `/review <pr> --fast` is a first look
 in about a quarter of an hour: evidence, questions and settle run, then the

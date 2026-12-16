@@ -72,7 +72,7 @@ A loop is content, so it lives in the tree beside everything else:
 
 | key | what | default |
 | --- | --- | --- |
-| `every` | time between passes: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`) | `20m` |
+| `every` | time between passes, from the start of one to the start of the next: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`). A pass longer than `every` is followed by a 30s rest. A pass never waits on running acts | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
 | `other` | `act`: items matching no lane are acted on, ranked last. `hold`: they are listed as `held` and never acted on, without an announcement each. Switch to `act` for a stretch when you want the whole queue covered | `act` |
@@ -129,6 +129,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `skip` | a reason not to act; recorded, so the loop can say why |
 | `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced as a `hold` event when it starts or changes, never dispatched; when discover stops saying it, the item is ordinary work again |
 | `hold_kind` | what the hold waits on, for `notify` to match: the bundled pull-request command says `you`, `team` or `ci` |
+| `hold_by`, `hold_review`, `hold_for` | who the hold is about: who reviewed at the head, what they did (`approved`, `requested changes`) and what it still waits on (`you` or a team). Kept on the record while the hold stands, so `pending` labels a team hold "sam approved; waits on your team org/owners" |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched. Announced apart from a hold, so news never masks one |
 | `attention_kind` | what the attention is about, for `notify` to match: the bundled pull-request command says `blocking` when your latest review asked for changes at a head the PR has since moved past. That item is dispatched, not held or skipped: the review checks whether your blockers are fixed (see the review skill's prior-only re-review) |
 
@@ -201,6 +202,11 @@ otherwise, so a feed all loops share is written once, not copied into each:
 
 Only `notify` and `done.awaiting` are inherited, each whole: a loop's own
 block wins, and `"notify": null` or `"awaiting": null` in a loop opts it out.
+A loop's own `done.awaiting` without a `check`, while the default has one,
+is listed by `pending` unchecked, so `hud loop list` and `status` warn about
+it. One key belongs to the tree rather than to any loop: `"pending_kinds":
+["you"]` sets the hold kinds `hud loop pending` lists by default (otherwise
+`you` and `team`).
 Both are checked by the same rules as a loop's own. A defaults file that does
 not check out is applied to nothing, and `hud loop list` and `status` say
 why, rather than stopping every loop on the tree. `status` names what a loop
@@ -212,8 +218,13 @@ inherited. The leading underscore keeps the file out of the loop list.
 hud loop pending            # every result and hold waiting on you, checked now
 hud loop pending --json     # the same as one document (hud.loop-pending/1)
 hud loop pending --no-check # from the done marks alone, without the checks
-hud loop pending --kind team
+hud loop pending --kind team  # only these hold kinds (default: you and team)
+hud loop pending --audit      # prove the list: every rendered review run on disk, against it
 ```
+
+**The guarantee.** Every rendered, unposted review at the current head, on
+an open pull request, whose item a loop knows, is listed. `hud loop pending
+--audit` checks it, so an empty list can be trusted rather than hoped for.
 
 `status` reports the last pass, so a review posted since then still reads as
 waiting until the next one. `pending` asks now, across this tree and every
@@ -228,13 +239,32 @@ lists:
   waiting any more (posted by hand, closed, moved on), anything else could
   not tell. An item whose check could not tell is kept, marked `unverified`,
   rather than hidden. The review skill's `still-waiting.mjs` is such a check.
-- **held**: discover holds it for one of the `--kind`s (default `you`), in
-  discover's own words.
+  The mark is read for every item of a loop with `done.awaiting`, whatever
+  the item's recorded status: an act that ended since the last pass (the
+  settle marks the hold too, in the same write, but a state from an older
+  writer may still say `done`), an item discover holds for another reason
+  (a team hold, checks running), or a record still saying `running` after
+  its process ended. A held result is remembered 14 days after its item
+  leaves discovery, as a done one is.
+- **held**: discover holds it for one of the `--kind`s (default `you` and
+  `team`, or `pending_kinds` in `_defaults.json`), in discover's own words. A
+  team hold (someone else reviewed at the head; it still waits on a team you
+  named with `--team`) is labelled with who and which team.
 - **deadletter**: the act gave up after its attempts.
 
 One item held by several loops is one row naming each. Where several trees
 carry one loop's state, the one that ticked last is read. `pending` writes
 nothing, to the tree or to a store.
+
+`--audit` walks every review run's `projects/*/prs/PR-*/raw/state.json` in
+this tree and every read-only store. Each run at phase `rendered` (and not
+refused by a loop's `done.not`, a preliminary pass) that `pending` lists at
+its head, or that was closed out at its head, is covered. Each one left is
+asked of GitHub once (`gh pr view`): open at the run's head means `pending`
+hides it, and it is named with the loops that know its item, or as outside
+every loop (`hud loop request <loop> <ref>` brings it in). No model runs and
+nothing is written. Exit 0 when nothing is hidden; 1 when a run is hidden or
+GitHub could not answer for one.
 
 ## Running a loop
 
@@ -296,6 +326,7 @@ standing for the next generation. A request lapses after a day.
 ```sh
 hud loop request reviews owner/repo#123 --slack-channel C0000000000 --slack-ts 1765300000.000100
 hud loop sources owner/repo#123             # where it was asked, and whether it closed out
+hud loop sources owner/repo#123 --closed    # you reacted by hand: clear a missed close-out
 hud loop sources --backfill --dry-run       # what slack-watch's done marks would attach
 hud loop sources --backfill --write         # attach them
 ```
@@ -328,8 +359,27 @@ The emoji are the workspace's, so they are config, in
 `slack_url` only builds a permalink for a source recorded without one. With
 no emoji configured, the reaction is recorded as failed, never guessed.
 
+A message that asked for several PRs is closed out as one. Its final
+reaction waits until every PR it asked for is settled: posted, merged or
+closed. A PR that was not yours was never recorded, so it does not wait.
+Then it gets `approve` when each was approved or merged, and `comment`
+otherwise, once. With `"progress": "<emoji>"` in `_closeout.json`, the
+first post marks the message in the meantime. `hud loop pending` lists such
+a message once, under `asks` in `--json`, with its PRs and the ones still
+open. The check runs when a review is posted, so if the last unsettled PR
+merges after the last post, no post comes to finish the message: it stays
+under `asks` with that PR named, and needs a reaction by hand.
+
 `hud loop pending` shows each row's sources (`sources` in `--json`, each
 with its permalink). A PR closed out at the head its row is about drops off.
+
+When the review posted but close-out did not run at all (post.mjs printed no
+posted review, closeOut threw, a stale server's fresh process failed),
+`review_post` says `close-out did not run: <reason>` and writes a
+`closeout_missed` line to the ledger. `pending` keeps that PR, with the
+reason (`closeout_missed` in `--json`), even after the loop has let it go,
+until a later `closeout` line clears it: a close-out that runs, or
+`hud loop sources <ref> --closed` once you have reacted by hand.
 
 `--backfill` matches slack-watch's handled requests (`watch/*/done/*.json`)
 to the review runs in the tree by PR. An older mark is read through its key
@@ -341,9 +391,13 @@ attach and writes nothing unless `--write` is given.
 Beside the definition, in the tree, so they sync with it:
 
 - `loops/<name>/state.json`: every item the loop knows, with its lane,
-  generation, status, attempts, session and reason. A done generation is kept
-  for 14 days after its item stops being discovered, so an item that drops out
-  and comes back unchanged is not acted on twice.
+  generation, status, attempts, session, reason and the item's own fields
+  (`vars`, so a reader can fill the done test). A done generation, or a
+  result held on you, is kept for 14 days after its item stops being
+  discovered, so an item that drops out and comes back unchanged is not acted
+  on twice. While a pass runs, `tick_in_progress` says since when; `status`
+  shows it, the acts running, and a last pass too old for the loop's `every`
+  with none under way (the loop is not running).
 - `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
   `failed`, `deadletter`, `attention`, `hold`, `error` and `tick`.
 
@@ -498,10 +552,55 @@ and the config:
   "thread_days": 7,
   "lookback_hours": 24,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
+  "senders": { "apps": "people", "vip": ["<user id>"], "groups": ["<user group id>"] },
+  "max_refs": 20,
   "reactions": { "start": "eyes" },
   "notify": ["<a command that reaches you>", "{text}"]
 }
 ```
+
+### Who an ask counts from
+
+`senders` (slack-senders.mjs) decides which messages are asks:
+
+- `apps`: a message a person sends through an app or agent is flagged by
+  Slack as a bot message, though it carries the person's user id. `people`
+  (the default) searches with bot messages included and keeps those whose
+  author's profile is a person, not a bot or app user. `vip` keeps them
+  only from VIP senders, and `none` leaves them out. Whether an author is a
+  person comes from the profile's flags, never the name. Each is looked up
+  once and cached under `watch/<name>/senders.json` for `ttl_hours`
+  (default 24).
+- VIP senders are `vip` ids, members of the user groups in `groups`, and the
+  members of `github_teams` that map to a Slack user exactly. Group members
+  come from `group_members_cmd` (`["<cmd>", "{group}"]`, printing member
+  ids), since the Slack read tools list no group members. A group it cannot
+  resolve counts as empty. A team member maps only when their public GitHub
+  email matches exactly one Slack user. Whatever does not resolve is
+  written to `loops/<name>/discover-warnings.json`, and `hud loop list`
+  shows it under the loop, which stays valid.
+- A channel watch is a search with `channels` and `from: "vip"`. Only VIP
+  senders count there, unless `mentions: true` also admits a message that
+  mentions you or one of your `groups`. Its PRs still pass the same
+  yours-or-your-teams check as any other ask.
+
+```json
+"searches": [
+  { "id": "dms", "keywords": ["github.com/", "/pull/"], "channel_types": "im,mpim" },
+  { "id": "team-asks", "channels": ["<channel id>"], "from": "vip", "keywords": ["github.com/", "/pull/"] }
+]
+```
+
+Refs come from each ask's message as read, in the order written: pull URLs
+(Slack's `<url|label>` markup included), bare `owner/repo#N`, and in a
+watched thread whose PRs share one repo, bare `#N`. A message naming more
+than `max_refs` (default 20) reaches you through `notify` instead of
+queueing. A message asking for a PR another message already asked for adds
+itself as a source of it (so close-out reacts there too) and queues nothing.
+
+Cost: a pass with no hits costs what it did, one detector run. A pass with
+hits adds one reader run, making one read per hit and one per uncached
+author or email. Group and team lookups are commands (no model), cached.
 
 State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
 `threads/<channel>-<ts>.json` (one per watched thread, written by the act

@@ -163,7 +163,7 @@ test("a check that cannot tell keeps the item, marked unverified; --no-check ski
   assert.match(pendingText(doc), /unverified: could not read/);
 });
 
-test("deadlettered items and discover's holds for you are listed; other hold kinds, done and skipped items are not", async (t) => {
+test("deadlettered items and discover's holds for you and your team are listed; other hold kinds, done and skipped items are not", async (t) => {
   const root = tree(t, {
     "loops/reviews.json": LOOP,
     "loops/reviews/state.json": state({
@@ -175,8 +175,10 @@ test("deadlettered items and discover's holds for you are listed; other hold kin
     }),
   });
   const doc = await pending(root, { listStores: () => [] });
-  assert.deepEqual(doc.items.map((r) => [r.id, r.kind]), [["owner/repo#3", "deadletter"], ["owner/repo#4", "held"]]);
+  assert.deepEqual(doc.items.map((r) => [r.id, r.kind]), [["owner/repo#3", "deadletter"], ["owner/repo#4", "held"], ["owner/repo#5", "held"]]);
   assert.equal(doc.items[1].reason, "someone approved at this head; still waiting on you", "discover's words for the hold");
+  const you = await pending(root, { listStores: () => [], kinds: ["you"] });
+  assert.deepEqual(you.items.map((r) => r.id), ["owner/repo#3", "owner/repo#4"]);
   const team = await pending(root, { listStores: () => [], kinds: ["team"] });
   assert.deepEqual(team.items.map((r) => r.id), ["owner/repo#3", "owner/repo#5"]);
 });

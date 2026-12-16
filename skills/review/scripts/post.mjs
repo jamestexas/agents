@@ -39,6 +39,15 @@
 // it was staged. The head is an argument on purpose: whoever asks
 // to post names the commit they read, and nothing else gets posted.
 //
+// send also asks again what stage asked, against the policy as it is now and
+// the live PR, so a payload staged earlier cannot carry a post past a rule
+// that has since come to apply: no policy, or the author discuss-only in it,
+// or the operator's own PR under `own: stage`; a person who reviewed since the
+// run read the PR and whom the staged body does not name; and, for an
+// approval, a check failing now that the payload did not weigh (stage would
+// cap it, or name it with auto-merge off). Whoever calls send without
+// previewing first is held to every check a preview would have made.
+//
 // The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
 // the rules a script can check; the prose below it is for the model:
 //
@@ -67,6 +76,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { classifyChecks, REVIEW_GATED } from './freshness.mjs';
 import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
@@ -222,6 +232,8 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       render,
       auto_merge: auto ?? null,
       new_activity: newActivity,
+      // When the run read the PR: send weighs reviews after it the same way.
+      since: fresh.since ?? null,
       staged_at: new Date().toISOString(),
       viewer: s.viewer ?? null,
       body: fullBody, comments,
@@ -251,8 +263,18 @@ function gh(args, input) {
   return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
 }
 
+/**
+ * The live PR's checks as {name, state}, from `gh pr view --json
+ * statusCheckRollup`: a check run (name, conclusion once complete, else its
+ * status) or a commit status (context, state). null when GitHub gave none.
+ */
+export function rollupChecks(rollup) {
+  if (!Array.isArray(rollup)) return null;
+  return rollup.map((c) => ({ name: c?.name ?? c?.context ?? '?', state: c?.conclusion || c?.state || c?.status || '' }));
+}
+
 /** Posts a staged payload if the live PR is still open at head. */
-export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
+export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record = defaultRecord } = {}) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
@@ -260,8 +282,17 @@ export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
   if (!head || head !== payload.head) reasons.push(`the staged review is for ${payload.head}, not ${head || '(no head given)'}`);
   if (s.posted) reasons.push(`the run was already posted: ${s.posted.url ?? 'see state.json'}`);
   if (payload.stage_only) reasons.push('the operator\'s own PR: staged, not posted');
+  // The policy as it is now, not as it was when this was staged.
+  const policy = parsePolicy(readText(path.join(root, 'review-policy.md')));
+  const author = payload.author ?? readJSON(path.join(run, 'evidence', 'pr', 'context.json'))?.pr?.author ?? null;
+  const viewer = payload.viewer ?? s.viewer;
+  if (!policy) reasons.push(`no posting policy at ${path.join(root, 'review-policy.md')}; nothing is posted without one`);
+  else {
+    if (author && policy.discuss_only.some((p) => glob(p, author))) reasons.push(`${author} is discuss-only in the policy: present the review, never post it`);
+    if (!payload.stage_only && author && viewer && author === viewer && policy.own !== 'send') reasons.push('the operator\'s own PR: staged, not posted');
+  }
   if (reasons.length) return { ok: false, reasons };
-  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest,reviews']);
+  const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
   const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
@@ -276,13 +307,25 @@ export function send(run, head, { runGh = gh, record = defaultRecord } = {}) {
     return { ok: false, reasons: [`you already posted ${mine.state} at this head: ${url}; recorded it on the run, nothing sent`] };
   }
   if (payload.approved_over_failing && now.autoMergeRequest !== null) reasons.push('auto-merge is on now (or unreadable), and this approval was staged over failing checks; stage again');
+  // A check failing now that the staged approval did not weigh: stage would
+  // cap the approval at COMMENT, or, with auto-merge off under
+  // cap_if_automerge, name the check in the body. Either way, not this payload.
+  if (payload.event === 'APPROVE') {
+    const checks = rollupChecks(now.statusCheckRollup);
+    const gated = process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : REVIEW_GATED;
+    const weighed = new Set(Array.isArray(payload.approved_over_failing) ? payload.approved_over_failing : []);
+    const unweighed = checks ? classifyChecks(checks, gated).failing.filter((c) => !weighed.has(c)) : [];
+    if (unweighed.length) reasons.push(`${unweighed.length === 1 ? 'a check is' : 'checks are'} failing now that the staged approval did not weigh (${unweighed.join(', ')}); stage again`);
+  }
+  const humans = (Array.isArray(now.reviews) ? now.reviews : []).filter((r) => r?.author?.login && r.author.login !== viewer && !isBotLogin(r.author.login));
   // A review that landed after staging was seen by no one who okayed this post.
-  if (payload.staged_at) {
-    const viewer = payload.viewer ?? s.viewer;
-    const late = new Set((Array.isArray(now.reviews) ? now.reviews : [])
-      .filter((r) => r?.submittedAt > payload.staged_at && r.author?.login !== viewer && !isBotLogin(r.author?.login))
-      .map((r) => r.author.login));
-    for (const who of late) reasons.push(`${who} reviewed after this was staged; stage again and weigh it`);
+  const late = new Set(payload.staged_at ? humans.filter((r) => r.submittedAt > payload.staged_at).map((r) => r.author.login) : []);
+  for (const who of late) reasons.push(`${who} reviewed after this was staged; stage again and weigh it`);
+  // One since the run read the PR must be named in the body, as stage requires;
+  // a payload staged from an older freshness look may not have seen it.
+  if (payload.since) {
+    const unnamed = new Set(humans.filter((r) => r.submittedAt > payload.since && !late.has(r.author.login) && !String(payload.body ?? '').includes(r.author.login)).map((r) => r.author.login));
+    for (const who of unnamed) reasons.push(`${who} reviewed since the review, and the staged body does not name them; stage again and weigh it`);
   }
   if (reasons.length) return { ok: false, reasons };
   const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };

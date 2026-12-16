@@ -132,7 +132,8 @@
 #                [--dry-run] | run <name> [--once] | status [<name>] [--json|--rows]
 #                [--stores] (also the loops in read-only stores, e.g. another machine)
 #                | pending [--json] [--no-check] [--kind K] (what waits on you,
-#                checked now) | request <name> <ref> [--slack-channel C
+#                checked now) | pending --audit [--json] (every rendered review
+#                run against that list; exit 1 if one is hidden) | request <name> <ref> [--slack-channel C
 #                --slack-ts T] (with where it was asked) | sources <ref> |
 #                sources --backfill [--dry-run|--write] (read-only unless
 #                --write). loops/_defaults.json is what every loop inherits.
