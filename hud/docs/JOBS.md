@@ -30,7 +30,7 @@ and a page: `/j` lists every job, `/j/<name>` shows one.
 | what | where | why there |
 | --- | --- | --- |
 | a loop job | `loops/<name>.json` in the tree | the loop file is the job. Job name, unit instance and the loop's state directory are one name, so they cannot drift apart |
-| `remote` (kind `sync`) and `serve` (kind `serve`) | built in | every machine can run them; `[remote]` and `[serve]` configure them, as before |
+| `remote` (kind `sync`), `mail` (kind `mail`) and `serve` (kind `serve`) | built in | every machine can run them; `[remote]` and `[serve]` configure them, as before. `mail` is the fast mail poller (`hud mail poll`, CLI.md) |
 | any other job | `[jobs.<name>]` in `hud.local.toml` | it names commands, and a command path can name something private |
 | which jobs run on **this** machine | `[jobs] run` in `hud.local.toml` | machine-local by design: nothing runs unless listed |
 

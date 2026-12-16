@@ -1,84 +1,19 @@
 // The gs:// backend against an in-process fake of the GCS JSON API, and the
 // token source against injected fetch/exec. Nothing here reaches Google.
 //
-// The fake implements only what the backend calls (list with paging, media
-// download, media upload, delete), checks the bearer token on every request,
-// and reports md5Hash the way GCS does, so the same push/pull the file://
-// tests run is exercised end to end over HTTP.
+// The fake (fake-gcs.mjs) implements only what the backend calls, so the same
+// push/pull the file:// tests run is exercised end to end over HTTP.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import { md5, openBackend } from "../remote/backend.mjs";
+import { openBackend } from "../remote/backend.mjs";
 import { tokenSource } from "../remote/auth.mjs";
 import { pull, push } from "../remote/sync.mjs";
-
-async function fakeGcs(t, { token = "tok", pageSize = 2 } = {}) {
-  const objects = new Map(); // `${bucket}/${name}` -> Buffer
-  const seen = [];
-  const server = http.createServer(async (req, res) => {
-    const chunks = [];
-    for await (const c of req) chunks.push(c);
-    const body = Buffer.concat(chunks);
-    const u = new URL(req.url, "http://x");
-    seen.push(`${req.method} ${u.pathname}`);
-    if (req.headers.authorization !== `Bearer ${token}`) {
-      res.writeHead(401, { "content-type": "application/json" });
-      return res.end(JSON.stringify({ error: { code: 401, message: "Invalid Credentials" } }));
-    }
-    let m;
-    if (req.method === "GET" && (m = u.pathname.match(/^\/storage\/v1\/b\/([^/]+)\/o$/))) {
-      const prefix = u.searchParams.get("prefix") || "";
-      const names = [...objects.keys()]
-        .filter((k) => k.startsWith(`${m[1]}/`))
-        .map((k) => k.slice(m[1].length + 1))
-        .filter((n) => n.startsWith(prefix))
-        .sort();
-      const start = Number(u.searchParams.get("pageToken") || 0);
-      const page = names.slice(start, start + pageSize);
-      const out = {
-        items: page.map((n) => {
-          const b = objects.get(`${m[1]}/${n}`);
-          return { name: n, size: String(b.length), md5Hash: md5(b) };
-        }),
-      };
-      if (start + pageSize < names.length) out.nextPageToken = String(start + pageSize);
-      if (!out.items.length) delete out.items;
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end(JSON.stringify(out));
-    }
-    if (req.method === "GET" && (m = u.pathname.match(/^\/storage\/v1\/b\/([^/]+)\/o\/(.+)$/)) && u.searchParams.get("alt") === "media") {
-      const b = objects.get(`${m[1]}/${decodeURIComponent(m[2])}`);
-      if (!b) {
-        res.writeHead(404);
-        return res.end("not found");
-      }
-      res.writeHead(200);
-      return res.end(b);
-    }
-    if (req.method === "POST" && (m = u.pathname.match(/^\/upload\/storage\/v1\/b\/([^/]+)\/o$/))) {
-      assert.equal(u.searchParams.get("uploadType"), "media");
-      objects.set(`${m[1]}/${u.searchParams.get("name")}`, body);
-      res.writeHead(200, { "content-type": "application/json" });
-      return res.end("{}");
-    }
-    if (req.method === "DELETE" && (m = u.pathname.match(/^\/storage\/v1\/b\/([^/]+)\/o\/(.+)$/))) {
-      const k = `${m[1]}/${decodeURIComponent(m[2])}`;
-      const had = objects.delete(k);
-      res.writeHead(had ? 204 : 404);
-      return res.end();
-    }
-    res.writeHead(400);
-    res.end("unexpected request");
-  });
-  await new Promise((r) => server.listen(0, "127.0.0.1", r));
-  t.after(() => server.close());
-  return { endpoint: `http://127.0.0.1:${server.address().port}`, objects, seen };
-}
+import { fakeGcs } from "./fake-gcs.mjs";
 
 function tmp(t, name) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), `hud-gcs-${name}-`));

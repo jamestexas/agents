@@ -80,13 +80,14 @@ test("/api/config never serves [jobs] or include, whichever file they came from"
 
 // ----------------------------------------------------------------- registry
 
-test("a loop job is its loop file; remote and serve are always declared; nothing runs unless listed", (t) => {
+test("a loop job is its loop file; remote, mail and serve are always declared; nothing runs unless listed", (t) => {
   const root = tree(t, { "loops/reviews.json": LOOP, "loops/watch.json": LOOP });
   const { jobs, run, errors } = loadJobs(root);
   assert.deepEqual(errors, []);
-  assert.deepEqual([...jobs.keys()].sort(), ["remote", "reviews", "serve", "watch"]);
+  assert.deepEqual([...jobs.keys()].sort(), ["mail", "remote", "reviews", "serve", "watch"]);
   assert.equal(jobs.get("reviews").kind, "loop");
   assert.equal(jobs.get("remote").kind, "sync");
+  assert.equal(jobs.get("mail").kind, "mail");
   assert.equal(jobs.get("serve").kind, "serve");
   assert.deepEqual(run, [], "off by default");
 });
@@ -262,6 +263,18 @@ test("sync and serve jobs run their child and record its exit", async (t) => {
   assert.match(seen[1][0], /server\.mjs$/);
   assert.equal(seen[1][2], "4870", "the server's port comes from [serve], else the default");
   assert.equal(readHeartbeat(root, "remote").last_run.exit, 3);
+});
+
+test("the mail job runs the fast mail poller with HUD_ROOT set", async (t) => {
+  const root = tree(t, { [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["mail"]\n' });
+  const { jobs, run, errors } = loadJobs(root);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(run, ["mail"]);
+  const seen = [];
+  const spawnChild = async (argv, env) => (seen.push([argv.slice(1).join(" "), env.HUD_ROOT]), 0);
+  await runJob(root, jobs.get("mail"), { once: true, spawnChild, stdout: () => {} });
+  assert.match(seen[0][0], /\/mail\.mjs poll$/);
+  assert.equal(seen[0][1], root);
 });
 
 // ------------------------------------------------------------ command, serve

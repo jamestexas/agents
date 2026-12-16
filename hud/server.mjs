@@ -70,6 +70,7 @@ import { remoteCacheDir, remoteConfig, remoteStoreRows } from "./remote/config.m
 
 // Re-exported for the `hud` script's config probe, which imports only this module.
 export { remoteConfig, remoteStoreRows };
+export { mailStatusRow } from "./remote/mail.mjs";
 import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
 import { projectInventory, projectSummaries } from "./project.mjs";
 import { jobDetail, summarize as jobSummary } from "./jobs-status.mjs";
