@@ -539,9 +539,13 @@ if [ "$(status_of core/rule-files)" = RAN ]; then
 fi
 
 # ---- packs ----------------------------------------------------------------
+# Three files, later winning per pack name (packs-match.mjs replaces a pack
+# whole): the skill's, then the repo's, then the reviewer's own in $HUD_ROOT.
+# The personal file comes last because it is the site override: a reviewer
+# whose environment a repo pack does not fit (a different remote, a missing
+# tool, a probe too heavy for their disk) replaces it there without editing
+# the repo.
 PACK_FILES=("$SKILL_DIR/packs.yaml")
-HUD="${HUD_ROOT:-$HOME/hud}"
-[ -f "$HUD/review-packs.yaml" ] && PACK_FILES+=("$HUD/review-packs.yaml")
 # Repo-local packs come from the reviewer's trusted checkout at the BASE ref, never
 # from the PR worktree: the PR author controls the worktree and probes run with
 # the reviewer's credentials. A PR cannot add or change the packs that review it.
@@ -550,6 +554,8 @@ if git -C "$REPO_DIR" show "$BASE:.claude/review-packs.yaml" > "$OUTDIR/repo-rev
 else
     rm -f "$OUTDIR/repo-review-packs.yaml"
 fi
+HUD="${HUD_ROOT:-$HOME/hud}"
+[ -f "$HUD/review-packs.yaml" ] && PACK_FILES+=("$HUD/review-packs.yaml")
 node "$HERE/packs-match.mjs" "${PACK_FILES[@]}" < "$OUTDIR/git/pack-files" > "$OUTDIR/packs.json"
 
 # Packs run concurrently, REVIEW_PACK_JOBS at a time (default 4); a pack's

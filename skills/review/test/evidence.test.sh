@@ -187,3 +187,41 @@ HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$
 # --cleanup on a path-mode run must leave the user's repo alone
 bash "$HERE/../scripts/review-evidence.sh" --cleanup "$out" 2>/dev/null
 [ -d "$repo/.git" ] && [ -f "$repo/mod/a/a.go" ] || { echo "cleanup in path mode must not touch the repo dir"; exit 1; }
+
+# Load order: skill, then the repo's file at BASE, then $HUD_ROOT's. A pack the
+# repo and the reviewer both name is the reviewer's: the personal file is the
+# site override. A repo pack nobody overrides still comes from the repo file.
+repo6="$tmp/repo6"; mkdir -p "$repo6/.claude"
+(
+    cd "$repo6"
+    git init -q -b main; git config user.email t@t; git config user.name t; git config commit.gpgsign false
+    cat > .claude/review-packs.yaml <<'YAML'
+packs:
+  shared:
+    question: "from the repo"
+    match: ["**/*.txt"]
+    probes:
+      who: 'echo repo'
+  repo-only:
+    question: "only the repo names this one"
+    match: ["**/*.txt"]
+YAML
+    echo a > a.txt; git add -A; git commit -qm base
+    git checkout -qb feature; echo b >> a.txt; git commit -qam change
+)
+hud6="$tmp/hud6"; mkdir -p "$hud6"
+cat > "$hud6/review-packs.yaml" <<'YAML'
+packs:
+  shared:
+    question: "from the reviewer"
+    match: ["**/*.txt"]
+    probes:
+      who: 'echo hud'
+YAML
+out6="$tmp/run6"
+HUD_ROOT="$hud6" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo6" --base main --head feature --out "$out6" >/dev/null 2>&1
+jq -e --arg f "$hud6/review-packs.yaml" '.matched[] | select(.name=="shared") | .source == $f and .question == "from the reviewer"' "$out6/evidence/packs.json" >/dev/null \
+    || { echo "a same-named pack must come from \$HUD_ROOT, got $(jq -c '.matched[] | select(.name=="shared") | {source, question}' "$out6/evidence/packs.json")"; exit 1; }
+jq -e '.matched[] | select(.name=="repo-only") | .source | endswith("repo-review-packs.yaml")' "$out6/evidence/packs.json" >/dev/null \
+    || { echo "a pack only the repo names must come from the repo file"; exit 1; }
+grep -qx 'hud' "$out6/evidence/probes/shared/who.out" || { echo "the reviewer's probe must be the one that ran, got: $(cat "$out6/evidence/probes/shared/who.out" 2>/dev/null)"; exit 1; }
