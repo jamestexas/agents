@@ -68,6 +68,7 @@ function loopPart(root, name, stores, now) {
           concurrent: def.caps.concurrent,
           running: counts.running ?? 0,
           ...(def.oldest ? { oldest_per_day: def.oldest.per_day, oldest_today: today(s, day, "oldest_today") } : {}),
+          ...(def.caps.usd_per_day ? { usd_per_day: def.caps.usd_per_day } : {}),
         }
       : null,
     last_tick: s.last_tick ?? null,
@@ -241,7 +242,8 @@ export function statusText(doc) {
     if (l) {
       if (l.invalid) out.push(`  invalid loop: ${l.invalid.join("; ")}`);
       if (l.caps) out.push(`  caps: ${l.caps.dispatched_today}/${l.caps.per_day} today, ${l.caps.running}/${l.caps.concurrent} running${l.caps.oldest_per_day ? `, ${l.caps.oldest_today}/${l.caps.oldest_per_day} oldest slots` : ""}`);
-      out.push(`  spend today: ${l.spend.usd === null ? "not reported" : `$${l.spend.usd.toFixed(2)} from ${l.spend.reported} act(s)${l.spend.unreported ? `, ${l.spend.unreported} not reported` : ""}`}`);
+      const budget = typeof l.caps?.usd_per_day === "number" ? l.caps.usd_per_day : null;
+      out.push(`  spend today: ${l.spend.usd === null ? `not reported${budget !== null ? ` (budget $${budget.toFixed(2)})` : ""}` : `$${l.spend.usd.toFixed(2)}${budget !== null ? ` of $${budget.toFixed(2)}` : ""} from ${l.spend.reported} act(s)${l.spend.unreported ? `, ${l.spend.unreported} not reported` : ""}`}`);
       out.push(`  ${l.last_tick ? `last tick ${l.last_tick.at}: found ${l.last_tick.found}, dispatched ${l.last_tick.dispatched}` : "never ticked"}`);
       for (const o of l.elsewhere) out.push(`  on ${o.store}: ${o.last_tick ? `last tick ${o.last_tick}` : "never ticked"}${o.ticking ? " (ticking: that machine runs it)" : ""}`);
     }

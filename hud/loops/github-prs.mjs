@@ -5,6 +5,7 @@
 //   node github-prs.mjs --query "<search>" | --pr owner/repo#N [--weight N] [...]
 //                       [--team org/slug] [--group org/slug] [--skip-reviewed-at-head] [--bot-max-lines N]
 //                       [--ci] [--review-gated <regex>] [--requested]
+//                       [--request-source slack|hand] [--despite-changes-requested]
 //
 // Each --query is a GitHub search ("is:open is:pr review-requested:@me"), and
 // each --pr names one pull request (found while it is open); a
@@ -31,9 +32,21 @@
 // call (often a quick approval), not another full review.
 //
 // With --requested, or HUD_LOOP_REQUEST=1 in the environment (the loop sets
-// it when it runs its `request` command), the item was asked for by hand:
-// neither that hold nor --skip-reviewed-at-head applies to it. The --ci hold
-// still does.
+// it when it runs its `request` command), the item was asked for:
+// --skip-reviewed-at-head does not apply to it, and the --ci hold still does.
+// Whether another person's review at the head holds it depends on who asked
+// (--request-source, or HUD_LOOP_REQUEST_SOURCE, which the loop sets):
+//   slack  someone asked in Slack: another person's approval or
+//          changes-requested at this head holds it, waiting on new commits
+//          or your call; a push re-arms the request
+//   hand   you asked: it goes past an approval, and past another person's
+//          changes-requested at this head only with
+//          --despite-changes-requested (HUD_LOOP_DESPITE_CHANGES_REQUESTED=1)
+// A changes-requested at an older head holds nothing: the review checks
+// whether it was addressed.
+//
+// Each item carries additions, deletions and changed_lines, a short
+// body_excerpt and a reviews_summary, for a loop's act.triage.
 //
 // With --ci, also held while the head's checks are failing or still running.
 // A red pull request is the author's to fix first, and a review of it can only
@@ -48,6 +61,8 @@ import fs from "node:fs";
 import { fileURLToPath } from "node:url";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
+/** How much of a pull request's description an item carries. */
+const BODY_EXCERPT = 600;
 
 const PR_FIELDS = `
       url number title body state isDraft createdAt updatedAt additions deletions headRefOid headRefName
@@ -125,7 +140,19 @@ export function ciHold(contexts, reviewGated = REVIEW_GATED) {
 
 export function parseArgs(argv, env = process.env) {
   const queries = [];
-  const opts = { skipReviewedAtHead: false, botMaxLines: null, teams: [], groups: [], ci: false, reviewGated: REVIEW_GATED, requested: env?.HUD_LOOP_REQUEST === "1" };
+  const opts = {
+    skipReviewedAtHead: false,
+    botMaxLines: null,
+    teams: [],
+    groups: [],
+    ci: false,
+    reviewGated: REVIEW_GATED,
+    requested: env?.HUD_LOOP_REQUEST === "1",
+    // Where a request came from: a Slack ask owes the same respect to a
+    // reviewer who already decided this head as an unrequested pass does.
+    requestSource: env?.HUD_LOOP_REQUEST_SOURCE === "slack" ? "slack" : "hand",
+    despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
+  };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--query") queries.push({ q: argv[++i], weight: 0 });
@@ -150,6 +177,11 @@ export function parseArgs(argv, env = process.env) {
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
     else if (a === "--ci") opts.ci = true;
     else if (a === "--requested") opts.requested = true;
+    else if (a === "--request-source") {
+      const s = argv[++i];
+      if (!["slack", "hand"].includes(s)) throw new Error(`--request-source takes slack or hand, not ${s}`);
+      opts.requestSource = s;
+    } else if (a === "--despite-changes-requested") opts.despiteChangesRequested = true;
     else if (a === "--review-gated") opts.reviewGated = new RegExp(argv[++i], "i");
     else throw new Error(`unknown argument ${a}`);
   }
@@ -193,6 +225,18 @@ export function toItem(pr, me, weight, opts) {
     groups: Object.entries(opts.members ?? {})
       .filter(([, logins]) => logins.includes(author))
       .map(([g]) => g),
+    // The diff's size, for a loop's triage (a small Slack ask is decided
+    // without a model) and for anyone reading the item.
+    additions: pr.additions ?? null,
+    deletions: pr.deletions ?? null,
+    changed_lines: pr.additions === undefined && pr.deletions === undefined ? null : (pr.additions ?? 0) + (pr.deletions ?? 0),
+    // A bounded excerpt of the description and who decided what, for a
+    // triage command's input; the full body stays on GitHub.
+    body_excerpt: String(pr.body ?? "").slice(0, BODY_EXCERPT),
+    reviews_summary: reviews
+      .filter((r) => r.author?.login && r.state !== "PENDING")
+      .slice(-10)
+      .map((r) => ({ by: r.author.login, state: r.state, at_head: r.commit?.oid === pr.headRefOid })),
   };
   const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
   // Your latest review asked for changes, at a head the PR has since moved
@@ -221,11 +265,41 @@ export function toItem(pr, me, weight, opts) {
     // Still waiting on you: a pending request to you, or to a team you named.
     const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
     const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
-    // A request is the operator asking for this review, and a block of
-    // yours at an older head is yours to lift, so neither rule below
-    // applies: both exist to spare a review nobody asked for.
-    if (opts.requested || blockingStale) {
+    // Each other person's standing decision at this head: their latest
+    // approval, changes-requested or dismissal there, a dismissal dropped.
+    const decided = new Map();
+    for (const r of [...reviews].sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)))) {
+      if (r.commit?.oid !== pr.headRefOid || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
+      if (isBot(r.author) || r.author?.login === me || r.author?.login === author) continue;
+      decided.set(r.author.login, r);
+    }
+    const standing = [...decided.values()];
+    const crAtHead = standing.find((r) => r.state === "CHANGES_REQUESTED");
+    const approvedAtHead = standing.find((r) => r.state === "APPROVED");
+    const holdOn = (r, text, kind, forWhom) => {
+      item.hold = text;
+      item.hold_kind = kind;
+      item.hold_by = r.author.login;
+      item.hold_review = r.state === "APPROVED" ? "approved" : "requested changes";
+      item.hold_for = forWhom;
+    };
+    // A block of yours at an older head is yours to lift, so no rule below
+    // applies to it: they exist to spare a review nobody asked for.
+    if (blockingStale) {
       // reviewed by someone else at this head: noted, never held or skipped
+    } else if (opts.requested && opts.requestSource === "slack" && (crAtHead || approvedAtHead)) {
+      // A Slack ask is someone else asking, not the operator deciding: a
+      // person who already approved or blocked this head has answered it.
+      // Held on this head, so a push re-arms the standing request.
+      const r = crAtHead ?? approvedAtHead;
+      const kind = waiting && !waiting.login ? "team" : "you";
+      holdOn(r, `${r.author.login} ${r.state === "APPROVED" ? "approved this head" : "requested changes at this head"}; waiting on new commits or your call`, kind, kind === "team" ? waiting.combinedSlug : "you");
+    } else if (opts.requested && crAtHead && !opts.despiteChangesRequested) {
+      // A hand request forces past an approval, but not past another
+      // person's block at this head unless the operator says so.
+      holdOn(crAtHead, `${crAtHead.author.login} requested changes at this head; waiting on new commits, or request again with --despite-changes-requested`, "you", "you");
+    } else if (opts.requested) {
+      // The operator asked: reviewed by someone else at this head is noted, never held or skipped.
     } else if (by && waiting) {
       // Someone else reviewed this head and it still waits on you: a person's
       // call (often a quick approval), not another full review.

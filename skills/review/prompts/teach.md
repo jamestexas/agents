@@ -85,3 +85,14 @@ it short and plain). It holds the verdict's reason and what the author
 should do, never ledger rows, claim ids or anything under "For you only".
 No prefix: `post.mjs` adds the policy's. Phase 7 revises it if the PR moved
 on before posting.
+
+When the verdict is APPROVE, read `{{EVIDENCE}}/pr/objections.json`: other
+people's standing objections (a latest changes-requested, at any head, or an
+unresolved thread they started). Skip the operator's own login. For every
+other login listed, `post.md` carries one line of its own, `Settles
+@<login>: <why it no longer blocks>`, citing what settled it (the fix, or the
+answer in its thread). The line is posted publicly and the `@` mentions
+them, so write it to them. If you cannot say why one is settled, the verdict
+is not APPROVE: an open objection is a blocker the PR still carries, as an
+open Blocking thread is above. `post.mjs` refuses an approval that leaves a
+login unsettled, and naming them elsewhere in the body does not count.

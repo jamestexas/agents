@@ -37,8 +37,10 @@ cat > "$bin/gh" <<'EOF'
 if [ "$1 $2" = "api graphql" ]; then
     n=""; for a in "$@"; do case "$a" in n=*) n="${a#n=}" ;; esac; done
     head="$(git -C "$FAKE_REMOTE" rev-parse "refs/pull/$n/head")"
-    base="$(git -C "$FAKE_REMOTE" rev-parse main)"
-    printf '{"data":{"repository":{"pullRequest":{"number":%s,"title":"t","state":"OPEN","author":{"login":"alice"},"headRefOid":"%s","baseRefOid":"%s","baseRefName":"main","headRefName":"pr%s"}}}}\n' "$n" "$head" "$base" "$n"
+    # A PR's base is main unless FAKE_BASE_<n> names another branch.
+    bvar="FAKE_BASE_$n"; bname="${!bvar:-main}"
+    base="$(git -C "$FAKE_REMOTE" rev-parse "$bname")"
+    printf '{"data":{"repository":{"defaultBranchRef":{"name":"main"},"pullRequest":{"number":%s,"title":"t","state":"OPEN","author":{"login":"alice"},"headRefOid":"%s","baseRefOid":"%s","baseRefName":"%s","headRefName":"pr%s"}}}}\n' "$n" "$head" "$base" "$bname" "$n"
     exit 0
 fi
 [ "$1 $2" = "pr checks" ] && { echo '[]'; exit 0; }
@@ -81,6 +83,10 @@ bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --core-only --out "$run1/reche
 [ ! -d "$wt1" ] || { echo "a --core-only recheck must not check the PR out again"; exit 1; }
 jq -e '.worktree == ""' "$run1/recheck/evidence/target.json" >/dev/null || { echo "recheck target.json must name no worktree"; exit 1; }
 [ "$(st "$run1/recheck" core/merge-base)" = RAN ] || { echo "recheck must still compute git facts"; exit 1; }
+# the fake gh answers no pr-context query, so there is no context to read
+# objections from: recorded UNAVAILABLE, not absent, and no objections.json
+[ "$(st "$run1/recheck" core/objections)" = UNAVAILABLE ] || { echo "objections without a context: $(st "$run1/recheck" core/objections)"; exit 1; }
+[ ! -f "$run1/recheck/evidence/pr/objections.json" ] || { echo "no objections.json without a context"; exit 1; }
 
 # 3. a recheck dir left by an older run (one that did check out) is cleaned too
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run1b" 2>/dev/null
@@ -154,3 +160,32 @@ grep -q 'pr1 follow-up' "$so" && grep -q 'a.txt' "$so" || { echo "since-last-rev
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --since 0123456789abcdef0123456789abcdef01234567 --out "$tmp/since2" 2>/dev/null
 [ "$(st "$tmp/since2" core/since-last-review)" = UNAVAILABLE ] || { echo "an unknown earlier head must be UNAVAILABLE"; exit 1; }
 bash "$EV" --cleanup "$tmp/since" 2>/dev/null; bash "$EV" --cleanup "$tmp/since2" 2>/dev/null
+
+# 11. Repo packs are trusted only from the default branch: a PR based on any
+# other branch, which anyone with push access can create and fill with packs,
+# gets none of them, and the run says why.
+packs_yaml='packs:
+  repo-pack:
+    question: "from the repo"
+    match: ["**/*.txt"]
+    probes:
+      who: "echo repo-pack-ran"
+'
+git -C "$src" checkout -q main
+mkdir -p "$src/.claude"; printf '%s' "$packs_yaml" > "$src/.claude/review-packs.yaml"
+git -C "$src" add .claude; git -C "$src" commit -qm "packs on main"
+git -C "$src" checkout -qb side; echo side > "$src/s.txt"; git -C "$src" add s.txt; git -C "$src" commit -qm side
+git -C "$src" checkout -qb pr5; echo five > "$src/a.txt"; git -C "$src" commit -qam pr5
+git -C "$src" checkout -qb pr6 main; echo six > "$src/a.txt"; git -C "$src" commit -qam pr6
+git -C "$remote" fetch -q "$src" "+main:main" "+side:side" "+pr5:refs/pull/5/head" "+pr6:refs/pull/6/head"
+FAKE_BASE_5=side bash "$EV" --pr acme/widget#5 --repo-dir "$clone" --out "$tmp/side" 2>/dev/null
+! jq -e '.matched[] | select(.name=="repo-pack")' "$tmp/side/evidence/packs.json" >/dev/null \
+    || { echo "a PR on a non-default base must not get repo packs: $(cat "$tmp/side/evidence/packs.json")"; exit 1; }
+grep -q 'targets side, not the default branch main' "$tmp/side/evidence/repo-review-packs.skipped" \
+    || { echo "the run must say why the repo packs were not used"; exit 1; }
+[ ! -e "$tmp/side/evidence/probes/repo-pack/who.out" ] || { echo "the base branch's pack probe must not run"; exit 1; }
+bash "$EV" --pr acme/widget#6 --repo-dir "$clone" --out "$tmp/main6" 2>/dev/null
+jq -e '.matched[] | select(.name=="repo-pack")' "$tmp/main6/evidence/packs.json" >/dev/null \
+    || { echo "a PR on the default branch keeps its repo packs: $(cat "$tmp/main6/evidence/packs.json")"; exit 1; }
+[ ! -e "$tmp/main6/evidence/repo-review-packs.skipped" ] || { echo "nothing skipped on the default branch"; exit 1; }
+bash "$EV" --cleanup "$tmp/side" 2>/dev/null; bash "$EV" --cleanup "$tmp/main6" 2>/dev/null

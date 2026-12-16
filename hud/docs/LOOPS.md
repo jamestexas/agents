@@ -78,6 +78,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `other` | `act`: items matching no lane are acted on, ranked last. `hold`: they are listed as `held` and never acted on, without an announcement each. Switch to `act` for a stretch when you want the whole queue covered | `act` |
 | `quiet` | how long a new generation must stop changing before it is acted on, so a burst of changes is one act on the last of them. Counted from the item's `changed_at`, else from when the loop first saw the generation | none |
 | `caps.per_item_per_day` | optional: fresh generations one item may start per day; a retry of a failed act does not count | no limit |
+| `caps.usd_per_day` | optional: a daily dollar budget, a positive number. Before each dispatch the loop projects the act's cost; an act that would take the day past it is held, kind `budget`. See [Spend and the daily budget](#spend-and-the-daily-budget) | no budget |
 | `caps.concurrent` | acts running at once | 2 |
 | `caps.attempts` | tries per generation before the item is deadlettered | 2 |
 | `oldest.per_day` | optional: of each day's acts, up to this many go to the oldest eligible items, oldest first, after requests and before everything else. They count toward `caps.per_day` and respect `caps.concurrent`, hours, quiet and every skip and hold except those in `oldest.holds` | off |
@@ -91,6 +92,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
 | `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
+| `act.triage` | optional: `{ cmd?, small_lines?, small_mode?, timeout? }`, deciding before each dispatch whether the act runs `fast`, `full` or not at all (`skip`). See [Triage](#triage) | off |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have; a list accepts any of its values (a mark that moves on after the act, as `["rendered", "posted"]`, stays done) | none |
 | `done.awaiting` | `{ equals, reason?, hold_kind?, check? }`: a done mark that also matches `equals` means the act finished but its result waits on the operator (a verdict rendered, not posted). The item is `held` with `reason` (filled from the mark's fields, then the item's) and `hold_kind` (default `you`, so `notify` can name it), never re-run, and a request for it stands until the mark moves on. Items recorded `done` are checked again each pass, so a result that only rendered comes back into view. `check` is a command `hud loop pending` runs to ask whether the result still waits, now (see [What waits on you](#what-waits-on-you)) | off |
@@ -178,6 +180,8 @@ item not dispatched:
 | `settling: changed Nm ago …` | the generation changed within `quiet`; it acts once it stops changing |
 | `already started N time(s) today …` | `caps.per_item_per_day` is spent for this item |
 | `outside hours` | the pass ran outside `hours` |
+| `held: budget reached: $X/$Y, …` | the act would take the day past `caps.usd_per_day`; it resumes tomorrow, or with `hud loop request <name> <ref> --over-budget` |
+| `skipped by triage: …` | `act.triage` decided this generation needs no act, with its why; a new generation is triaged again |
 | `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
 | anything else | discover's own `skip` reason |
 
@@ -251,6 +255,10 @@ lists:
   team hold (someone else reviewed at the head; it still waits on a team you
   named with `--team`) is labelled with who and which team.
 - **deadletter**: the act gave up after its attempts.
+- **held (budget)** and **skipped by triage**: the loop's own limits, listed
+  unless an explicit `--kind` leaves them out (`--kind budget`,
+  `--kind triage` list them alone). A triage skip names the request that
+  reviews the item anyway.
 
 One item held by several loops is one row naming each. Where several trees
 carry one loop's state, the one that ticked last is read. `pending` writes
@@ -275,6 +283,7 @@ hud loop run reviews              # pass after pass on `every`
 hud loop status reviews           # every item by lane, with its state and why
 hud loop status --stores          # also the loops other machines run, from their synced trees
 hud loop pending                  # what waits on you across every loop, checked now
+hud loop stats reviews            # the last 24h and 7d: acts, posted, verdicts, spend
 ```
 
 As a service, a loop is a job ([JOBS.md](JOBS.md)): list it in `[jobs] run`
@@ -320,6 +329,111 @@ interval. A request is settled once its item is done, skipped, deadlettered
 or no longer found, not when it is dispatched: a run that ends without its
 done mark, because the head moved mid-run for instance, leaves the request
 standing for the next generation. A request lapses after a day.
+
+```sh
+hud loop request reviews owner/repo#123 --over-budget                # past caps.usd_per_day, this request only
+hud loop request reviews owner/repo#123 --despite-changes-requested  # past another reviewer's block at the head
+```
+
+Each flag is stored on the request's row and applies to that request only.
+The loop tells the `request` command who asked through its environment, one
+variable per fact: `HUD_LOOP_REQUEST=1`, `HUD_LOOP_REQUEST_SOURCE=slack` or
+`hand` (`slack` when the row carries a Slack source), and
+`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`. What the bundled pull-request
+command does with them is under [`loops/github-prs.mjs`](#loopsgithub-prsmjs).
+
+## Spend and the daily budget
+
+With `act.cost_field`, each settled act's reported cost goes on its event,
+into the day's `spend` in the state, and onto one line of the act ledger.
+`hud loop status` and `hud job status` show `spend today: $X of $Y` with
+`caps.usd_per_day`, `$X` without, and `not reported` when no act reported a
+cost today, which is not a claim of $0. There is no fallback that estimates
+a cost from a transcript's tokens: the repository carries no price table,
+and tokens are not dollars.
+
+`caps.usd_per_day` is checked in planning, before each dispatch. The
+projected cost of the next act is the median of the last 20 reported act
+costs in the ledger, capped by the act's own `--max-budget-usd` when its
+command carries that flag. With no reported act yet, nothing is projected,
+and the budget binds once today's reported spend reaches it. Acts in flight
+count at the projection, and so does each act the same pass starts. An act
+that would take spent plus projected past the budget is held, kind
+`budget`, with `budget reached: $X/$Y, resumes tomorrow or with
+\`hud loop request <name> <ref> --over-budget\``. It is visible in
+`hud loop pending`, quietly, item by item. The loop says it once a day: the
+first pass that holds anything for the budget writes a `budget` event and
+runs the loop's `notify` command (whichever kinds it names), and the state
+remembers the day so later passes stay quiet. Requests count against the
+budget too, unless the request said `--over-budget`.
+
+## Stats
+
+```sh
+hud loop stats reviews          # the last 24h and 7d, for a person
+hud loop stats reviews --json   # the same, hud.loop-stats/1
+```
+
+Every number comes from what the loop already keeps, and each says where:
+
+| number | source |
+| --- | --- |
+| started | ledger acts whose `started` falls in the window, plus acts running now (`state.json`) |
+| done, failed, gave up | ledger outcomes of acts settled in the window |
+| skipped by triage | ledger lines with outcome `triage-skip` |
+| posted | done acts whose done mark, read now, no longer matches `done.awaiting` (the result left your hands). Not tracked for a loop without `done.awaiting`. A mark that a later act rewrote is read as it is now |
+| verdicts | the done mark's `verdict`, read now |
+| spend, spend per item | the ledger's `cost_usd`, summed, and summed by item id; acts that reported nothing are counted apart |
+| median start to done | over done acts |
+| modes | the triage mode each act ran in |
+
+The ledger is `loops/<name>/acts.jsonl`, one line per settled act or triage
+skip: id, generation, session, lane, started, settled, outcome (`done`,
+`failed`, `deadletter`, `triage-skip`), `cost_usd` (null when not reported),
+mode and triage when a triage decided, and the done mark's file. Once it
+passes 512 KB it is cut to its last 30 days.
+
+## Triage
+
+`act.triage` decides, before each act starts, how much act the item needs:
+
+```json
+"act": {
+  "cmd": ["claude", "-p", "/your-skill {url} --mode {mode}", "--max-budget-usd", "15"],
+  "triage": {
+    "cmd": ["claude", "-p", "--model", "haiku", "--max-budget-usd", "0.05",
+            "Read the pull request on stdin (JSON). Print one JSON line: {\"mode\": \"skip\"|\"fast\"|\"full\", \"why\": \"...\"}."],
+    "small_lines": 150,
+    "small_mode": "fast",
+    "timeout": "2m"
+  }
+}
+```
+
+- A request asked from Slack whose item changed fewer than `small_lines`
+  lines (its `changed_lines`, else `additions` + `deletions`) takes
+  `small_mode` without running the command.
+- Otherwise, with `cmd`, the command runs with the item on stdin as JSON,
+  bounded: id, title, url, repo, author, a body excerpt, the diffstat, up to
+  100 paths, a summary of the reviews, and whether and from where it was
+  requested. It prints one JSON line `{mode, why}`; a `claude -p
+  --output-format json` wrapper whose `result` holds that line is read too.
+  A failure, a timeout or no such line runs the act `full`, and the why says
+  so. Without `cmd`, `full`.
+- The mode fills `{mode}` in `act.cmd` and is set as `HUD_REVIEW_MODE` in the
+  act's environment (with triage on, it wins over a `mode` in `vars`).
+- `skip` starts nothing: the item is settled as skipped by triage for this
+  generation, with its why, shown by `status` and `pending`, and triaged
+  again when the generation moves. Its slot is given back to the day's cap.
+  A request is never skipped: a person asked, so `skip` becomes `fast` and
+  the why says so, and `hud loop request` is how to have a skipped item
+  reviewed anyway.
+- The decision is kept on the item's record (`triage`: mode, why, by
+  `small`, `cmd`, `fallback` or `default`, and the generation), written as a
+  `triage` event, and carried onto the act's ledger line. A triage command
+  that reports a cost in `act.cost_field` adds it to the day's spend.
+
+A `--dry-run` pass does not run the triage command: it would spend.
 
 ## Closing out a review asked for in Slack
 
@@ -399,7 +513,11 @@ Beside the definition, in the tree, so they sync with it:
   shows it, the acts running, and a last pass too old for the loop's `every`
   with none under way (the loop is not running).
 - `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
-  `failed`, `deadletter`, `attention`, `hold`, `error` and `tick`.
+  `failed`, `deadletter`, `attention`, `hold`, `triage`, `budget`, `error`
+  and `tick`.
+- `loops/<name>/acts.jsonl`: the act ledger, one line per settled act or
+  triage skip, for `hud loop stats` and the budget's projection (see
+  [Stats](#stats)).
 
 An act's output goes to `.generated/loops/<name>/`, which is not content.
 
@@ -441,6 +559,8 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
                                       [--team org/slug ...] [--group org/slug ...]
                                       [--skip-reviewed-at-head] [--bot-max-lines N]
                                       [--ci] [--review-gated <regex>]
+                                      [--requested] [--request-source slack|hand]
+                                      [--despite-changes-requested]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -457,8 +577,26 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   request to you, or to a `--team org/slug` you named, is still pending. It
   wants your call, often a quick approval, not another full review. A
   requested item (the loop runs its `request` command with
-  `HUD_LOOP_REQUEST=1`, or pass `--requested`) is never held or skipped for
-  this: you asked for the review.
+  `HUD_LOOP_REQUEST=1`, or pass `--requested`) is never skipped for this,
+  and whether it is held depends on who asked (`HUD_LOOP_REQUEST_SOURCE`, or
+  `--request-source slack|hand`):
+  - **asked in Slack**: when another person (not the author, not a bot, not
+    you) approved or requested changes at the current head, it is held,
+    `<login> approved this head; waiting on new commits or your call`, kind
+    `you` (or `team` when it waits on a `--team` of yours). The source is
+    still recorded. The hold is on the head, so a push re-arms the standing
+    request.
+  - **asked by hand**: it goes past another person's approval. Over another
+    person's changes-requested at the current head it is held, unless the
+    request said `--despite-changes-requested`
+    (`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`).
+  - A changes-requested at an older head holds neither: the review checks
+    whether it was addressed (and the post step refuses an approval over a
+    standing changes-requested).
+
+  Each item also carries **additions**, **deletions**, **changed_lines**, a
+  600-character **body_excerpt** and a **reviews_summary**, for a loop's
+  [triage](#triage).
   With `--ci`, also held while the head's checks are failing or still
   running: a red pull request is the author's to fix first, and one whose
   checks still run is likely to be pushed to again. The hold lifts on the

@@ -33,8 +33,11 @@
 // makes on every post, whether or not review_preview ran first: the PR is
 // still open at the head you name, the head has not moved, no person reviewed
 // since the review without the body naming them, no check fails that the
-// approval did not weigh, and the posting policy, read again at send, does
-// not make the author discuss-only or the PR your own.
+// approval did not weigh, an approval settles every other reviewer's
+// standing changes-requested or open thread by name (`Settles @<login>:
+// <why>` in the body; unreadable threads refuse it), and the posting policy,
+// read again at send, does not make the author discuss-only or the PR your
+// own. review_preview reports the same refusals, from post.mjs stage.
 //
 // A long-lived server keeps running the code it started with. Each call
 // compares the checkout (git HEAD, and the newest hud/*.mjs mtime) with what
@@ -211,12 +214,16 @@ function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.home
     const loop = requestLoop(root, args.loop);
     if (!loop) return { text: args.loop ? `loop ${args.loop} does not take requests (no "request" command)` : 'no single loop takes requests; name one', isError: true };
     let asked = '';
+    let slack = null;
     if (args.source !== undefined) {
       const added = addSource(root, args.pr, args.source, { now, roots: roots() });
       if (added.error) return { text: `source not recorded, nothing requested: ${added.error}`, isError: true };
       asked = added.added ? ` Recorded where it was asked (Slack ${added.source.channel} ${added.source.ts}).` : ' That message was already recorded as asking for it.';
+      slack = { channel: added.source.channel, ts: added.source.ts };
     }
-    addRequest(root, loop, args.pr);
+    // An ask from Slack is not a hand request: it waits when another person
+    // already reviewed the head, where a hand request goes through.
+    addRequest(root, loop, args.pr, now, slack ? { slack } : {});
     return { text: `requested ${args.pr} on ${loop}. It goes through the loop's own checks; follow it with \`hud loop status ${loop}\`.${asked}`, isError: false };
   }
   const found = findRun(root, args.pr);
@@ -241,7 +248,8 @@ function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.home
   if (name === 'review_post') {
     if (!SHA.test(args.head ?? '')) return { text: 'head must be the full 40-character sha review_preview showed', isError: true };
     // post.mjs send makes every check (open, head, policy, new reviews,
-    // failing checks) on its own, so this tool is safe without a preview.
+    // failing checks, other reviewers' standing objections) on its own, so
+    // this tool is safe without a preview.
     const sent = node('post.mjs', 'send', args.head);
     if (sent.status !== 0) return { text: sent.out, isError: true };
     // Close-out runs only after GitHub took the review. When it cannot run

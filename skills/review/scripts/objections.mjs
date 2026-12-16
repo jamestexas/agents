@@ -1,0 +1,171 @@
+#!/usr/bin/env node
+// objections.mjs — what other reviewers still hold against a PR, and whether
+// a review body settles it. One definition, used by the evidence (phase 1
+// writes evidence/pr/objections.json), by `post.mjs stage` (against the
+// run's, or the recheck's, PR context) and by `post.mjs send` (against the
+// live PR), so all three agree on what blocks an approval.
+//
+// A standing objection is, for each other person (not the viewer, not the
+// PR's author, not a bot):
+//   - changes_requested: their latest review that took a position
+//     (APPROVED, CHANGES_REQUESTED or DISMISSED; COMMENTED and PENDING take
+//     none) is CHANGES_REQUESTED, at any head. It stands until they approve
+//     or it is dismissed: a commit pushed since does not clear it on GitHub
+//     and does not clear it here.
+//   - thread: a review thread they started that is unresolved and not
+//     outdated.
+//
+// An approval goes over them only when the body names each such person on a
+// line of its own:
+//
+//   Settles @octo-reviewer: the nil check they asked for is in abc1234
+//
+// One line per login settles every objection of that login. The line is
+// public and mentions them; that is the point: the person whose objection is
+// set aside hears why.
+//
+//   objections.mjs evidence <context.json>   print the objections.json
+//                                            evidence/pr/ keeps (exit 127
+//                                            when there is no PR context)
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { isBotLogin } from './bots.mjs';
+
+const POSITION = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
+
+/**
+ * Objections other people hold.
+ * @param {object} o
+ * @param {{login: string, state: string, at?: string, commit?: string, url?: string, bot?: boolean}[]} o.reviews
+ * @param {{login: string, resolved: boolean, outdated: boolean, path?: string, line?: number, url?: string, at?: string, bot?: boolean}[]} o.threads
+ * @returns {{login: string, kind: 'changes_requested'|'thread', url?: string, path?: string, line?: number, at?: string, head?: string, at_head?: boolean}[]}
+ */
+export function standingObjections({ reviews = [], threads = [], viewer = null, author = null, head = null } = {}) {
+  const same = (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase());
+  const other = (x) => x?.login && !x.bot && !isBotLogin(x.login) && !same(x.login, viewer) && !same(x.login, author);
+  const out = [];
+  const latest = new Map();
+  const byAt = (a, b) => String(a.at ?? '').localeCompare(String(b.at ?? ''));
+  for (const r of [...reviews].filter(other).sort(byAt)) {
+    if (POSITION.has(String(r.state ?? '').toUpperCase())) latest.set(r.login.toLowerCase(), r);
+  }
+  for (const r of latest.values()) {
+    if (String(r.state).toUpperCase() !== 'CHANGES_REQUESTED') continue;
+    out.push({
+      login: r.login, kind: 'changes_requested', url: r.url ?? null, at: r.at ?? null,
+      head: r.commit ?? null, at_head: r.commit && head ? r.commit === head : null,
+    });
+  }
+  for (const t of threads.filter(other)) {
+    if (t.resolved || t.outdated) continue;
+    out.push({ login: t.login, kind: 'thread', url: t.url ?? null, path: t.path ?? null, line: t.line ?? null, at: t.at ?? null });
+  }
+  return out;
+}
+
+const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+/** The settle line for a login, as a regex over a whole body. */
+export const settleLine = (login) => new RegExp(`^\\s*[-*]?\\s*Settles\\s+@${escapeRe(login)}(?![\\w-])\\s*:\\s*\\S`, 'im');
+
+/** Splits objections into those the body settles and those it does not. */
+export function settledIn(body, objections = []) {
+  const text = String(body ?? '');
+  const settled = []; const unsettled = [];
+  for (const o of objections) (settleLine(o.login).test(text) ? settled : unsettled).push(o);
+  return { settled, unsettled };
+}
+
+/** The body's settle lines for these logins, verbatim, in order. */
+export function settleLines(body, logins) {
+  const lines = String(body ?? '').split('\n');
+  return lines.filter((l) => logins.some((who) => settleLine(who).test(l)));
+}
+
+/** One refusal per login with an unsettled objection. */
+export function refusals(unsettled) {
+  const by = new Map();
+  for (const o of unsettled) {
+    const k = o.login;
+    const e = by.get(k) ?? { cr: false, threads: 0 };
+    if (o.kind === 'changes_requested') e.cr = true; else e.threads += 1;
+    by.set(k, e);
+  }
+  return [...by].map(([who, e]) => {
+    const what = [e.cr ? 'changes-requested' : null, e.threads ? `${e.threads} open thread(s)` : null].filter(Boolean).join(' and ');
+    const verb = !e.cr && e.threads === 1 ? 'stands' : e.cr && !e.threads ? 'stands' : 'stand';
+    return `${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES`;
+  });
+}
+
+/**
+ * Reviews and threads from pr-context's document (evidence/pr/context.json).
+ * threadsKnown is false when the thread query did not run or failed.
+ */
+export function fromContext(context) {
+  const reviews = (Array.isArray(context?.reviews?.items) ? context.reviews.items : [])
+    .filter((r) => r.kind === 'review')
+    .map((r) => ({ login: r.author, state: r.state, at: r.at ?? null, commit: r.commit ?? null, url: r.url ?? null, bot: r.is_bot === true }));
+  const threads = (Array.isArray(context?.threads?.items) ? context.threads.items : []).map((t) => {
+    const first = t.comments?.[0] ?? {};
+    return { login: first.author ?? null, resolved: t.resolved ?? t.state === 'resolved', outdated: Boolean(t.outdated), path: t.path ?? null, line: t.line ?? null, url: first.url ?? null, at: first.at ?? null, bot: first.is_bot === true };
+  });
+  return {
+    reviews, threads,
+    author: context?.pr?.author ?? null,
+    reviewsKnown: ['ok', 'empty'].includes(context?.reviews?.status),
+    threadsKnown: ['ok', 'empty'].includes(context?.threads?.status),
+  };
+}
+
+/** Reviews from `gh pr view --json reviews`. */
+export function fromLiveReviews(reviews) {
+  return (Array.isArray(reviews) ? reviews : []).map((r) => ({
+    login: r?.author?.login ?? null, state: r?.state ?? null, at: r?.submittedAt ?? null,
+    commit: r?.commit?.oid ?? null, url: r?.url ?? null, bot: r?.author?.__typename === 'Bot',
+  }));
+}
+
+/** The GraphQL query send runs for the live PR's threads. */
+export const THREADS_QUERY = 'query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){pullRequest(number:$n){reviewThreads(first:100){pageInfo{hasNextPage} nodes{isResolved isOutdated path line comments(first:1){nodes{author{login __typename} url createdAt}}}}}}}';
+
+/**
+ * Threads from THREADS_QUERY's response, or {error} when it cannot be read
+ * whole: a page left unread could hold the objection that matters.
+ */
+export function fromLiveThreads(response) {
+  const conn = response?.data?.repository?.pullRequest?.reviewThreads;
+  if (!conn || !Array.isArray(conn.nodes)) return { error: 'no reviewThreads in the response' };
+  if (conn.pageInfo?.hasNextPage) return { error: 'more than 100 review threads; only the first page was read' };
+  return {
+    threads: conn.nodes.map((n) => {
+      const c = n?.comments?.nodes?.[0] ?? {};
+      return { login: c.author?.login ?? null, resolved: Boolean(n.isResolved), outdated: Boolean(n.isOutdated), path: n.path ?? null, line: n.line ?? null, url: c.url ?? null, at: c.createdAt ?? null, bot: c.author?.__typename === 'Bot' };
+    }),
+  };
+}
+
+/** The objections.json phase 1 keeps. The viewer is not known yet: no login is excluded but the author. */
+export function evidenceDoc(context, head = null) {
+  const c = fromContext(context);
+  return {
+    author: c.author,
+    head,
+    reviews_known: c.reviewsKnown,
+    threads_known: c.threadsKnown,
+    note: 'the operator\'s own login is not excluded here (unknown at phase 1); post.mjs excludes it. An APPROVE must carry `Settles @<login>: <why>` for every other login listed.',
+    objections: standingObjections({ reviews: c.reviews, threads: c.threads, author: c.author, head }),
+  };
+}
+
+function main(argv) {
+  const [verb, file, head] = argv;
+  if (verb !== 'evidence' || !file) { console.error('usage: objections.mjs evidence <context.json> [<head>]'); return 2; }
+  let context;
+  try { context = JSON.parse(fs.readFileSync(file, 'utf8')); } catch (e) { console.error(`no PR context: ${e.message}`); return 127; }
+  process.stdout.write(`${JSON.stringify(evidenceDoc(context, head ?? null), null, 2)}\n`);
+  return 0;
+}
+
+const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) process.exitCode = main(process.argv.slice(2));

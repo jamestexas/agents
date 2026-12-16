@@ -15,6 +15,13 @@
 //   hud loop pending [--audit]         what waits on you, checked now; --audit
 //                                      walks every rendered review run and
 //                                      exits 1 if pending hides one
+//   hud loop stats <name> [--json]     the last 24h and 7d: acts started,
+//                                      done, posted, verdicts, spend, spend
+//                                      per item, median time to done
+//   hud loop request <name> <ref>      one item by hand; --over-budget goes
+//                                      past caps.usd_per_day, and
+//                                      --despite-changes-requested past
+//                                      another reviewer's block at the head
 //
 // A loop is content, not config: $HUD_ROOT/loops/<name>.json (schema
 // hud.loop/1, docs/LOOPS.md). It names a `discover` command that prints the
@@ -87,6 +94,10 @@ export function validateDef(raw, name) {
   if (caps.per_item_per_day !== null && (!Number.isInteger(caps.per_item_per_day) || caps.per_item_per_day < 1)) {
     errors.push("caps.per_item_per_day must be a whole number of at least 1, or left out for no limit");
   }
+  // A daily dollar budget, optional: left out, the key stays absent.
+  if (caps.usd_per_day !== undefined && !(typeof caps.usd_per_day === "number" && Number.isFinite(caps.usd_per_day) && caps.usd_per_day > 0)) {
+    errors.push("caps.usd_per_day must be a positive number of dollars, or left out for no budget");
+  }
   if (d.vars !== undefined && !(isObject(d.vars) && Object.values(d.vars).every((v) => typeof v === "string"))) errors.push("vars must map names to strings");
   const other = d.other ?? "act";
   if (!["act", "hold"].includes(other)) errors.push(`other must be "act" or "hold", not ${JSON.stringify(d.other)}`);
@@ -136,6 +147,7 @@ export function validateDef(raw, name) {
   if (timeout === null) errors.push('act.timeout must look like "60m"');
   if (act.env !== undefined && !(isObject(act.env) && Object.values(act.env).every((v) => typeof v === "string"))) errors.push("act.env must map names to strings");
   if (act.cost_field !== undefined && (typeof act.cost_field !== "string" || !act.cost_field)) errors.push('act.cost_field must name the field an act\'s last JSON line reports its cost in, like "total_cost_usd"');
+  const triage = act.triage === undefined ? null : checkTriage(act.triage, errors);
   const done = isObject(d.done) ? d.done : null;
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
   if (done && done.equals !== undefined && !(isObject(done.equals) && Object.values(done.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push("done.equals must be an object of field: value or field: [values]");
@@ -173,7 +185,7 @@ export function validateDef(raw, name) {
       notify: notify && strList(notify.cmd) && (strList(notify.hold_kinds) || strList(notify.attention_kinds) || strList(notify.outcomes))
         ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [], outcomes: strList(notify.outcomes) ? notify.outcomes : [] }
         : null,
-      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null },
+      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null, triage },
       done: done
         ? {
             file: done.file,
@@ -192,6 +204,30 @@ export function validateDef(raw, name) {
         : null,
     },
   };
+}
+
+/** The modes a triage decides between: no act, a fast act, a full act. */
+export const TRIAGE_MODES = ["skip", "fast", "full"];
+/** A Slack ask under this many changed lines takes small_mode without the triage command. */
+export const TRIAGE_SMALL_LINES = 150;
+
+/**
+ * `act.triage` checked: an optional command that prints one JSON line
+ * `{mode, why}`, the changed-lines threshold under which a Slack ask is
+ * decided without it, the mode such an ask takes, and the command's timeout.
+ * Errors are pushed onto `errors`; the value comes back filled in either way.
+ */
+function checkTriage(raw, errors) {
+  const t = isObject(raw) ? raw : {};
+  if (!isObject(raw)) errors.push("act.triage must be an object: { cmd?, small_lines?, small_mode?, timeout? }");
+  if (t.cmd !== undefined && !(strList(t.cmd) && t.cmd.length > 0)) errors.push("act.triage.cmd must be a command: a non-empty list of strings");
+  const small = t.small_lines ?? TRIAGE_SMALL_LINES;
+  if (!Number.isInteger(small) || small < 0) errors.push("act.triage.small_lines must be a whole number of changed lines");
+  const smallMode = t.small_mode ?? "fast";
+  if (!TRIAGE_MODES.includes(smallMode)) errors.push(`act.triage.small_mode must be one of ${TRIAGE_MODES.join(", ")}`);
+  const timeout = parseDuration(t.timeout ?? "2m");
+  if (timeout === null) errors.push('act.triage.timeout must look like "2m"');
+  return { cmd: strList(t.cmd) && t.cmd.length ? t.cmd : null, small_lines: Number.isInteger(small) ? small : TRIAGE_SMALL_LINES, small_mode: TRIAGE_MODES.includes(smallMode) ? smallMode : "fast", timeout: timeout ?? 2 * MIN };
 }
 
 /**
@@ -344,7 +380,7 @@ const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempt
  * the highest-ranked go first: lane order, then the item's weight, then the
  * longest waiting.
  */
-export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map() } = {}) {
+export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map(), budget = null } = {}) {
   const t = now.getTime();
   const state = structuredClone(prev ?? emptyState(def.name));
   const day = localDay(now, def.hours?.tz);
@@ -423,6 +459,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null, done_by: null });
     }
     rec.generation = item.generation;
+    // A triage decision is about one generation: a new head is triaged again.
+    if (rec.triage && rec.triage.generation !== item.generation) delete rec.triage;
     // The item's own fields, kept so a reader (`pending`) can fill the done
     // test for an item this loop never dispatched: one held or recorded done
     // because its mark was already on disk. An act's own vars, written at
@@ -464,6 +502,15 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     }
     if (rec.status === "done") {
       skipped.push({ id: item.id, lane, reason: rec.done_by ? `done at this generation, on ${rec.done_by}` : "done at this generation" });
+      continue;
+    }
+    // Triage said this generation needs no act: settled as skipped, with
+    // its why, until the generation moves. A request goes past it: a person
+    // asked (and the request's own triage never skips, see triageFor).
+    if (rec.triage?.mode === "skip" && item.requested !== true) {
+      const why = `skipped by triage: ${rec.triage.why || "no reason given"}`;
+      Object.assign(rec, { status: "skipped", reason: why });
+      skipped.push({ id: item.id, lane, reason: why });
       continue;
     }
     if (def.other === "hold" && lane === OTHER && item.requested !== true) {
@@ -547,19 +594,42 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   let slots = Math.min(def.caps.concurrent - running, def.caps.per_day - state.dispatched_today);
   const open = inHours(def, now);
   const dispatch = [];
+  // The daily dollar budget: what reporting acts spent today, plus each act
+  // in flight and each one this pass would start at the projected cost (the
+  // median of recent reported acts, capped by the act's own
+  // --max-budget-usd). An act that would take the day past the budget is
+  // held, kind "budget", unless its request said --over-budget.
+  const cap = def.caps.usd_per_day ?? null;
+  const spentToday = state.spend?.day === day ? state.spend.usd ?? 0 : 0;
+  const projected = Math.max(0, Number(budget?.projected) || 0);
+  let committed = spentToday + projected * running;
+  let budgetHit = false;
   for (const e of ordered) {
     let reason = null;
+    let budgetHold = false;
     if (!open && e.item.requested !== true) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
     else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
     } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
+    else if (cap !== null && e.item.over_budget !== true && (spentToday >= cap || committed + projected > cap)) {
+      budgetHold = true;
+      reason = `budget reached: $${spentToday.toFixed(2)}/$${cap.toFixed(2)}, resumes tomorrow or with \`hud loop request ${def.name} ${e.item.id} --over-budget\``;
+    }
+    if (budgetHold) {
+      // Held quietly, item by item: the loop says it once a day (below).
+      Object.assign(e.rec, { status: "held", reason, hold_kind: "budget" });
+      skipped.push({ id: e.item.id, lane: e.lane, reason: `held: ${reason}` });
+      budgetHit = true;
+      continue;
+    }
     if (reason) {
       if (e.hold) Object.assign(e.rec, { status: "held", reason: e.hold });
       skipped.push({ id: e.item.id, lane: e.lane, reason: e.hold ? `held: ${e.hold}` : reason });
       continue;
     }
     slots--;
+    committed += projected;
     state.dispatched_today++;
     // A retry finishes work already started; only a fresh generation counts
     // against the item's own daily cap.
@@ -570,6 +640,11 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     e.rec.picked = e.oldest ? "oldest" : null;
     if (e.oldest) state.oldest_today++;
     dispatch.push({ item: e.item, lane: e.lane, ...(e.oldest ? { oldest: true } : {}) });
+  }
+  // Said once a day, the first pass the budget holds anything.
+  if (budgetHit && state.budget_notified_day !== day) {
+    state.budget_notified_day = day;
+    notices.push({ id: def.name, kind: "budget", hold_kind: "budget", text: `${def.name}: daily budget reached ($${spentToday.toFixed(2)} of $${cap.toFixed(2)} spent${projected ? `, next act projected at $${projected.toFixed(2)}` : ""}); holding new acts until tomorrow`, url: null, title: def.title });
   }
   return { state, dispatch, skipped, notices, open };
 }
@@ -681,11 +756,144 @@ export const REQUEST_TTL_MS = DAY_MS;
 /**
  * Asks the loop to act on one item by hand. Appended, never rewritten here,
  * so it cannot race the running loop's own writes; the next pass reads it.
+ *
+ * `opts` rides on the row and applies to this request only:
+ *   slack                       {channel, ts}: the ask came from Slack, so
+ *                               it does not force past another person's
+ *                               review at the head (see requestEnv)
+ *   over_budget                 true: dispatched past caps.usd_per_day
+ *   despite_changes_requested   true: a hand request goes past another
+ *                               person's changes-requested at the head
  */
-export function addRequest(root, name, ref, now = new Date()) {
+export function addRequest(root, name, ref, now = new Date(), opts = {}) {
   const file = requestsFile(root, name);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.appendFileSync(file, `${JSON.stringify({ ref, at: now.toISOString() })}\n`);
+  const row = { ref, at: now.toISOString() };
+  if (isObject(opts.slack) && opts.slack.channel && opts.slack.ts) row.slack = { channel: String(opts.slack.channel), ts: String(opts.slack.ts) };
+  if (opts.over_budget === true) row.over_budget = true;
+  if (opts.despite_changes_requested === true) row.despite_changes_requested = true;
+  fs.appendFileSync(file, `${JSON.stringify(row)}\n`);
+}
+
+/**
+ * The environment a request's one-item command runs with, so the discover
+ * command knows the item was asked for, where from, and what the asker
+ * waived. Explicit, one variable per fact:
+ *
+ *   HUD_LOOP_REQUEST=1                        asked for by hand or from Slack
+ *   HUD_LOOP_REQUEST_SOURCE=slack|hand        a Slack ask does not force past
+ *                                             another person's review at the head
+ *   HUD_LOOP_DESPITE_CHANGES_REQUESTED=1      a hand request goes past another
+ *                                             person's changes-requested at the head
+ */
+export function requestEnv(r = {}) {
+  return {
+    HUD_LOOP_REQUEST: "1",
+    HUD_LOOP_REQUEST_SOURCE: r.slack ? "slack" : "hand",
+    ...(r.despite_changes_requested === true ? { HUD_LOOP_DESPITE_CHANGES_REQUESTED: "1" } : {}),
+  };
+}
+
+// ------------------------------------------------------------------ the act ledger
+
+/**
+ * loops/<name>/acts.jsonl: one line per settled act (and per triage skip),
+ * so `hud loop stats` and the budget's projection have a history longer than
+ * the state's one day of spend. Fields: id, generation, session, lane,
+ * started, settled, outcome (done | failed | deadletter | triage-skip),
+ * cost_usd (null when the act reported nothing), mode and triage (when a
+ * triage decided), mark (the done mark's file, relative to the tree). Kept
+ * to ACTS_KEEP_DAYS once it passes ACTS_TRIM_BYTES.
+ */
+const actsFile = (root, name) => path.join(loopsDir(root), name, "acts.jsonl");
+export const ACTS_KEEP_DAYS = 30;
+const ACTS_TRIM_BYTES = 512 * 1024;
+
+export function appendAct(root, name, row, now = new Date()) {
+  const file = actsFile(root, name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.appendFileSync(file, `${JSON.stringify(row)}\n`);
+  let size = 0;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    return;
+  }
+  if (size <= ACTS_TRIM_BYTES) return;
+  const keep = readActs(root, name).filter((a) => now - Date.parse(a.settled ?? a.started ?? 0) < ACTS_KEEP_DAYS * DAY_MS);
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, keep.map((a) => JSON.stringify(a)).join("\n") + (keep.length ? "\n" : ""));
+  fs.renameSync(tmp, file);
+}
+
+/** Every ledger line that parses, oldest first. */
+export function readActs(root, name) {
+  let text = "";
+  try {
+    text = fs.readFileSync(actsFile(root, name), "utf8");
+  } catch {
+    return [];
+  }
+  const out = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const a = JSON.parse(line);
+      if (isObject(a) && typeof a.id === "string") out.push(a);
+    } catch {
+      /* a torn line */
+    }
+  }
+  return out;
+}
+
+const median = (xs) => {
+  if (!xs.length) return null;
+  const s = [...xs].sort((a, b) => a - b);
+  const m = Math.floor(s.length / 2);
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
+
+/** How many recent reported acts the budget's projection reads. */
+export const PROJECT_FROM = 20;
+
+/**
+ * The act's own dollar ceiling, when its command carries `--max-budget-usd N`
+ * (or `--max-budget-usd=N`), filled from the loop's vars; else null.
+ */
+export function maxBudgetOf(def) {
+  const cmd = def.act.cmd;
+  for (let i = 0; i < cmd.length; i++) {
+    let v = null;
+    if (cmd[i] === "--max-budget-usd") v = cmd[i + 1];
+    else if (cmd[i].startsWith("--max-budget-usd=")) v = cmd[i].slice("--max-budget-usd=".length);
+    if (v === null || v === undefined) continue;
+    try {
+      v = fill(v, def.vars ?? {});
+    } catch {
+      return null; // a per-item value: no single ceiling
+    }
+    const n = Number(v);
+    return Number.isFinite(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+/**
+ * What the next act is projected to cost: the median of the last
+ * PROJECT_FROM reported act costs in the ledger, capped by the act's own
+ * --max-budget-usd. With no reported act yet, 0: there is no evidence, so the
+ * budget binds only once today's reported spend reaches it.
+ */
+export function projectedCost(root, def) {
+  const costs = readActs(root, def.name)
+    .filter((a) => a.outcome !== "triage-skip" && typeof a.cost_usd === "number")
+    .slice(-PROJECT_FROM)
+    .map((a) => a.cost_usd);
+  const m = median(costs);
+  if (m === null) return 0;
+  const ceiling = maxBudgetOf(def);
+  return ceiling === null ? m : Math.min(m, ceiling);
 }
 
 /** Pending requests, newest per ref, lapsed ones dropped. */
@@ -978,22 +1186,44 @@ function settle(root, def, state, id, why) {
   const rec = state.items[id];
   if (!rec || rec.status !== "running") return;
   const vars = { ...(rec.vars ?? {}), session: rec.session };
-  let ok = false;
+  let mark = null;
   try {
-    ok = isDone(root, def, vars);
+    mark = doneMarkFile(root, def, vars);
   } catch {
-    ok = false;
+    mark = null;
   }
+  const ok = mark !== null;
   rec.finished = new Date().toISOString();
   delete rec.pid;
   delete rec.machine;
   let spent = {};
+  let cost = null;
   if (def.act.cost_field) {
-    const cost = costOf(root, def, rec);
+    cost = costOf(root, def, rec);
     addSpend(state, def, cost);
     if (cost === null) delete rec.cost_usd;
     else rec.cost_usd = cost;
     spent = cost === null ? { cost: "not reported" } : { cost_usd: cost };
+  }
+  // One ledger line per settled act, whatever the outcome, for stats and
+  // the budget's projection. A failed ledger write never fails the settle.
+  const outcome = ok ? "done" : (rec.attempts ?? 0) + 1 >= def.caps.attempts ? "deadletter" : "failed";
+  try {
+    appendAct(root, def.name, {
+      id,
+      generation: rec.generation ?? null,
+      session: rec.session ?? null,
+      lane: rec.lane ?? null,
+      started: rec.started ?? null,
+      settled: rec.finished,
+      outcome,
+      cost_usd: cost,
+      ...(rec.mode ? { mode: rec.mode } : {}),
+      ...(rec.triage ? { triage: { mode: rec.triage.mode, by: rec.triage.by, why: rec.triage.why } } : {}),
+      ...(mark ? { mark: path.relative(root, mark.file) } : {}),
+    });
+  } catch {
+    /* the ledger is a record, not the outcome */
   }
   if (ok) {
     Object.assign(rec, { status: "done", reason: null, next_at: null });
@@ -1066,14 +1296,15 @@ export function stillRunning(rec, timeoutMs, { now = Date.now(), machine = machi
   return rec.pid ? isAlive(rec.pid) : true;
 }
 
-function dispatchOne(root, def, state, { item, lane, oldest = false }, onExit) {
+function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null }, onExit) {
   const session = crypto.randomUUID();
   // Template values, last wins: the item's own fields, the loop's vars, the
-  // lane's vars, then the act's session, lane and root.
+  // lane's vars, then the act's session, lane and root, and the triage's
+  // mode when one decided.
   const laneVars = laneVarsFor(item, lane, def.lanes);
-  const vars = varsFor(item, { ...def.vars, ...laneVars, session, lane, root });
+  const vars = varsFor(item, { ...def.vars, ...laneVars, session, lane, root, ...(mode ? { mode } : {}) });
   const argv = def.act.cmd.map((a) => fill(a, vars));
-  const env = { ...process.env, HUD_ROOT: root };
+  const env = { ...process.env, HUD_ROOT: root, ...(mode ? { HUD_REVIEW_MODE: mode } : {}) };
   for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
   const dir = logDir(root, def.name);
   fs.mkdirSync(dir, { recursive: true });
@@ -1092,8 +1323,9 @@ function dispatchOne(root, def, state, { item, lane, oldest = false }, onExit) {
     reason: null,
     log: path.relative(root, log),
     vars: Object.fromEntries(Object.entries(vars).filter(([k]) => !["machinery", "root"].includes(k))),
+    mode,
   });
-  appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, ...(oldest ? { oldest: true } : {}), generation: item.generation, session, url: rec.url, title: rec.title });
+  appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, ...(oldest ? { oldest: true } : {}), ...(mode ? { mode } : {}), generation: item.generation, session, url: rec.url, title: rec.title });
   children.set(item.id, child);
   const timer = setTimeout(() => {
     child.timedOut = true;
@@ -1110,11 +1342,133 @@ function dispatchOne(root, def, state, { item, lane, oldest = false }, onExit) {
   });
 }
 
+// ------------------------------------------------------------------ triage
+
+/** How much of an item's text a triage command is shown. */
+const TRIAGE_PATHS = 100;
+
+/** An item's changed lines: its own changed_lines, else additions + deletions, else null. */
+export function changedLines(item) {
+  if (Number.isFinite(item.changed_lines)) return item.changed_lines;
+  if (Number.isFinite(item.additions) || Number.isFinite(item.deletions)) return (Number(item.additions) || 0) + (Number(item.deletions) || 0);
+  return null;
+}
+
+/** What a triage command reads on stdin: what the item has, bounded. */
+export function triageInput(item) {
+  const paths = strList(item.paths) ? item.paths : [];
+  return {
+    id: item.id,
+    title: item.title ?? null,
+    url: item.url ?? null,
+    repo: item.repo ?? null,
+    author: item.author ?? null,
+    body: typeof item.body_excerpt === "string" ? item.body_excerpt : null,
+    diffstat: { additions: item.additions ?? null, deletions: item.deletions ?? null, changed_lines: changedLines(item), files: paths.length },
+    paths: paths.slice(0, TRIAGE_PATHS),
+    reviews: Array.isArray(item.reviews_summary) ? item.reviews_summary.slice(0, 20) : [],
+    requested: item.requested === true,
+    request_source: item.request_source ?? null,
+  };
+}
+
+/** Runs a triage command with `input` on stdin; resolves `{code, stdout, stderr}`, code null when it could not run or timed out. */
+function execTriage(argv, input, { cwd, env, timeout }) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+    } catch (e) {
+      return resolve({ code: null, stdout: "", stderr: e.message });
+    }
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      child.kill("SIGTERM");
+    }, timeout);
+    child.stdout.on("data", (b) => (stdout = (stdout + b).slice(-64 * 1024)));
+    child.stderr.on("data", (b) => (stderr = (stderr + b).slice(-8 * 1024)));
+    child.on("error", (e) => {
+      clearTimeout(timer);
+      resolve({ code: null, stdout, stderr: e.message });
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({ code: timedOut ? null : code, stdout, stderr: timedOut ? `timed out after ${Math.round(timeout / 1000)}s` : stderr });
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+/**
+ * A triage command's answer: the last JSON object it printed with a `mode`,
+ * or one inside a `result` string (`claude -p --output-format json` wraps the
+ * model's text that way). Null when there is none or the mode is not one of
+ * TRIAGE_MODES.
+ */
+export function parseTriage(stdout) {
+  const obj = lastJsonObject(stdout);
+  let ans = obj;
+  if (isObject(obj) && typeof obj.mode !== "string" && typeof obj.result === "string") {
+    const inner = obj.result.replace(/```(?:json)?/g, "").trim();
+    ans = lastJsonObject(inner);
+  }
+  if (!isObject(ans) || !TRIAGE_MODES.includes(ans.mode)) return null;
+  return { mode: ans.mode, why: typeof ans.why === "string" ? ans.why.slice(0, 500) : "", report: obj };
+}
+
+/**
+ * The mode an item's act runs in, decided before it is dispatched, or null
+ * when the loop has no act.triage:
+ *
+ *   small     a Slack-asked request under small_lines changed lines takes
+ *             small_mode without running the command
+ *   cmd       the triage command's own answer
+ *   fallback  the command failed, timed out or printed no mode: "full"
+ *   default   no command and not small: "full"
+ *
+ * A request is never skipped: a person asked, so a "skip" becomes "fast",
+ * and says so. Returns `{mode, why, by, cost_usd?}`.
+ */
+export async function triageFor(root, def, item, { runTriage = execTriage } = {}) {
+  const t = def.act.triage;
+  if (!t) return null;
+  const lines = changedLines(item);
+  if (item.requested === true && item.request_source === "slack" && lines !== null && lines < t.small_lines) {
+    return { mode: t.small_mode === "skip" ? "fast" : t.small_mode, why: `a Slack ask of ${lines} changed lines, under ${t.small_lines}`, by: "small" };
+  }
+  if (!t.cmd) return { mode: "full", why: "no triage command", by: "default" };
+  let decided;
+  let argv;
+  try {
+    argv = t.cmd.map((a) => fill(a, varsFor(item, { ...def.vars, root })));
+  } catch (e) {
+    return { mode: "full", why: `triage failed: ${e.message}`, by: "fallback" };
+  }
+  const r = await runTriage(argv, triageInput(item), { cwd: expandHome(def.act.cwd) || root, env: { ...process.env, HUD_ROOT: root }, timeout: t.timeout });
+  const parsed = r.code === 0 ? parseTriage(r.stdout) : null;
+  if (!parsed) {
+    const why = r.code === 0 ? "printed no {mode, why} line" : String(r.stderr ?? "").trim().split("\n").pop() || `exited ${r.code}`;
+    decided = { mode: "full", why: `triage failed: ${why}`, by: "fallback" };
+  } else decided = { mode: parsed.mode, why: parsed.why, by: "cmd" };
+  // What the triage itself cost, when it reports it in the act's cost field.
+  if (def.act.cost_field && parsed?.report) {
+    let v = parsed.report;
+    for (const k of def.act.cost_field.split(".")) v = isObject(v) ? v[k] : undefined;
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) decided.cost_usd = v;
+  }
+  if (decided.mode === "skip" && item.requested === true) Object.assign(decided, { mode: "fast", why: `triage said skip (${decided.why || "no reason"}); requested, so fast` });
+  return decided;
+}
+
 /**
  * One pass: reap, discover, plan, dispatch. With dryRun, discover and plan
  * run and nothing is written or started. Returns the plan.
  */
-export async function tick(root, name, { dryRun = false, discover = runDiscover, discoverOne, now = new Date(), onSettled } = {}) {
+export async function tick(root, name, { dryRun = false, discover = runDiscover, discoverOne, now = new Date(), onSettled, runTriage } = {}) {
   const { def, errors } = loadDef(root, name);
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
@@ -1145,16 +1499,17 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   // marks), ahead of the rest, outside hours, outside every lane, and without
   // waiting out `quiet`. Each is settled once its item is done, skipped,
   // deadlettered or gone; a dispatch alone does not settle it.
-  // HUD_LOOP_REQUEST=1 tells the command the item was asked for, so it can
-  // drop the rules that only exist to spare reviews nobody asked for.
-  const one = discoverOne ?? ((ref) => runDiscover(root, def, def.request, { ref }, { HUD_LOOP_REQUEST: "1" }));
+  // requestEnv tells the command the item was asked for, where from, and
+  // what the asker waived, so it can drop the rules that only exist to spare
+  // reviews nobody asked for, and keep the ones a Slack ask still owes.
+  const one = discoverOne ?? ((ref, r) => runDiscover(root, def, def.request, { ref }, requestEnv(r)));
   const requests = def.request ? readRequests(root, name, now) : [];
   const requestedIds = new Map();
   const settledRefs = new Set();
   for (const r of requests) {
     let items;
     try {
-      items = await one(r.ref);
+      items = await one(r.ref, r);
     } catch (e) {
       if (!dryRun) appendEvent(root, name, { event: "error", reason: `request ${r.ref}: ${e.message}` });
       continue;
@@ -1163,7 +1518,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     for (const item of items) {
       if (!isObject(item) || typeof item.id !== "string") continue;
       found = found.filter((f) => f?.id !== item.id);
-      found.push({ ...item, requested: true });
+      found.push({ ...item, requested: true, request_source: r.slack ? "slack" : "hand", ...(r.over_budget === true ? { over_budget: true } : {}) });
       requestedIds.set(item.id, r.ref);
     }
   }
@@ -1188,16 +1543,55 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     const timeout = loadDef(root, other).def?.act.timeout ?? 60 * MIN;
     for (const [id, rec] of Object.entries(readState(root, other).items)) if (stillRunning(rec, timeout)) busy.set(id, other);
   }
-  const p = plan(def, state, found, now, { doneAlready, busy });
-  const reasons = {};
-  for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
-  p.state.last_tick = { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open, took_ms: Date.now() - startedAt };
+  const budget = def.caps.usd_per_day ? { projected: projectedCost(root, def) } : null;
+  const p = plan(def, state, found, now, { doneAlready, busy, budget });
+  const lastTick = () => {
+    const reasons = {};
+    for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
+    return { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open, took_ms: Date.now() - startedAt };
+  };
+  p.state.last_tick = lastTick();
   delete p.state.tick_in_progress;
   if (dryRun) return { def, ...p };
-  // An act that ended while this pass awaited discover was settled on disk
-  // by its exit handler; this pass's copy still says running. Without this,
-  // the write below would put `running` back over its outcome until the
-  // next pass reaped it again.
+  // Triage: each act the plan picked gets its mode before it starts. A
+  // "skip" settles the item for this generation without an act and gives
+  // back the slot the plan counted for it.
+  if (def.act.triage) {
+    const day = localDay(now, def.hours?.tz);
+    const kept = [];
+    for (const d of p.dispatch) {
+      const rec = p.state.items[d.item.id];
+      const t = await triageFor(root, def, d.item, runTriage ? { runTriage } : {});
+      rec.triage = { ...t, generation: d.item.generation, at: new Date().toISOString() };
+      appendEvent(root, name, { event: "triage", id: d.item.id, generation: d.item.generation, mode: t.mode, by: t.by, why: t.why, ...(t.cost_usd !== undefined ? { cost_usd: t.cost_usd } : {}) });
+      if (t.cost_usd !== undefined) {
+        // Triage spends too; it counts in the day's dollars, not as an act.
+        if (p.state.spend?.day !== day) p.state.spend = { day, usd: 0, reported: 0, unreported: 0 };
+        p.state.spend.usd = Math.round((p.state.spend.usd + t.cost_usd) * 1e6) / 1e6;
+      }
+      if (t.mode !== "skip") {
+        kept.push({ ...d, mode: t.mode });
+        continue;
+      }
+      p.state.dispatched_today = Math.max(0, p.state.dispatched_today - 1);
+      if (rec.attempts === 0 && rec.started_day === day) rec.started_today = Math.max(0, (rec.started_today ?? 1) - 1);
+      if (d.oldest) p.state.oldest_today = Math.max(0, (p.state.oldest_today ?? 1) - 1);
+      const why = `skipped by triage: ${t.why || "no reason given"}`;
+      Object.assign(rec, { status: "skipped", reason: why, picked: null, finished: new Date().toISOString() });
+      p.skipped.push({ id: d.item.id, lane: d.lane, reason: why });
+      try {
+        appendAct(root, name, { id: d.item.id, generation: d.item.generation, session: null, lane: d.lane, started: null, settled: rec.finished, outcome: "triage-skip", cost_usd: t.cost_usd ?? null, mode: "skip", triage: { mode: t.mode, by: t.by, why: t.why } });
+      } catch {
+        /* the ledger is a record, not the outcome */
+      }
+    }
+    p.dispatch = kept;
+    p.state.last_tick = lastTick();
+  }
+  // An act that ended while this pass awaited discover (or triage) was
+  // settled on disk by its exit handler; this pass's copy still says running.
+  // Without this, the write below would put `running` back over its outcome
+  // until the next pass reaped it again.
   keepSettled(readState(root, name), p.state);
   for (const d of p.dispatch) {
     dispatchOne(root, def, p.state, d, (id, why) => {
@@ -1218,11 +1612,14 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   }
   dropRequests(root, name, settledRefs, now);
   for (const n of p.notices) {
-    appendEvent(root, name, { event: n.kind === "hold" ? "hold" : "attention", ...n });
-    if (n.kind === "hold" && def.notify?.hold_kinds.includes(n.hold_kind)) runNotify(root, name, def, n);
+    appendEvent(root, name, { event: n.kind === "hold" ? "hold" : n.kind === "budget" ? "budget" : "attention", ...n });
+    // The budget is the loop's own limit, said once a day to whatever notify
+    // the loop has, whichever kinds it names.
+    if (n.kind === "budget" && def.notify) runNotify(root, name, def, n);
+    else if (n.kind === "hold" && def.notify?.hold_kinds.includes(n.hold_kind)) runNotify(root, name, def, n);
     else if (n.kind === "attention" && n.attention_kind && def.notify?.attention_kinds.includes(n.attention_kind)) runNotify(root, name, def, n);
   }
-  appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open });
+  appendEvent(root, name, { event: "tick", found: found.length, dispatched: p.dispatch.length, skipped: p.state.last_tick.skipped, in_hours: p.open });
   writeState(root, name, p.state);
   return { def, ...p };
 }
@@ -1408,6 +1805,23 @@ export function tickNotes(s, def, now = new Date()) {
   return out;
 }
 
+/**
+ * Today's spend in a person's words, or null for a loop that neither reads a
+ * cost nor has a budget: "spend today: $X of $Y" with caps.usd_per_day, else
+ * "$X"; "not reported" when no act reported a cost today, which is not $0.
+ */
+export function spendLine(state, def, now = new Date()) {
+  const cap = def.caps.usd_per_day ?? null;
+  if (!def.act.cost_field && cap === null) return null;
+  const day = localDay(now, def.hours?.tz);
+  const s = state.spend?.day === day ? state.spend : null;
+  const usd = s && (s.reported || s.usd) ? s.usd : null;
+  const of = cap !== null ? ` of $${cap.toFixed(2)}` : "";
+  const extra = s?.unreported ? `, ${s.unreported} act(s) not reported` : "";
+  const held = cap !== null && state.budget_notified_day === day ? "; budget reached, new acts held until tomorrow" : "";
+  return usd === null ? `spend today: not reported${cap !== null ? ` (budget $${cap.toFixed(2)})` : ""}${extra}${held}` : `spend today: $${usd.toFixed(2)}${of}${extra}${held}`;
+}
+
 function statusText(root, name, store = null, now = new Date()) {
   const { def, errors } = loadDef(root, name);
   const s = readState(root, name);
@@ -1419,6 +1833,8 @@ function statusText(root, name, store = null, now = new Date()) {
   const yours = Object.values(s.items).filter((r) => r.status === "held" && r.hold_kind === "you").length;
   if (yours) out.push(`${yours} held for you as of the last tick; \`hud loop pending\` checks them now`);
   if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.oldest ? `${s.oldest_today ?? 0}/${def.oldest.per_day} oldest slots, ` : ""}${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
+  const sp = def ? spendLine(s, def, now) : null;
+  if (sp) out.push(sp);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}${typeof t.took_ms === "number" ? `, took ${Math.round(t.took_ms / 1000)}s` : ""}` : "never ticked");
   out.push(...tickNotes(s, def, now));
@@ -1429,6 +1845,130 @@ function statusText(root, name, store = null, now = new Date()) {
     if (!inLane.length) continue;
     out.push("", `## ${lane} (${inLane.length})`);
     for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.picked === "oldest" && r.status === "running" ? "  [oldest slot]" : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
+  }
+  return out.join("\n");
+}
+
+// ------------------------------------------------------------------ stats
+
+export const STATS_SCHEMA = "hud.loop-stats/1";
+const STATS_WINDOWS = [
+  ["24h", DAY_MS],
+  ["7d", 7 * DAY_MS],
+];
+
+/**
+ * A loop's last 24 hours and 7 days, from what it already keeps. Sources,
+ * per number:
+ *
+ *   started        ledger acts whose `started` is in the window, plus acts
+ *                  running now (state.json) that started in it
+ *   done, failed,  ledger outcomes of acts settled in the window; triage
+ *   deadletter,    skips are ledger lines too (outcome triage-skip)
+ *   triage_skips
+ *   posted         done acts whose done mark, read now, no longer matches
+ *                  done.awaiting (the result left the operator's hands);
+ *                  null when the loop has no done.awaiting. A mark a later
+ *                  act rewrote is read as it is now
+ *   verdicts       the done mark's `verdict`, read now, per done act
+ *   spend          the ledger's cost_usd: acts and triage that reported a
+ *                  cost; `unreported` counts acts that did not. Never a
+ *                  price-table estimate: tokens are not dollars
+ *   per_item       reported spend summed by item id
+ *   median_minutes start to settle, over done acts
+ *   modes          the triage mode each act ran in
+ */
+export function stats(root, name, { now = new Date() } = {}) {
+  const { def } = loadDef(root, name);
+  const acts = readActs(root, name);
+  const state = readState(root, name);
+  const t = now.getTime();
+  const at = (iso) => Date.parse(iso ?? "");
+  const aw = def?.done?.awaiting ?? null;
+  const markOf = (a) => {
+    if (!a.mark) return null;
+    try {
+      const data = JSON.parse(fs.readFileSync(path.resolve(root, a.mark), "utf8"));
+      return isObject(data) ? data : null;
+    } catch {
+      return null;
+    }
+  };
+  const awaits = (data) =>
+    Object.entries(aw.equals).every(([k, v]) => {
+      const want = Array.isArray(v) ? v : [v];
+      // A templated value cannot be filled without the act's vars: no match.
+      return want.some((w) => !(typeof w === "string" && w.includes("{")) && data[k] === w);
+    });
+  const windows = {};
+  for (const [label, ms] of STATS_WINDOWS) {
+    const since = t - ms;
+    const inWindow = (iso) => {
+      const x = at(iso);
+      return !Number.isNaN(x) && x >= since && x <= t;
+    };
+    const settled = acts.filter((a) => inWindow(a.settled));
+    const runs = settled.filter((a) => a.outcome !== "triage-skip");
+    const done = runs.filter((a) => a.outcome === "done");
+    const runningNow = Object.values(state.items).filter((r) => r.status === "running" && inWindow(r.started)).length;
+    const started = acts.filter((a) => a.outcome !== "triage-skip" && inWindow(a.started)).length + runningNow;
+    let posted = aw ? 0 : null;
+    let unknownMarks = 0;
+    const verdicts = {};
+    const seen = new Set();
+    for (const a of done) {
+      const key = `${a.id}@${a.generation}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const data = markOf(a);
+      if (!data) {
+        unknownMarks++;
+        continue;
+      }
+      if (typeof data.verdict === "string") verdicts[data.verdict] = (verdicts[data.verdict] ?? 0) + 1;
+      if (aw && !awaits(data)) posted++;
+    }
+    const reported = settled.filter((a) => typeof a.cost_usd === "number");
+    const usd = Math.round(reported.reduce((n, a) => n + a.cost_usd, 0) * 1e6) / 1e6;
+    const perItem = {};
+    for (const a of reported) perItem[a.id] = Math.round(((perItem[a.id] ?? 0) + a.cost_usd) * 1e6) / 1e6;
+    const items = Object.keys(perItem).length;
+    const minutes = done.map((a) => (at(a.settled) - at(a.started)) / MIN).filter((m) => Number.isFinite(m) && m >= 0);
+    const med = median(minutes);
+    const modes = {};
+    for (const a of settled) if (a.mode) modes[a.mode] = (modes[a.mode] ?? 0) + 1;
+    windows[label] = {
+      started,
+      done: done.length,
+      failed: runs.filter((a) => a.outcome === "failed").length,
+      deadletter: runs.filter((a) => a.outcome === "deadletter").length,
+      triage_skips: settled.length - runs.length,
+      posted,
+      marks_unreadable: unknownMarks,
+      verdicts,
+      spend: { usd: reported.length ? usd : null, reported: reported.length, unreported: runs.filter((a) => typeof a.cost_usd !== "number").length },
+      per_item: perItem,
+      usd_per_item: items ? Math.round((usd / items) * 1e4) / 1e4 : null,
+      median_minutes: med === null ? null : Math.round(med * 10) / 10,
+      modes,
+    };
+  }
+  return { schema: STATS_SCHEMA, loop: name, at: now.toISOString(), budget_usd_per_day: def?.caps.usd_per_day ?? null, today: def ? spendLine(state, def, now) : null, windows };
+}
+
+/** stats() as lines for a person. */
+export function statsText(doc) {
+  const out = [`# ${doc.loop}: stats, from loops/${doc.loop}/acts.jsonl and state.json (as of ${doc.at})`];
+  if (doc.today) out.push(doc.today);
+  const mix = (o) => Object.entries(o).map(([k, v]) => `${k} ${v}`).join(", ");
+  for (const [label, w] of Object.entries(doc.windows)) {
+    out.push("", `## last ${label}`);
+    out.push(`started ${w.started}; done ${w.done}, failed ${w.failed}, gave up ${w.deadletter}, skipped by triage ${w.triage_skips}`);
+    out.push(`posted ${w.posted === null ? "not tracked (no done.awaiting)" : w.posted}${w.marks_unreadable ? ` (${w.marks_unreadable} done mark(s) gone or unreadable)` : ""}${Object.keys(w.verdicts).length ? `; verdicts ${mix(w.verdicts)}` : ""}`);
+    out.push(`spend ${w.spend.usd === null ? "not reported" : `$${w.spend.usd.toFixed(2)} from ${w.spend.reported} report(s)`}${w.spend.unreported ? `, ${w.spend.unreported} act(s) not reported` : ""}${w.usd_per_item !== null ? `; $${w.usd_per_item.toFixed(2)} per item over ${Object.keys(w.per_item).length}` : ""}`);
+    const top = Object.entries(w.per_item).sort((a, b) => b[1] - a[1]).slice(0, 5);
+    for (const [id, usd] of top) out.push(`  $${usd.toFixed(2)}  ${id}`);
+    out.push(`median start to done ${w.median_minutes === null ? "n/a" : `${w.median_minutes}m`}${Object.keys(w.modes).length ? `; modes ${mix(w.modes)}` : ""}`);
   }
   return out.join("\n");
 }
@@ -1479,7 +2019,11 @@ function execCheck(argv, { cwd, env }) {
  * hide work. Reads only: nothing here writes a tree or a store.
  */
 export async function pending(root, { kinds, check = true, listStores, runCheck = execCheck, now = new Date() } = {}) {
+  // The loop's own limits (a budget hold, a triage skip) are listed by
+  // default; an explicit --kind lists them only when it names them.
+  const explicit = Array.isArray(kinds) && kinds.length > 0;
   kinds ??= pendingKinds(root);
+  const showLimit = (k) => !explicit || kinds.includes(k);
   const trees = treesFor(root, { stores: true, listStores });
   // A loop runs on one machine; where several trees carry its state, the one
   // that ticked last is the live one.
@@ -1514,6 +2058,14 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
         items.push({ ...base, kind: "deadletter" });
         continue;
       }
+      if (rec.status === "held" && rec.hold_kind === "budget") {
+        if (showLimit("budget")) items.push({ ...base, kind: "held", label: rec.reason ?? null });
+        continue;
+      }
+      if (rec.status === "skipped" && rec.triage?.mode === "skip") {
+        if (showLimit("triage")) items.push({ ...base, kind: "triage", hold_kind: "triage", since: rec.triage.at ?? base.since });
+        continue;
+      }
       // A record held as awaiting whose mark no longer says so: the mark
       // moved on (posted through the review tools), so nothing waits.
       if (rec.status !== "held" || rec.awaiting || !kinds.includes(rec.hold_kind ?? "")) continue;
@@ -1546,7 +2098,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   // One row per item: several loops can hold the same one. The row that says
   // most wins (a result to act on, then a give-up, then a hold), naming every
   // loop that has it.
-  const RANK = { awaiting: 0, deadletter: 1, held: 2 };
+  const RANK = { awaiting: 0, deadletter: 1, held: 2, triage: 3 };
   const byId = new Map();
   for (const r of items.filter((r) => !r.handled)) {
     const prev = byId.get(r.id);
@@ -1764,8 +2316,8 @@ export function pendingText(doc) {
   const short = (h) => (h ? String(h).slice(0, 8) : null);
   const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
   for (const r of doc.items) {
-    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
-    const why = r.kind === "awaiting" ? null : r.label ?? r.reason;
+    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.kind === "triage" ? `skipped by triage${r.head ? ` at ${short(r.head)}` : ""}` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
+    const why = r.kind === "awaiting" ? null : r.kind === "triage" ? `${r.reason ?? ""}${r.loop ? ` (\`hud loop request ${r.loop} ${r.id}\` reviews it anyway)` : ""}` : r.label ?? r.reason;
     out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${why ? `  ${why}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
     if (r.closeout_missed) out.push(`      close-out did not run: ${r.closeout_missed.reason} (react by hand, then \`hud loop sources ${r.id} --closed\`)`);
     if (r.url) out.push(`      ${r.url}`);
@@ -1819,6 +2371,8 @@ const USAGE = `usage: hud loop list
        hud loop run <name> [--once]
        hud loop status [<name>] [--json | --rows] [--stores]
        hud loop request <name> <ref> [--slack-channel <id> --slack-ts <ts> [--permalink <url>] [--from <id>]]
+                        [--over-budget] [--despite-changes-requested]
+       hud loop stats <name> [--json]
        hud loop pending [--json] [--no-check] [--kind <hold kind>]...
        hud loop pending --audit [--json]
        hud loop sources <ref> [--json | --closed]
@@ -1850,8 +2404,8 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       const p = await tick(root, need(), { dryRun: flags.has("--dry-run") });
       const w = (s) => process.stdout.write(s + "\n");
       w(`${flags.has("--dry-run") ? "would dispatch" : "dispatched"} ${p.dispatch.length}${p.open ? "" : " (outside hours)"}:`);
-      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.oldest ? "  [oldest slot]" : ""}${d.item.title ? `  ${d.item.title}` : ""}`);
-      for (const n of p.notices) w(`  attention ${n.id}: ${n.text}`);
+      for (const d of p.dispatch) w(`  ${d.lane.padEnd(14)} ${d.item.id}${d.oldest ? "  [oldest slot]" : ""}${d.mode ? `  [${d.mode}]` : ""}${d.item.title ? `  ${d.item.title}` : ""}`);
+      for (const n of p.notices) w(n.kind === "budget" ? `  budget: ${n.text}` : `  attention ${n.id}: ${n.text}`);
       w(`waiting ${p.skipped.length}:`);
       for (const s of p.skipped) w(`  ${s.lane.padEnd(14)} ${s.id}  — ${s.reason}`);
       return 0;
@@ -1875,8 +2429,22 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         const added = addSource(root, ref, raw, { roots: treesFor(root, { stores: true }).map((t) => t.root) });
         if (added.error) throw new Error(`source not recorded: ${added.error}`);
       }
-      addRequest(root, name, ref);
-      process.stdout.write(`requested ${ref} on ${name}${slack ? ` (asked in Slack ${values["--slack-channel"]} ${values["--slack-ts"]})` : ""}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
+      const overBudget = flags.has("--over-budget");
+      const despiteCr = flags.has("--despite-changes-requested");
+      addRequest(root, name, ref, new Date(), {
+        ...(slack ? { slack: { channel: values["--slack-channel"], ts: values["--slack-ts"] } } : {}),
+        ...(overBudget ? { over_budget: true } : {}),
+        ...(despiteCr ? { despite_changes_requested: true } : {}),
+      });
+      const waived = [overBudget && "past the daily budget", despiteCr && "past another reviewer's changes-requested at the head"].filter(Boolean);
+      process.stdout.write(`requested ${ref} on ${name}${slack ? ` (asked in Slack ${values["--slack-channel"]} ${values["--slack-ts"]})` : ""}${waived.length ? `, ${waived.join(" and ")}` : ""}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
+      return 0;
+    }
+    case "stats": {
+      const n = need();
+      if (!fs.existsSync(defFile(root, n))) throw new Error(`no loop ${n}: ${defFile(root, n)} does not exist`);
+      const doc = stats(root, n);
+      process.stdout.write((flags.has("--json") ? JSON.stringify(doc, null, 2) : statsText(doc)) + "\n");
       return 0;
     }
     case "sources": {
