@@ -1,20 +1,25 @@
 #!/usr/bin/env bash
 # newproj.sh [-b branch] <name> [path]
 #
-# One project = one git worktree = one tmux session = one Claude Code session,
-# all called <name>.
+# One project = one git worktree = one tmux or Rex session = one Claude Code
+# session, all called <name>.
 #
 #   repo      the repo [path] is in (any directory of it, or of one of its
 #             worktrees); default the current directory
 #   worktree  <repo>-<name>, beside the repo's main checkout
 #   branch    -b <branch>, default $NEWPROJ_BRANCH_PREFIX<name> (prefix default
 #             $USER/); reused if it exists, otherwise cut from the base (below)
-#   tmux      session <name>, started in the worktree, its first window "claude"
+#   session   <name> in the configured multiplexer, started in the worktree,
+#             its first window "claude"
 #   claude    started with -n <name>; in a worktree that already existed it
 #             continues the latest conversation there instead
 #
-# Rerunning it is safe: an existing worktree is reused, and an existing tmux
-# session is switched to.
+# The multiplexer is $AGENTS_MUX, else `mux=` in
+# ${XDG_CONFIG_HOME:-~/.config}/agents/config, else tmux: `mux=tmux` or
+# `mux=rex`.
+#
+# Rerunning it is safe: an existing worktree is reused, and an existing session
+# is switched to.
 #
 # The base is $NEWPROJ_BASE if set, else upstream/main when an `upstream`
 # remote exists (a fork checkout), else origin's default branch.
@@ -67,10 +72,40 @@ hud_project() {
   fi
 }
 
+config_mux() {
+  local f=${XDG_CONFIG_HOME:-$HOME/.config}/agents/config v=
+  if [ -r "$f" ]; then
+    v=$(sed -nE 's/^[[:space:]]*mux[[:space:]]*=[[:space:]]*([a-z]+)[[:space:]]*$/\1/p' "$f" | tail -n 1)
+  fi
+  printf '%s\n' "${AGENTS_MUX:-${v:-tmux}}"
+}
+mux=$(config_mux)
+# rex is on PATH only in terminals Rex opened, so from tmux fall back to the
+# server's own copy, which Rex keeps current across updates.
+rex_bin=${REX_BIN:-$(command -v rex || echo "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex")}
+case $mux in
+  tmux) ;;
+  rex) command -v jq >/dev/null || { echo "newproj: mux=rex needs jq" >&2; exit 2; } ;;
+  *) echo "newproj: mux must be tmux or rex, not '$mux'" >&2; exit 2 ;;
+esac
+
 detach=${NEWPROJ_DETACH:-}
 [ -t 0 ] || detach=1
 
+# rex_session NAME: the ID of the Rex session labelled NAME, if there is one.
+rex_session() {
+  "$rex_bin" session ls --json | jq -r --arg n "$1" 'first(.sessions[] | select(.label == $n) | .session_id) // empty'
+}
+
 go_to() {
+  if [ "$mux" = rex ]; then
+    local id
+    id=$(rex_session "$name")
+    if [ "$detach" = 1 ] || ! "$rex_bin" 'do' session.select session_id="$id" >/dev/null 2>&1; then
+      echo "switch to it in Rex: session '$name' in the sidebar or the session picker (cmd+k)"
+    fi
+    return
+  fi
   if [ "$detach" = 1 ]; then
     echo "switch to it with: tmux switch-client -t '=$name'   (or attach -t '=$name' outside tmux)"
     return
@@ -78,15 +113,22 @@ go_to() {
   if [ -n "${TMUX:-}" ]; then tmux switch-client -t "=$name"; else tmux attach -t "=$name"; fi
 }
 
-if tmux has-session -t "=$name" 2>/dev/null; then
-  echo "tmux session $name already exists"
+has_session() {
+  case $mux in
+    tmux) tmux has-session -t "=$name" 2>/dev/null ;;
+    rex) [ -n "$(rex_session "$name")" ] ;;
+  esac
+}
+
+if has_session; then
+  echo "$mux session $name already exists"
   go_to
   exit 0
 fi
 
 if [ -d "$wt" ]; then
   echo "reusing worktree $wt ($(git -C "$wt" branch --show-current))"
-  cmd="claude -n $name --continue || claude -n $name"
+  cmd="claude -n $name --continue || exec claude -n $name"
 else
   if [ -n "${NEWPROJ_BASE:-}" ]; then
     base=$NEWPROJ_BASE
@@ -101,10 +143,13 @@ else
   else
     git -C "$repo" worktree add -b "$branch" "$wt" "$base"
   fi
-  cmd="claude -n $name"
+  cmd="exec claude -n $name"
 fi
 
-tmux new-session -d -s "$name" -n claude -c "$wt" "$cmd"
+case $mux in
+  tmux) tmux new-session -d -s "$name" -n claude -c "$wt" "$cmd" ;;
+  rex) "$rex_bin" new "$name" -c "$wt" --window claude -- sh -c "$cmd" >/dev/null ;;
+esac
 echo "started $name: $wt on $(git -C "$wt" branch --show-current)"
 hud_project
 go_to
