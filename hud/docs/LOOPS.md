@@ -291,6 +291,51 @@ or no longer found, not when it is dispatched: a run that ends without its
 done mark, because the head moved mid-run for instance, leaves the request
 standing for the next generation. A request lapses after a day.
 
+## Closing out a review asked for in Slack
+
+```sh
+hud loop request reviews owner/repo#123 --slack-channel C0000000000 --slack-ts 1765300000.000100
+hud loop sources owner/repo#123             # where it was asked, and whether it closed out
+hud loop sources --backfill --dry-run       # what slack-watch's done marks would attach
+hud loop sources --backfill --write         # attach them
+```
+
+A request can name the message that asked for it. slack-watch does this for
+every PR it queues, and `review_request` takes the same as `source`. The
+source goes into `loops/_sources.jsonl`, a ledger keyed by pull request
+(review-sources.mjs). A second message asking for the same PR is appended;
+the same message twice is not. Because the ledger belongs to the PR and not
+to a run, a review run again at a new head keeps every message that asked
+for it.
+
+When `review_post` posts a review, after every check it already makes, it
+closes the review out. Each Slack source gets one reaction, `approve` for an
+approving review and `comment` for any other. The reaction is the same
+headless, one-tool call slack-watch uses for its 👀 (slack-react.mjs). Then
+a `closeout` line is written (what reacted, what failed, `closed_at`), and the
+tool result names the review and each asking message. A reaction that fails
+is recorded and reported, and the post stands. A PR with no source closes as
+it always did: no reaction, no line. Close-out never sends a message.
+
+The emoji are the workspace's, so they are config, in
+`loops/_closeout.json`:
+
+```json
+{ "reactions": { "approve": "<emoji>", "comment": "<emoji>" },
+  "model": "haiku", "slack_url": "https://<workspace>.slack.com" }
+```
+
+`slack_url` only builds a permalink for a source recorded without one. With
+no emoji configured, the reaction is recorded as failed, never guessed.
+
+`hud loop pending` shows each row's sources (`sources` in `--json`, each
+with its permalink). A PR closed out at the head its row is about drops off.
+
+`--backfill` matches slack-watch's handled requests (`watch/*/done/*.json`)
+to the review runs in the tree by PR. An older mark is read through its key
+and its thread file, while that file still exists. It prints what it would
+attach and writes nothing unless `--write` is given.
+
 ## State and events
 
 Beside the definition, in the tree, so they sync with it:
@@ -395,7 +440,10 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
 - **act** handles one item:
   - `request`: a top-level post naming a PR nobody has asked for yet. Each
     open PR that is yours is queued on the review loop with `hud loop
-    request`, the message gets 👀, and its thread is watched for
+    request`, naming the message as its source (so posting the review closes
+    it out there, see
+    [Closing out a review asked for in Slack](#closing-out-a-review-asked-for-in-slack)),
+    the message gets 👀 (`reactions.start`), and its thread is watched for
     `thread_days` (default 7). A PR is yours when it requests your GitHub
     login (`github`, or `gh api user` when unset) or one of `teams` (matched
     with or without the org), or when you have reviewed it before, since a
@@ -426,7 +474,7 @@ this repo). An example loop definition, with the config at
   "act": {
     "cmd": ["node", "{machinery}/loops/slack-watch.mjs", "act", "--config", "{root}/watch.json", "--name", "watch",
             "--kind", "{kind}", "--key", "{key}", "--channel", "{channel}", "--ts", "{ts}", "--thread", "{thread}",
-            "--class", "{class}", "--refs", "{refs}", "--text", "{text}"],
+            "--from", "{from}", "--class", "{class}", "--refs", "{refs}", "--text", "{text}"],
     "timeout": "5m"
   },
   "done": { "file": "watch/watch/done/{key}.json" }
@@ -450,6 +498,7 @@ and the config:
   "thread_days": 7,
   "lookback_hours": 24,
   "detector": { "model": "haiku", "budget_usd": "0.10" },
+  "reactions": { "start": "eyes" },
   "notify": ["<a command that reaches you>", "{text}"]
 }
 ```
@@ -457,4 +506,4 @@ and the config:
 State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
 `threads/<channel>-<ts>.json` (one per watched thread, written by the act
 that started it, so concurrent acts never share a file) and `done/<key>.json`
-(the done marks).
+(the done marks; a request's names its channel, ts and the PRs it queued).

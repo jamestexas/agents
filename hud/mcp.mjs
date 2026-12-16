@@ -8,12 +8,19 @@
 //       be posted
 //   review_post    { pr: "owner/repo#N", head: "<full sha>" }
 //       posts what review_preview staged, only for that head and only if the
-//       PR is still open at it (post.mjs send)
-//   review_request { pr: "owner/repo#N", loop?: "<name>" }
+//       PR is still open at it (post.mjs send). Once GitHub has the review,
+//       closes it out: each Slack message recorded as asking for the PR gets
+//       the approve or comment reaction (review-sources.mjs), and the result
+//       names the review and every asking message. A reaction that fails is
+//       reported and recorded, never fails the post; with no source recorded
+//       nothing more happens. Close-out never sends a message.
+//   review_request { pr: "owner/repo#N", loop?: "<name>", source?: {
+//                    kind: "slack", channel, ts, permalink?, from? } }
 //       asks a loop to review the PR, through the loop's own checks (CI,
 //       caps, done marks) rather than a run started outside it
 //       (`hud loop request`); with no loop named, the one loop that takes
-//       requests
+//       requests. A source records where it was asked for, appended to any
+//       already recorded, so posting can close it out there
 //
 // Nothing here writes a review body or chooses a verdict: both come from the
 // review's run in the HUD (work/post.md, state.json), so a caller steered by
@@ -27,7 +34,8 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { addRequest, listLoops, loadDef } from './loop.mjs';
+import { addRequest, listLoops, loadDef, treesFor } from './loop.mjs';
+import { addSource, closeOut, closeoutText } from './review-sources.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const SCRIPTS = path.resolve(here, '..', 'skills', 'review', 'scripts');
@@ -75,7 +83,20 @@ export const TOOLS = [
   {
     name: 'review_request',
     description: "Ask a review loop to review this pull request now, through the loop's own path: it waits for running checks, respects the loop's caps, skips a head already reviewed, and stands until that review is done. Returns at once; the review lands in the HUD.",
-    inputSchema: { type: 'object', properties: { pr: { type: 'string' }, loop: { type: 'string', description: 'loop name; default: the one loop that takes requests' } }, required: ['pr'] },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pr: { type: 'string' },
+        loop: { type: 'string', description: 'loop name; default: the one loop that takes requests' },
+        source: {
+          type: 'object',
+          description: 'where the review was asked for, so posting it can react there',
+          properties: { kind: { type: 'string', enum: ['slack'] }, channel: { type: 'string' }, ts: { type: 'string' }, permalink: { type: 'string' }, from: { type: 'string' } },
+          required: ['kind', 'channel', 'ts'],
+        },
+      },
+      required: ['pr'],
+    },
   },
 ];
 
@@ -87,13 +108,20 @@ export function requestLoop(root, name) {
 }
 
 /** Runs one tool call; returns { text, isError }. Pure apart from the scripts it runs. */
-export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh } = {}) {
+export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = new Date() } = {}) {
+  const roots = () => treesFor(root, { stores: true, ...(listStores ? { listStores } : {}) }).map((t) => t.root);
   if (!REF.test(args?.pr ?? '')) return { text: 'pr must look like owner/repo#N', isError: true };
   if (name === 'review_request') {
     const loop = requestLoop(root, args.loop);
     if (!loop) return { text: args.loop ? `loop ${args.loop} does not take requests (no "request" command)` : 'no single loop takes requests; name one', isError: true };
+    let asked = '';
+    if (args.source !== undefined) {
+      const added = addSource(root, args.pr, args.source, { now, roots: roots() });
+      if (added.error) return { text: `source not recorded, nothing requested: ${added.error}`, isError: true };
+      asked = added.added ? ` Recorded where it was asked (Slack ${added.source.channel} ${added.source.ts}).` : ' That message was already recorded as asking for it.';
+    }
     addRequest(root, loop, args.pr);
-    return { text: `requested ${args.pr} on ${loop}. It goes through the loop's own checks; follow it with \`hud loop status ${loop}\`.`, isError: false };
+    return { text: `requested ${args.pr} on ${loop}. It goes through the loop's own checks; follow it with \`hud loop status ${loop}\`.${asked}`, isError: false };
   }
   const found = findRun(root, args.pr);
   if (!found) return { text: `no review of ${args.pr} in ${root}; run /review first`, isError: true };
@@ -117,7 +145,18 @@ export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.h
   if (name === 'review_post') {
     if (!SHA.test(args.head ?? '')) return { text: 'head must be the full 40-character sha review_preview showed', isError: true };
     const sent = node('post.mjs', 'send', args.head);
-    return { text: sent.out, isError: sent.status !== 0 };
+    if (sent.status !== 0) return { text: sent.out, isError: true };
+    // Close-out runs only after GitHub took the review: post.mjs's checks
+    // (head, state, new activity, policy) all stood in front of it.
+    const posted = /^posted (\S+): (\S+)$/m.exec(sent.out);
+    if (!posted) return { text: sent.out, isError: false };
+    let closed;
+    try {
+      closed = closeOut({ root, roots: roots(), ref: args.pr, head: args.head, state: posted[1], reviewUrl: posted[2], now, run: (argv) => { const r = exec(argv[0], argv.slice(1), { env }); return { status: r.status, out: r.out }; } });
+    } catch (e) {
+      return { text: `${sent.out}\n\nclose-out failed (the review is posted): ${e.message}`, isError: false };
+    }
+    return { text: closed ? `${sent.out}\n\n${closeoutText(closed)}` : sent.out, isError: false };
   }
   return { text: `unknown tool ${name}`, isError: true };
 }

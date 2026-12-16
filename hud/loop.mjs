@@ -38,6 +38,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { readStores } from "./server.mjs";
+import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, runExists, sourcesFor } from "./review-sources.mjs";
 
 export const SCHEMA = "hud.loop/1";
 export const STATE_SCHEMA = "hud.loop-state/1";
@@ -1404,12 +1405,26 @@ export async function pending(root, { kinds = ["you"], check = true, listStores,
     else if (RANK[r.kind] < RANK[prev.kind]) byId.set(r.id, { ...r, loops: [where, ...prev.loops] });
     else prev.loops.push(where);
   }
-  const kept = [...byId.values()];
+  // Where each was asked for (review-sources.mjs), and whether posting it
+  // closed it out: a close-out at the row's head, or after it when the row
+  // names none, means nothing waits any more.
+  const roots = trees.map((t) => t.root);
+  const config = closeoutConfig(root);
+  let closed = 0;
+  const kept = [];
+  for (const r of byId.values()) {
+    const c = closeoutFor(roots, r.id);
+    if (c && (r.head && c.head ? c.head === r.head : String(c.closed_at) >= String(r.since ?? ""))) {
+      closed++;
+      continue;
+    }
+    kept.push({ ...r, sources: sourcesFor(roots, r.id).map((s) => ({ ...s, permalink: permalinkOf(s, config) })), closed_at: null });
+  }
   const byVerdict = {};
   for (const r of kept) if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
   const byKind = {};
   for (const r of kept) byKind[r.kind] = (byKind[r.kind] ?? 0) + 1;
-  return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict } };
+  return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict, closed } };
 }
 
 const fileTime = (file) => {
@@ -1429,18 +1444,32 @@ export function pendingText(doc) {
     const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : "held";
     out.push(`  ${r.id}  ${what}  [${r.loops.join(", ")}]${r.reason && r.kind !== "awaiting" ? `  ${r.reason}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
     if (r.url) out.push(`      ${r.url}`);
+    for (const s of r.sources ?? []) out.push(`      asked: ${s.permalink ?? `slack ${s.channel} ${s.ts}`}`);
   }
   return out.join("\n");
 }
 
 // ------------------------------------------------------------------ cli
 
+/** Pulls "--flag value" pairs out of argv; the rest, minus bare flags, is positional. */
+function valueFlags(argv, names) {
+  const values = {};
+  const positional = [];
+  for (let i = 0; i < argv.length; i++) {
+    if (names.includes(argv[i])) values[argv[i]] = argv[++i] ?? "";
+    else if (!argv[i].startsWith("--")) positional.push(argv[i]);
+  }
+  return { values, positional };
+}
+
 const USAGE = `usage: hud loop list
        hud loop tick <name> [--dry-run]
        hud loop run <name> [--once]
        hud loop status [<name>] [--json | --rows] [--stores]
-       hud loop request <name> <ref>
-       hud loop pending [--json] [--no-check] [--kind <hold kind>]...`;
+       hud loop request <name> <ref> [--slack-channel <id> --slack-ts <ts> [--permalink <url>] [--from <id>]]
+       hud loop pending [--json] [--no-check] [--kind <hold kind>]...
+       hud loop sources <ref> [--json]
+       hud loop sources --backfill [--dry-run | --write]`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
   const [verb, ...rest] = argv;
@@ -1474,13 +1503,49 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       await run(root, need(), { once: flags.has("--once") });
       return 0;
     case "request": {
-      const ref = rest.filter((a) => !a.startsWith("--"))[1];
+      const { values, positional } = valueFlags(rest, ["--slack-channel", "--slack-ts", "--permalink", "--from"]);
+      const ref = positional[1];
       if (!ref) throw new Error(USAGE);
+      const slack = values["--slack-channel"] !== undefined || values["--slack-ts"] !== undefined;
+      if (slack && (!values["--slack-channel"] || !values["--slack-ts"])) throw new Error("a Slack source needs both --slack-channel and --slack-ts");
       const { def, errors } = loadDef(root, need());
       if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
       if (!def.request) throw new Error(`loop ${name} has no "request" command, so it cannot take an item by hand`);
+      // The source goes in before the request, so a run the loop starts at
+      // once already finds where it was asked for; a bad one refuses both.
+      if (slack) {
+        const raw = { kind: "slack", channel: values["--slack-channel"], ts: values["--slack-ts"], ...(values["--permalink"] ? { permalink: values["--permalink"] } : {}), ...(values["--from"] ? { from: values["--from"] } : {}) };
+        const added = addSource(root, ref, raw, { roots: treesFor(root, { stores: true }).map((t) => t.root) });
+        if (added.error) throw new Error(`source not recorded: ${added.error}`);
+      }
       addRequest(root, name, ref);
-      process.stdout.write(`requested ${ref} on ${name}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
+      process.stdout.write(`requested ${ref} on ${name}${slack ? ` (asked in Slack ${values["--slack-channel"]} ${values["--slack-ts"]})` : ""}; the running loop picks it up within seconds, through its checks (holds, caps), and the request stands until the review is done\n`);
+      return 0;
+    }
+    case "sources": {
+      const roots = treesFor(root, { stores: true }).map((t) => t.root);
+      if (flags.has("--backfill")) {
+        if (flags.has("--write") && flags.has("--dry-run")) throw new Error("--write and --dry-run together: pick one");
+        const { plan, unmatched } = backfillPlan(root, { hasRun: (ref) => roots.some((r) => runExists(r, ref)), roots });
+        const w = (x) => process.stdout.write(x + "\n");
+        // Read-only unless --write: the plan is shown, nothing appended.
+        const write = flags.has("--write");
+        w(`${write ? "attaching" : "would attach"} ${plan.length} source${plan.length === 1 ? "" : "s"}${write ? "" : " (dry run; --write appends them)"}:`);
+        for (const p of plan) w(`  ${p.ref}  slack ${p.source.channel} ${p.source.ts}  from ${p.mark}`);
+        if (unmatched.length) w(`not matched ${unmatched.length}:`);
+        for (const u of unmatched) w(`  ${u.mark}${u.ref ? ` ${u.ref}` : ""}  — ${u.reason}`);
+        if (write) w(`attached ${applyBackfill(root, plan, { roots })}`);
+        return 0;
+      }
+      const ref = rest.filter((a) => !a.startsWith("--"))[0];
+      if (!ref) throw new Error(USAGE);
+      const config = closeoutConfig(root);
+      const doc = { ref, sources: sourcesFor(roots, ref).map((s) => ({ ...s, permalink: permalinkOf(s, config) })), closeout: closeoutFor(roots, ref) };
+      if (flags.has("--json")) process.stdout.write(`${JSON.stringify(doc, null, 2)}\n`);
+      else {
+        process.stdout.write(`${ref}: ${doc.sources.length} source${doc.sources.length === 1 ? "" : "s"}${doc.closeout ? `, closed out ${doc.closeout.closed_at}` : ""}\n`);
+        for (const s of doc.sources) process.stdout.write(`  slack ${s.channel} ${s.ts}${s.permalink ? `  ${s.permalink}` : ""}\n`);
+      }
       return 0;
     }
     case "pending": {
