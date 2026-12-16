@@ -715,13 +715,41 @@ receiver pulls (`hud remote run` does both every minute). `done` writes
 `mail/done/<sender>/<id>.md` in the receiver's own tree, with the reply if one
 was given. Each side writes only its own tree.
 
+### The fast path: seconds, not a minute
+
+`hud mail send` also uploads the message at once, under the same object name
+the next push uses (so that push finds it unchanged). On the receiver,
+`hud mail poll` lists only `hosts/<sender>/mail/to-<me>/` for each remote store,
+every 5 seconds, and copies what is new to `<cache>/<store>/mail/to-<me>/`,
+beside the pulled tree rather than inside it. The inbox reads both, so a message
+is waiting as soon as either copy has it. Each cycle also re-sends any of this
+host's messages the bucket does not hold yet, so a send that failed goes out on
+the next cycle.
+
+Run it as the built-in `mail` job: add `"mail"` to `[jobs] run`, then
+`hud job start mail`. One poller per host: a second (a hand run beside the
+job) is refused at once, naming the first. Without it mail still arrives, a
+push and a pull later.
+
+```
+hud mail poll --once            # one cycle, by hand; exit 1 if it failed
+hud mail poll --interval 10     # what the job runs, slower
+```
+
+Its state is in `<cache>/mail-status.json` and in `hud status` (`mail` in
+`--json`), in a closed set: `ok`, `auth-failed` (the bucket refused the
+credentials or none could be found, which never heals by waiting), `failed`
+(anything else, including a poller that has not written for five minutes or
+has never run) and `off` (no `[remote]`). An auth failure is printed as
+`AUTH FAILED`, so it is not mistaken for a quiet inbox.
+
 Bare `hud mail` also tidies: a sent message the receiver has marked done moves
 to `mail/archive/to-<host>/`, and a done marker whose message the sender has
 archived is removed. A marker is kept while the sender's copy has not been
 pulled, so a stale cache cannot bring a handled message back.
 
-Nothing polls. To see mail without asking for it, run the hook at the start of
-each Claude Code session. In `~/.claude/settings.json`:
+The poller fills the inbox; a session still sees mail only when it looks. To
+see it without asking, run the hook at the start of each Claude Code session. In `~/.claude/settings.json`:
 
 ```json
 {

@@ -64,12 +64,13 @@ const strList = (v) => Array.isArray(v) && v.length > 0 && v.every((s) => typeof
 export const KINDS = Object.freeze({
   loop: Object.freeze({ status: "now", required: [], settings: [], runs: "hud loop run <name>: the loop file is the whole config" }),
   sync: Object.freeze({ status: "now", required: [], settings: [], runs: "hud remote run: configured by [remote]" }),
+  mail: Object.freeze({ status: "now", required: [], settings: [], runs: "hud mail poll: the fast mail poller, configured by [remote] and the [read.*] remote stores" }),
   serve: Object.freeze({ status: "now", required: [], settings: [], runs: "the HUD server: configured by [serve]" }),
   command: Object.freeze({ status: "now", required: ["cmd", "every"], settings: ["cmd", "every", "hours", "board", "stop_grace"], runs: "cmd every `every`, inside `hours`; with `board`, stdout is a hud.board/1 written through writeBoard" }),
 });
 
 /** Jobs every machine can run without declaring them; a loop of the same name wins. */
-const BUILT_IN = { remote: "sync", serve: "serve" };
+const BUILT_IN = { remote: "sync", mail: "mail", serve: "serve" };
 
 /**
  * The jobs this tree and this machine declare.
@@ -116,7 +117,7 @@ export function loadJobs(root, { kinds = KINDS } = {}) {
   }
   for (const name of Array.isArray(conf.run) ? conf.run : []) {
     if (typeof name !== "string") continue;
-    if (!jobs.has(name)) errors.push(`jobs.run: "${name}" is not a job (a loops/<name>.json, a [jobs.<name>], remote or serve)`);
+    if (!jobs.has(name)) errors.push(`jobs.run: "${name}" is not a job (a loops/<name>.json, a [jobs.<name>], remote, mail or serve)`);
     else if (!run.includes(name)) run.push(name);
   }
   return { jobs, run, errors, warnings };
@@ -346,10 +347,15 @@ export async function runJob(
       });
       return 0;
     }
-    if (job.kind === "sync" || job.kind === "serve") {
+    if (job.kind === "sync" || job.kind === "mail" || job.kind === "serve") {
       const childEnv = { ...env, HUD_ROOT: root };
       if (job.kind === "serve") childEnv.HUD_PORT = String(env.HUD_PORT || loadConfig(root).serve?.port || DEFAULT_PORT);
-      const argv = job.kind === "sync" ? [process.execPath, path.join(MACHINERY, "remote", "cli.mjs"), "run"] : [process.execPath, path.join(MACHINERY, "server.mjs")];
+      const argv =
+        job.kind === "sync"
+          ? [process.execPath, path.join(MACHINERY, "remote", "cli.mjs"), "run"]
+          : job.kind === "mail"
+            ? [process.execPath, path.join(MACHINERY, "mail.mjs"), "poll"]
+            : [process.execPath, path.join(MACHINERY, "server.mjs")];
       const code = await spawnChild(argv, childEnv);
       finish({ at: new Date().toISOString(), exit: code, ok: code === 0 });
       return code;
@@ -527,7 +533,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
   const pick = () => {
     if (!name) throw new Error(USAGE);
     const job = reg.jobs.get(name);
-    if (!job) throw new Error(`no job ${name}: not a loops/${name}.json, a [jobs.${name}] in hud.local.toml, remote or serve`);
+    if (!job) throw new Error(`no job ${name}: not a loops/${name}.json, a [jobs.${name}] in hud.local.toml, remote, mail or serve`);
     if (job.error) throw new Error(job.error);
     return job;
   };
@@ -597,7 +603,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         for (const n of names) {
           try {
             const job = reg.jobs.get(n);
-            if (!job) throw new Error(`no job ${n}: [jobs] run lists it, but it is not a loops/${n}.json, a [jobs.${n}] in hud.local.toml, remote or serve`);
+            if (!job) throw new Error(`no job ${n}: [jobs] run lists it, but it is not a loops/${n}.json, a [jobs.${n}] in hud.local.toml, remote, mail or serve`);
             if (job.error && verb !== "stop") throw new Error(job.error);
             await one(job);
           } catch (e) {

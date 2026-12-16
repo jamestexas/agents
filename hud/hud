@@ -114,8 +114,9 @@
 #                beside it plus a history snapshot (boards.mjs, docs/BOARDS.md)
 #   mail [verb]  leave a note for another host, carried by the remote sync:
 #                send <host>[/<session>] <subject> (body on stdin;
-#                --from-session or $HUD_SESSION), show <id>, done <id>
-#                [reply], --hook for a SessionStart hook (silent when nothing
+#                --from-session or $HUD_SESSION; uploaded at once), show <id>,
+#                done <id> [reply], poll [--once] [--interval <s>] (the fast
+#                poller the built-in `mail` job runs), --hook for a SessionStart hook (silent when nothing
 #                waits), --hook --event prompt|stop for one Claude Code
 #                session's UserPromptSubmit/Stop hooks, --install-hooks to add
 #                those to ~/.claude/settings.json; bare, lists and archives
@@ -316,6 +317,9 @@ const rc = m.remoteConfig(cfg);
 if (rc.url) emit("remote.on", "true");
 for (const st of rc.stores) emit("read.remote", st.name + " " + st.host);
 for (const row of m.remoteStoreRows(cfg)) emit("read.remote.row", JSON.stringify(row));
+// The fast mail transport, from the status file the poller writes; only
+// with a remote, since without one there is no mail to carry.
+if (rc.url) emit("mail.row", JSON.stringify(m.mailStatusRow({ url: rc.url })));
 for (const w of rs.warns) emit("read.warn", w);
 '
 
@@ -332,6 +336,8 @@ READ_WARNS=()
 # [remote]: REMOTE_ON when a url is set; READ_REMOTES is "<name> <host>" per
 # [read.<name>] remote store. Both are handled by remote/cli.mjs.
 REMOTE_ON="" READ_REMOTES=() READ_REMOTE_ROWS=()
+# The mail poller's row (remote/mail.mjs mailStatusRow), JSON; empty with no remote.
+MAIL_ROW=""
 
 load_config() {
     [[ -z "$CFG_LOADED" ]] || return 0
@@ -356,6 +362,7 @@ load_config() {
             remote.on) REMOTE_ON="$value" ;;
             read.remote) READ_REMOTES+=("$value") ;;
             read.remote.row) READ_REMOTE_ROWS+=("$value") ;;
+            mail.row) MAIL_ROW="$value" ;;
             default.port) CFG_DEFAULT_PORT="$value" ;;
             serve.host) CFG_HOST="$value" ;;
             serve.port) CFG_PORT="$value" ;;
@@ -1025,10 +1032,12 @@ emit_status_json() {  # port-holder pid, HTTP code, service pid
         --argjson link_on_path "$on_path" \
         --argjson backup "$backup" \
         --argjson upstreams "$ups" \
+        --argjson mail "${MAIL_ROW:-null}" \
         '{schema: "hud-status/v1",
           generated_at: $generated_at,
           root: $root,
           stores: $stores,
+          mail: $mail,
           config: {file: (if $config_file == "" then null else $config_file end),
                    found: ($config_file != ""),
                    local: (if $config_local == "" then null else $config_local end),
@@ -1106,6 +1115,12 @@ cmd_status() {
     printf '  service   %-38s %s\n' "$LABEL" "$service_state"
     printf '  log       %s\n' "$LOG_FILE"
     report_backup
+    if [[ -n "$MAIL_ROW" ]]; then
+        # An auth failure never heals by waiting, so it is spelled out.
+        jq -r '"  mail      " + (if .status == "ok" then "ok, \(.reason) at \(.at)"
+                                 elif .status == "auth-failed" then "AUTH FAILED: \(.reason)"
+                                 else "\(.status | ascii_upcase): \(.reason)" end)' <<<"$MAIL_ROW"
+    fi
     for warn in ${CONFIG_WARNS[@]+"${CONFIG_WARNS[@]}"}; do
         printf '  config!   %s\n' "$warn"
     done

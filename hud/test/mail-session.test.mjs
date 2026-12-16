@@ -280,7 +280,7 @@ test("hud mail send takes host/session and --from-session, falling back to $HUD_
   const { b, env } = cliPair(t);
   const s = hud(b, ["mail", "send", "a/orch", "Hello", "there"], { ...env, HUD_SESSION: "from-env" }, "Body.\n");
   assert.equal(s.status, 0, s.stderr);
-  assert.match(s.stdout, /^sent to a\/orch: \d{8}-\d{6}-hello-there\nIt reaches a after/m);
+  assert.match(s.stdout, /^sent to a\/orch: \d{8}-\d{6}-hello-there\nUploaded; a has it once its mail poller next looks/m);
   const id = /(\d{8}-\d{6}-hello-there)/.exec(s.stdout)[1];
   assert.match(fs.readFileSync(path.join(b, "mail", "to-a", `${id}.md`), "utf8"), /from_session: from-env\nto: a\nto_session: orch\n/);
 
@@ -301,4 +301,58 @@ test("hud mail --install-hooks writes the settings file under CLAUDE_CONFIG_DIR,
   const again = hud(b, ["mail", "--install-hooks"], env);
   assert.match(again.stdout, /Stop: already installed/);
   assert.match(again.stdout, /unchanged/);
+});
+
+// ------------------------------------------------------------- fast path
+
+/** Two machines on one file:// bucket, each reading the other; one shared cache, as in mail.test.mjs. */
+function cliMachines(t) {
+  const bucket = tmp(t, "bucket");
+  const cache = tmp(t, "cache");
+  const roots = {};
+  for (const [me, other] of [["a", "b"], ["b", "a"]]) {
+    roots[me] = tmp(t, me);
+    fs.writeFileSync(path.join(roots[me], "hud.toml"), `[read.${other}]\nremote = "${other}"\n`);
+    fs.writeFileSync(path.join(roots[me], "hud.local.toml"), `[remote]\nurl = "file://${bucket}"\nhost = "${me}"\n`);
+  }
+  return { bucket, cache, roots, env: { HUD_REMOTE_CACHE: cache } };
+}
+
+test("hud mail send uploads at once, and one poll on the receiver delivers it to the session, with no push or pull", (t) => {
+  const { bucket, roots, env } = cliMachines(t);
+  const s = hud(roots.a, ["mail", "send", "b/orch", "Fast"], env, "Now, not in a minute.\n");
+  assert.equal(s.status, 0, s.stderr);
+  const id = /(\d{8}-\d{6}-fast)/.exec(s.stdout)[1];
+  assert.deepEqual(fs.readdirSync(path.join(bucket, "hosts", "a", "mail", "to-b")), [`${id}.md`], "the one object is up before any push");
+  assert.equal(fs.existsSync(path.join(bucket, "hosts", "a", "projects")), false, "and nothing else of a's tree");
+
+  assert.equal(hud(roots.b, ["mail", "--hook"], env).stdout, "", "nothing before the poll");
+  const p = hud(roots.b, ["mail", "poll", "--once"], env);
+  assert.equal(p.status, 0, p.stderr + p.stdout);
+  assert.match(p.stdout, /1 fetched/);
+  const prompt = hud(roots.b, ["mail", "--hook", "--event", "prompt", "--session", "orch"], env);
+  assert.match(prompt.stdout, /Now, not in a minute\./);
+});
+
+test("a second poller on the same host is refused at once, naming the first", (t) => {
+  const { cache, roots, env } = cliMachines(t);
+  // A live pid holds the lock: this test's own.
+  fs.writeFileSync(path.join(cache, "mail-poll-b.lock"), JSON.stringify({ pid: process.pid, token: "t", at: "2026-01-01T00:00:00Z" }));
+  const p = hud(roots.b, ["mail", "poll", "--once"], env);
+  assert.equal(p.status, 1);
+  assert.match(p.stderr, new RegExp(`held by pid ${process.pid}`));
+});
+
+test("hud status --json carries the mail poller's row; an auth failure is spelled auth-failed", (t) => {
+  const { cache, roots, env } = cliMachines(t);
+  const st = (r) => JSON.parse(hud(r, ["status", "--json"], env).stdout);
+  assert.equal(st(roots.b).mail.status, "failed", "never run is not ok");
+  fs.writeFileSync(
+    path.join(cache, "mail-status.json"),
+    JSON.stringify({ status: "auth-failed", at: new Date().toISOString(), fetched: 0, removed: 0, sent: 0, error: "gcs GET gs://bkt: HTTP 401: Invalid Credentials", peers: {} }),
+  );
+  const row = st(roots.b).mail;
+  assert.equal(row.status, "auth-failed");
+  assert.match(row.reason, /401/);
+  assert.match(hud(roots.b, ["status"], env).stdout, /mail +AUTH FAILED: .*401/);
 });

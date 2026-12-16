@@ -8,14 +8,23 @@
 //
 // Each side writes only its own tree, which is all the sync allows. The
 // receiver reads the message from the sender's pulled copy (a [read.<name>]
-// remote store). Nothing polls: `hud mail --hook` prints a line per waiting
-// message, and nothing at all when there is none, so a SessionStart hook can
-// run it without adding noise to every session.
+// remote store), or from the mail poller's copy beside it, whichever has it
+// first. `hud mail --hook` prints a line per waiting message, and nothing at
+// all when there is none, so a SessionStart hook can run it without adding
+// noise to every session.
+//
+// The fast path (remote/mail.mjs): `send` uploads the one message at once,
+// and `hud mail poll`, one per host (the built-in `mail` job), lists only the
+// mail addressed to this host every few seconds. Without it mail still
+// arrives, a push and a pull later.
 //
 //   hud mail [--session <name>]    list waiting and sent mail; archive handled
 //   hud mail send <host>[/<session>] <subject> [--from-session <name>]
 //                                  body from stdin; the sending session's name
 //                                  falls back to $HUD_SESSION
+//   hud mail poll [--once] [--interval <seconds>]
+//                                  the fast poller (default every 5s); one per
+//                                  host, held by a lock
 //   hud mail show <id>
 //   hud mail done <id> [note...]
 //   hud mail --hook                the SessionStart text; silent when empty
@@ -142,8 +151,11 @@ export function send({ root, host, to: address, subject, body, fromSession = nul
 export function inbox({ root, host, peers }) {
   const out = [];
   for (const peer of peers) {
-    const dir = path.join(peer.path, MAIL, `to-${host}`);
-    for (const f of listMd(dir)) {
+    // The poller's copy first: it is the newer of the two when both have one.
+    const seen = new Set();
+    for (const dir of peerDirs(peer, host)) for (const f of listMd(dir)) {
+      if (seen.has(f)) continue;
+      seen.add(f);
       const id = f.slice(0, -3);
       if (exists(path.join(root, MAIL, "done", peer.host, f))) continue;
       const { fields, body } = parse(fs.readFileSync(path.join(dir, f), "utf8"));
@@ -160,6 +172,11 @@ export function inbox({ root, host, peers }) {
     }
   }
   return out.sort((x, y) => x.id.localeCompare(y.id));
+}
+
+/** Where a peer's mail to `host` can be: the poller's copy, then the pulled tree. */
+function peerDirs(peer, host) {
+  return [...(peer.fast ? [peer.fast] : []), path.join(peer.path, MAIL, `to-${host}`)];
 }
 
 function find(box, id) {
@@ -243,7 +260,7 @@ export function tidy({ root, host, peers }) {
     if (!exists(peer.path)) continue;
     const dir = path.join(root, MAIL, "done", peer.host);
     for (const f of listMd(dir)) {
-      if (exists(path.join(peer.path, MAIL, `to-${host}`, f))) continue;
+      if (peerDirs(peer, host).some((d) => exists(path.join(d, f)))) continue;
       fs.rmSync(path.join(dir, f));
       cleared++;
     }
@@ -476,8 +493,9 @@ async function context() {
   const { remoteCacheDir, remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);
-  const peers = rc.stores.map((s) => ({ host: s.host, path: path.join(remoteCacheDir(s.name), "current") }));
-  return { root, host: rc.host, peers };
+  const { fastDir } = await import("./remote/mail.mjs");
+  const peers = rc.stores.map((s) => ({ host: s.host, path: path.join(remoteCacheDir(s.name), "current"), ...(rc.host ? { fast: fastDir(s.name, rc.host) } : {}) }));
+  return { root, host: rc.host, peers, rc };
 }
 
 /** --name value flags out of argv; the rest, in order, are positional. */
@@ -531,6 +549,70 @@ async function hookMain(args) {
   process.stdout.write(sessionHook({ ...ctx, session: hookSession(flags.session), event: flags.event }));
 }
 
+/** Put a just-written message on the remote now. Never throws: the message is already in the tree. */
+async function uploadNow(ctx, file, deps = {}) {
+  if (!ctx.rc?.url) return { ok: false, error: "no [remote] url" };
+  try {
+    const { openBackend } = await import("./remote/backend.mjs");
+    const { sendNow } = await import("./remote/mail.mjs");
+    await sendNow({ root: ctx.root, backend: openBackend(ctx.rc.url, { auth: ctx.rc.auth, ...deps }), host: ctx.host, rel: path.relative(ctx.root, file).split(path.sep).join("/") });
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+const DEFAULT_POLL_S = 5;
+
+/**
+ * hud mail poll: a cycle every few seconds, recorded in mail-status.json.
+ * One per host: the lock is held for the poller's whole life, so a second
+ * one (a hand run beside the job) is refused at once, naming the first.
+ */
+async function pollMain(ctx, args) {
+  const { flags, rest } = takeFlags(args, ["interval"]);
+  const once = rest.includes("--once");
+  const interval = flags.interval === undefined ? DEFAULT_POLL_S : Number(flags.interval);
+  if (!Number.isFinite(interval) || interval < 1) throw new Error("--interval must be at least 1 second");
+  const { openBackend } = await import("./remote/backend.mjs");
+  const { remoteCacheBase } = await import("./remote/config.mjs");
+  const { withLock } = await import("./remote/lock.mjs");
+  const { pollOnce, recordMailStatus } = await import("./remote/mail.mjs");
+  if (!ctx.rc?.url) {
+    recordMailStatus({ status: "off", at: new Date().toISOString(), fetched: 0, removed: 0, sent: 0, error: null, peers: {} });
+    process.stdout.write("no [remote] url: nothing to poll\n");
+    return;
+  }
+  let lastFailed = false;
+  await withLock(
+    path.join(remoteCacheBase(), `mail-poll-${ctx.host}.lock`),
+    async () => {
+      for (;;) {
+        // Re-read the config each cycle, as `hud remote run` does.
+        const c = once ? ctx : await context();
+        const stores = c.rc.stores;
+        const r = recordMailStatus(await pollOnce({ root: c.root, backend: openBackend(c.rc.url, { auth: c.rc.auth }), host: c.host, stores }));
+        // Loud on a change of state and on every cycle that moved something;
+        // a quiet healthy poller writes nothing to the log.
+        if (r.status !== "ok") {
+          if (!lastFailed || once) process.stderr.write(`hud mail poll: ${r.status}: ${r.error}\n`);
+          lastFailed = true;
+        } else {
+          if (lastFailed) process.stdout.write("hud mail poll: ok again\n");
+          lastFailed = false;
+          if (r.fetched || r.removed || r.sent || once) process.stdout.write(`hud mail poll: ${r.fetched} fetched, ${r.removed} removed, ${r.sent} sent\n`);
+        }
+        if (once) {
+          if (r.status !== "ok") process.exitCode = 1;
+          return;
+        }
+        await new Promise((res) => setTimeout(res, interval * 1000));
+      }
+    },
+    { waitMs: 0 },
+  );
+}
+
 async function main(argv) {
   const args = [...argv];
   if (args[0] === "--install-hooks") {
@@ -559,9 +641,15 @@ async function main(argv) {
     const fromSession = flags["from-session"] ?? process.env.HUD_SESSION ?? null;
     const m = send({ ...ctx, to, subject: words.join(" "), body, fromSession });
     const host = String(to).split("/")[0];
-    process.stdout.write(`sent to ${to}: ${m.id}\nIt reaches ${host} after this machine pushes and ${host} pulls.\n`);
+    const up = await uploadNow(ctx, m.path);
+    process.stdout.write(
+      up.ok
+        ? `sent to ${to}: ${m.id}\nUploaded; ${host} has it once its mail poller next looks (seconds, while the mail job runs there).\n`
+        : `sent to ${to}: ${m.id}\nNot uploaded yet (${up.error}); the mail poller or the next push sends it.\n`,
+    );
     return;
   }
+  if (verb === "poll") return pollMain(ctx, args);
   if (verb === "show") {
     const m = show({ ...ctx, id: args[0] ?? "" });
     const who = m.fromSession ? `${m.from}/${m.fromSession}` : m.from;
@@ -574,7 +662,7 @@ async function main(argv) {
     process.stdout.write(`marked ${d.id} done; the sender sees it after this machine pushes\n`);
     return;
   }
-  if (verb !== undefined) throw new Error(`unknown verb ${JSON.stringify(verb)}; use send, show, done, --hook or --install-hooks`);
+  if (verb !== undefined) throw new Error(`unknown verb ${JSON.stringify(verb)}; use send, show, done, poll, --hook or --install-hooks`);
   const { flags, rest } = takeFlags(args, ["session"]);
   if (rest.length) throw new Error(`unexpected ${JSON.stringify(rest[0])}`);
   const session = flags.session ? checkSession(flags.session) : null;
