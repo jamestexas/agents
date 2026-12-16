@@ -72,7 +72,7 @@ A loop is content, so it lives in the tree beside everything else:
 
 | key | what | default |
 | --- | --- | --- |
-| `every` | time between passes: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`) | `20m` |
+| `every` | time between passes, from the start of one to the start of the next: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`). A pass longer than `every` is followed by a 30s rest. A pass never waits on running acts | `20m` |
 | `hours` | weekdays (0 is Sunday) and a `from`–`to` window, in `tz` (an IANA zone like `America/Denver`) or else this machine's zone; outside it a pass still settles acts and records what waits, but starts nothing. The daily cap counts days in the same zone. Absent: always | always |
 | `caps.per_day` | acts started per local day | 20 |
 | `other` | `act`: items matching no lane are acted on, ranked last. `hold`: they are listed as `held` and never acted on, without an announcement each. Switch to `act` for a stretch when you want the whole queue covered | `act` |
@@ -129,6 +129,7 @@ Only `id` and `generation` are required. The engine also reads:
 | `skip` | a reason not to act; recorded, so the loop can say why |
 | `hold` | a reason it wants a person rather than the act: shown as `held` on the card, announced as a `hold` event when it starts or changes, never dispatched; when discover stops saying it, the item is ordinary work again |
 | `hold_kind` | what the hold waits on, for `notify` to match: the bundled pull-request command says `you`, `team` or `ci` |
+| `hold_by`, `hold_review`, `hold_for` | who the hold is about: who reviewed at the head, what they did (`approved`, `requested changes`) and what it still waits on (`you` or a team). Kept on the record while the hold stands, so `pending` labels a team hold "sam approved; waits on your team org/owners" |
 | `attention` | news about the item that is not new work (a reply, a label); announced as an `attention` event when it changes, never dispatched. Announced apart from a hold, so news never masks one |
 | `attention_kind` | what the attention is about, for `notify` to match: the bundled pull-request command says `blocking` when your latest review asked for changes at a head the PR has since moved past. That item is dispatched, not held or skipped: the review checks whether your blockers are fixed (see the review skill's prior-only re-review) |
 
@@ -201,6 +202,11 @@ otherwise, so a feed all loops share is written once, not copied into each:
 
 Only `notify` and `done.awaiting` are inherited, each whole: a loop's own
 block wins, and `"notify": null` or `"awaiting": null` in a loop opts it out.
+A loop's own `done.awaiting` without a `check`, while the default has one,
+is listed by `pending` unchecked, so `hud loop list` and `status` warn about
+it. One key belongs to the tree rather than to any loop: `"pending_kinds":
+["you"]` sets the hold kinds `hud loop pending` lists by default (otherwise
+`you` and `team`).
 Both are checked by the same rules as a loop's own. A defaults file that does
 not check out is applied to nothing, and `hud loop list` and `status` say
 why, rather than stopping every loop on the tree. `status` names what a loop
@@ -212,8 +218,13 @@ inherited. The leading underscore keeps the file out of the loop list.
 hud loop pending            # every result and hold waiting on you, checked now
 hud loop pending --json     # the same as one document (hud.loop-pending/1)
 hud loop pending --no-check # from the done marks alone, without the checks
-hud loop pending --kind team
+hud loop pending --kind team  # only these hold kinds (default: you and team)
+hud loop pending --audit      # prove the list: every rendered review run on disk, against it
 ```
+
+**The guarantee.** Every rendered, unposted review at the current head, on
+an open pull request, whose item a loop knows, is listed. `hud loop pending
+--audit` checks it, so an empty list can be trusted rather than hoped for.
 
 `status` reports the last pass, so a review posted since then still reads as
 waiting until the next one. `pending` asks now, across this tree and every
@@ -228,13 +239,32 @@ lists:
   waiting any more (posted by hand, closed, moved on), anything else could
   not tell. An item whose check could not tell is kept, marked `unverified`,
   rather than hidden. The review skill's `still-waiting.mjs` is such a check.
-- **held**: discover holds it for one of the `--kind`s (default `you`), in
-  discover's own words.
+  The mark is read for every item of a loop with `done.awaiting`, whatever
+  the item's recorded status: an act that ended since the last pass (the
+  settle marks the hold too, in the same write, but a state from an older
+  writer may still say `done`), an item discover holds for another reason
+  (a team hold, checks running), or a record still saying `running` after
+  its process ended. A held result is remembered 14 days after its item
+  leaves discovery, as a done one is.
+- **held**: discover holds it for one of the `--kind`s (default `you` and
+  `team`, or `pending_kinds` in `_defaults.json`), in discover's own words. A
+  team hold (someone else reviewed at the head; it still waits on a team you
+  named with `--team`) is labelled with who and which team.
 - **deadletter**: the act gave up after its attempts.
 
 One item held by several loops is one row naming each. Where several trees
 carry one loop's state, the one that ticked last is read. `pending` writes
 nothing, to the tree or to a store.
+
+`--audit` walks every review run's `projects/*/prs/PR-*/raw/state.json` in
+this tree and every read-only store. Each run at phase `rendered` (and not
+refused by a loop's `done.not`, a preliminary pass) that `pending` lists at
+its head, or that was closed out at its head, is covered. Each one left is
+asked of GitHub once (`gh pr view`): open at the run's head means `pending`
+hides it, and it is named with the loops that know its item, or as outside
+every loop (`hud loop request <loop> <ref>` brings it in). No model runs and
+nothing is written. Exit 0 when nothing is hidden; 1 when a run is hidden or
+GitHub could not answer for one.
 
 ## Running a loop
 
@@ -361,9 +391,13 @@ attach and writes nothing unless `--write` is given.
 Beside the definition, in the tree, so they sync with it:
 
 - `loops/<name>/state.json`: every item the loop knows, with its lane,
-  generation, status, attempts, session and reason. A done generation is kept
-  for 14 days after its item stops being discovered, so an item that drops out
-  and comes back unchanged is not acted on twice.
+  generation, status, attempts, session, reason and the item's own fields
+  (`vars`, so a reader can fill the done test). A done generation, or a
+  result held on you, is kept for 14 days after its item stops being
+  discovered, so an item that drops out and comes back unchanged is not acted
+  on twice. While a pass runs, `tick_in_progress` says since when; `status`
+  shows it, the acts running, and a last pass too old for the loop's `every`
+  with none under way (the loop is not running).
 - `loops/<name>/events.jsonl`: append-only, one line per `dispatch`, `done`,
   `failed`, `deadletter`, `attention`, `hold`, `error` and `tick`.
 

@@ -558,7 +558,9 @@ run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
 prints the plan and changes nothing; `hud loop run <name>` is what a loop's
 job keeps going; `hud loop status` shows every item by lane with its state
 and why, as of the last pass; `hud loop pending [--json]` lists what waits on
-you across every loop and store, checked now. Details, including the bundled GitHub pull-request discover command:
+you across every loop and store, checked now, and `hud loop pending --audit`
+proves that list against every rendered review run on disk (exit 1 when one
+is hidden). Details, including the bundled GitHub pull-request discover command:
 [LOOPS.md](LOOPS.md).
 
 ## What runs on its own: jobs

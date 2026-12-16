@@ -16,6 +16,11 @@ test('summaryLine counts results by verdict, then holds and give-ups; nothing fo
   expect(summaryLine({ items: [awaiting('APPROVE', 'HTTP 502')] })).toBe('1 review ready: 1 APPROVE · 1 unchecked · hud loop pending')
 })
 
+test('summaryLine counts team holds apart from holds for you', () => {
+  const held = (hold_kind: string) => ({ kind: 'held' as const, verdict: null, unverified: null, hold_kind })
+  expect(summaryLine({ items: [held('you'), held('team'), held('team')] })).toBe('1 held for you · 2 held for your team · hud loop pending')
+})
+
 /** A hud CLI that answers `hud loop pending --json` with what `docs` holds now. */
 function fakeHud(on: Parameters<Parameters<typeof test>[1]>[1], docs: { items: unknown[] }[], ran: string[][]) {
   on('process.run', ($, e) => {

@@ -232,6 +232,10 @@ export function toItem(pr, me, weight, opts) {
       const verb = by.state === "APPROVED" ? "approved" : "requested changes";
       item.hold = `${by.author.login} ${verb} at this head; still waiting on ${waiting.login ? "you" : waiting.combinedSlug}`;
       item.hold_kind = waiting.login ? "you" : "team";
+      // The same, as fields, so a reader can label the hold without parsing it.
+      item.hold_by = by.author.login;
+      item.hold_review = verb;
+      item.hold_for = waiting.login ? "you" : waiting.combinedSlug;
     } else if (by && opts.skipReviewedAtHead) item.skip = `reviewed at this head by ${by.author.login}`;
   }
   return item;

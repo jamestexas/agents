@@ -13,7 +13,7 @@ const line = atom({ plugin: 'hud-pending', key: 'line' } as const, null as Line)
 export const REFRESH_MS = 2 * 60_000
 const RUN_TIMEOUT_MS = 90_000
 
-type Item = { kind: 'awaiting' | 'held' | 'deadletter'; verdict: string | null; unverified: string | null }
+type Item = { kind: 'awaiting' | 'held' | 'deadletter'; verdict: string | null; unverified: string | null; hold_kind?: string | null }
 type Doc = { items: Item[] }
 
 /** The band's words for a pending document, or null when nothing waits. */
@@ -29,8 +29,14 @@ export function summaryLine(doc: Doc): Line {
     const list = [...verdicts].sort(([a], [b]) => a.localeCompare(b)).map(([v, n]) => n + ' ' + v).join(', ')
     parts.push(ready.length + ' ' + noun + ' ready' + (list ? ': ' + list : ''))
   }
-  const held = items.filter(i => i.kind === 'held').length
+  // A team hold (someone else reviewed; it waits on a team of yours) is
+  // listed by default too, and counted apart so it never reads as yours.
+  const held = items.filter(i => i.kind === 'held' && (i.hold_kind ?? 'you') === 'you').length
   if (held) parts.push(held + ' held for you')
+  const team = items.filter(i => i.kind === 'held' && i.hold_kind === 'team').length
+  if (team) parts.push(team + ' held for your team')
+  const other = items.filter(i => i.kind === 'held' && i.hold_kind && i.hold_kind !== 'you' && i.hold_kind !== 'team').length
+  if (other) parts.push(other + ' held')
   const gaveUp = items.filter(i => i.kind === 'deadletter').length
   if (gaveUp) parts.push(gaveUp + ' gave up')
   const unchecked = items.filter(i => i.unverified).length

@@ -12,6 +12,9 @@
 //                                      what the loop knows: every item, its
 //                                      lane, its state and why. --rows is one
 //                                      JSON row per item, for a card
+//   hud loop pending [--audit]         what waits on you, checked now; --audit
+//                                      walks every rendered review run and
+//                                      exits 1 if pending hides one
 //
 // A loop is content, not config: $HUD_ROOT/loops/<name>.json (schema
 // hud.loop/1, docs/LOOPS.md). It names a `discover` command that prints the
@@ -306,12 +309,20 @@ export function fill(template, vars) {
 
 const expandHome = (p) => (p && p.startsWith("~/") ? path.join(os.homedir(), p.slice(2)) : p);
 
-/** The template vars for an item: its scalar fields, plus the run's own. */
-function varsFor(item, extra) {
+/** An item's scalar fields: what a template can name. */
+function itemVars(item) {
   const vars = {};
   for (const [k, v] of Object.entries(item)) if (typeof v === "string" || typeof v === "number") vars[k] = v;
-  return { ...vars, machinery: MACHINERY, ...extra };
+  return vars;
 }
+
+/** The template vars for an item: its scalar fields, plus the run's own. */
+function varsFor(item, extra) {
+  return { ...itemVars(item), machinery: MACHINERY, ...extra };
+}
+
+/** Item fields that say who a hold is about, copied onto the record while the hold stands. */
+const HOLD_DETAIL = ["hold_by", "hold_review", "hold_for"];
 
 /** An empty state for a loop that has never run. */
 export function emptyState(name) {
@@ -388,6 +399,13 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       rec.hold = hold;
     }
     rec.hold_kind = holdKind;
+    // Who the hold is about, when discover says (the bundled pull-request
+    // command names who reviewed at the head and what it still waits on), so
+    // `pending` can label a team hold without parsing the hold's words.
+    for (const k of HOLD_DETAIL) {
+      if (hold && typeof item[k] === "string" && item[k]) rec[k] = item[k];
+      else delete rec[k];
+    }
     const moved = rec.generation !== item.generation;
     if (rec.status === "running") {
       skipped.push({ id: item.id, lane, reason: "running" });
@@ -405,6 +423,11 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       Object.assign(rec, { status: "new", attempts: 0, next_at: null, reason: null, done_by: null });
     }
     rec.generation = item.generation;
+    // The item's own fields, kept so a reader (`pending`) can fill the done
+    // test for an item this loop never dispatched: one held or recorded done
+    // because its mark was already on disk. An act's own vars, written at
+    // dispatch, are kept under them while the generation stands.
+    rec.vars = { ...(moved ? {} : rec.vars ?? {}), ...itemVars(item) };
     if (typeof item.skip === "string" && item.skip) {
       Object.assign(rec, { status: "skipped", reason: item.skip });
       skipped.push({ id: item.id, lane, reason: item.skip });
@@ -477,11 +500,15 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   }
   // Forget what is no longer discovered, unless it is running; keep a done
   // generation for REMEMBER_DAYS so an item that drops out of discovery and
-  // comes back unchanged is not acted on twice.
+  // comes back unchanged is not acted on twice. A result held on the
+  // operator (done.awaiting) is done work too, and kept as long: a pull
+  // request leaves a review-requested search once someone else reviews it,
+  // and its rendered verdict must not vanish from `pending` with it.
   for (const [id, rec] of Object.entries(state.items)) {
     if (seen.has(id) || rec.status === "running") continue;
     const last = Date.parse(rec.finished ?? rec.seen_at ?? 0);
-    if (rec.status !== "done" || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
+    const doneWork = rec.status === "done" || (rec.status === "held" && Boolean(rec.awaiting));
+    if (!doneWork || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
   }
   eligible.sort(
     (a, b) =>
@@ -726,6 +753,19 @@ export function loadDef(root, name) {
  */
 export const DEFAULTS_FILE = "_defaults.json";
 const INHERITABLE = ["notify", "done"];
+// Settings of the tree, not of any loop, that live in the same file:
+//
+//   pending_kinds   the hold kinds `hud loop pending` lists by default
+//                   (PENDING_KINDS when unset); `--kind` still filters
+const TREE_KEYS = ["pending_kinds"];
+/** What `pending` lists by default: holds on you, and on a team of yours someone else already reviewed for. */
+export const PENDING_KINDS = ["you", "team"];
+
+/** The hold kinds `pending` lists when no `--kind` is given: _defaults.json's pending_kinds, else PENDING_KINDS. */
+export function pendingKinds(root) {
+  const d = loadDefaults(root).value;
+  return strList(d?.pending_kinds) && d.pending_kinds.length ? d.pending_kinds : PENDING_KINDS;
+}
 
 export function loadDefaults(root) {
   const file = path.join(loopsDir(root), DEFAULTS_FILE);
@@ -737,7 +777,8 @@ export function loadDefaults(root) {
   }
   const errors = [];
   if (!isObject(raw)) return { value: null, errors: [`${DEFAULTS_FILE}: not a JSON object; not applied`] };
-  for (const k of Object.keys(raw)) if (!INHERITABLE.includes(k)) errors.push(`${DEFAULTS_FILE}: ${k} is not inherited (only notify and done.awaiting are)`);
+  for (const k of Object.keys(raw)) if (!INHERITABLE.includes(k) && !TREE_KEYS.includes(k)) errors.push(`${DEFAULTS_FILE}: ${k} is not inherited (only notify and done.awaiting are)`);
+  if (raw.pending_kinds !== undefined && !(strList(raw.pending_kinds) && raw.pending_kinds.length > 0)) errors.push(`${DEFAULTS_FILE}: pending_kinds must list hold kinds, like ["you"]`);
   if (raw.done !== undefined && !(isObject(raw.done) && Object.keys(raw.done).every((k) => k === "awaiting"))) errors.push(`${DEFAULTS_FILE}: done may hold only awaiting`);
   // Checked by the loop validator itself, on a loop that is otherwise
   // minimal, so a default is held to exactly what a loop's own block is.
@@ -957,6 +998,24 @@ function settle(root, def, state, id, why) {
   if (ok) {
     Object.assign(rec, { status: "done", reason: null, next_at: null });
     appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title, ...spent });
+    // With done.awaiting, the mark is asked now, in this same write, rather
+    // than at the next pass: until then a rendered, unposted result would
+    // read `done`, and `pending` and the hold notice would both miss it.
+    let aw = null;
+    try {
+      aw = awaitingFor(root, def, vars);
+    } catch {
+      aw = null;
+    }
+    if (aw) {
+      const announce = aw.awaiting !== (rec.awaiting ?? null);
+      Object.assign(rec, { status: "held", reason: aw.awaiting, awaiting: aw.awaiting, hold_kind: aw.hold_kind });
+      if (announce) {
+        const n = { id, lane: rec.lane, kind: "hold", hold_kind: aw.hold_kind, text: aw.awaiting, url: rec.url, title: rec.title };
+        appendEvent(root, def.name, { event: "hold", ...n });
+        if (def.notify?.hold_kinds.includes(aw.hold_kind)) runNotify(root, def.name, def, n);
+      }
+    }
     return;
   }
   rec.attempts = (rec.attempts ?? 0) + 1;
@@ -1059,8 +1118,14 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   const { def, errors } = loadDef(root, name);
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
+  const startedAt = Date.now();
   if (!dryRun) {
     reap(root, def, state);
+    // A pass's discover and requests can take minutes (a search read page by
+    // page, one command per request), and last_tick is written only when
+    // the pass ends. Saying a pass is under way lets `status` tell a slow
+    // pass from a stopped loop.
+    state.tick_in_progress = { at: now.toISOString() };
     // Saved before discover, so the events just written and the state agree
     // even if discover is slow or this process dies before the pass ends.
     writeState(root, name, state);
@@ -1071,7 +1136,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   } catch (e) {
     if (!dryRun) {
       appendEvent(root, name, { event: "error", reason: e.message });
-      writeState(root, name, state);
+      writeState(root, name, keepSettled(readState(root, name), withoutTick(state)));
     }
     throw e;
   }
@@ -1126,8 +1191,14 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   const p = plan(def, state, found, now, { doneAlready, busy });
   const reasons = {};
   for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
-  p.state.last_tick = { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open };
+  p.state.last_tick = { at: now.toISOString(), found: found.length, dispatched: p.dispatch.length, skipped: reasons, in_hours: p.open, took_ms: Date.now() - startedAt };
+  delete p.state.tick_in_progress;
   if (dryRun) return { def, ...p };
+  // An act that ended while this pass awaited discover was settled on disk
+  // by its exit handler; this pass's copy still says running. Without this,
+  // the write below would put `running` back over its outcome until the
+  // next pass reaped it again.
+  keepSettled(readState(root, name), p.state);
   for (const d of p.dispatch) {
     dispatchOne(root, def, p.state, d, (id, why) => {
       // A later pass may have written state since this one: settle against
@@ -1157,6 +1228,30 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
 }
 
 /**
+ * Carries onto `state` (this pass's copy) every act that the copy holds as
+ * running but `disk` shows settled, for the same session: the exit handler
+ * settled it while the pass was busy. The day's spend comes too, since the
+ * settle added to it. Returns `state`.
+ */
+export function keepSettled(disk, state) {
+  let took = false;
+  for (const [id, rec] of Object.entries(state.items)) {
+    const there = disk.items?.[id];
+    if (rec.status === "running" && there && there.status !== "running" && there.session === rec.session) {
+      state.items[id] = there;
+      took = true;
+    }
+  }
+  if (took && disk.spend) state.spend = disk.spend;
+  return state;
+}
+
+const withoutTick = (state) => {
+  delete state.tick_in_progress;
+  return state;
+};
+
+/**
  * Tells a person about a new hold that waits on them, or new attention of a
  * kind they named: runs notify.cmd, filled with the notice's id, url, title,
  * text, hold_kind and kind (the hold or attention kind). Fire and forget: a
@@ -1184,6 +1279,7 @@ export async function run(root, name, { once = false, onPass } = {}) {
   for (;;) {
     const { def, errors } = loadDef(root, name);
     if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
+    const began = Date.now();
     try {
       const p = await tick(root, name);
       process.stdout.write(`${new Date().toISOString()} ${name}: ${p.dispatch.length} dispatched, ${p.skipped.length} waiting${p.open ? "" : " (outside hours)"}\n`);
@@ -1197,8 +1293,24 @@ export async function run(root, name, { once = false, onPass } = {}) {
       while (children.size) await new Promise((r) => setTimeout(r, 1000));
       return;
     }
-    await waitOrRequest(root, name, def.every);
+    await waitOrRequest(root, name, nextWait(def.every, Date.now() - began));
   }
+}
+
+/**
+ * How long to sleep after a pass that took `took` ms: `every` counts from the
+ * start of one pass to the start of the next, as the docs say, so a slow
+ * discover does not stretch every interval by its own length. A pass longer
+ * than `every` is followed by a short rest (30s, or `every` when shorter)
+ * rather than none, so a slow upstream is not asked again back to back.
+ *
+ * Acts never hold a pass up: dispatch starts them and returns, and their
+ * outcomes are settled by their exit handlers whenever they end. So no pass
+ * waits on running acts, and the cheap work of a pass (requests, the
+ * awaiting re-check of done items, last_tick) runs on time while acts run.
+ */
+export function nextWait(every, took) {
+  return Math.max(every - took, Math.min(every, 30_000));
 }
 
 /** Sleeps `ms`, or less when a request lands, so a hand-started item does not wait a whole interval. */
@@ -1271,18 +1383,45 @@ function rowsOf(tree, name) {
   return out;
 }
 
-function statusText(root, name, store = null) {
+/**
+ * What `status` says about passes beyond the last one's time: a pass under
+ * way (discover and requests can take minutes), the acts running (which a
+ * pass never waits on), and a last pass older than the loop's own rhythm
+ * explains, which means the loop is not running.
+ */
+const STALE_PASS_MIN = 30;
+
+export function tickNotes(s, def, now = new Date()) {
+  const out = [];
+  const ago = (iso) => Math.round((now.getTime() - Date.parse(iso)) / MIN);
+  const running = Object.values(s.items ?? {}).filter((r) => r.status === "running").length;
+  const inProgress = s.tick_in_progress?.at;
+  // Discover is stopped at 5m; a pass far past that is one whose process died.
+  if (inProgress && ago(inProgress) <= STALE_PASS_MIN) out.push(`a pass is under way, started ${inProgress} (${ago(inProgress)}m ago): its discover and requests are still running`);
+  else if (inProgress) out.push(`a pass started ${inProgress} (${ago(inProgress)}m ago) never finished: the loop may have stopped (hud job status ${def?.name ?? s.name})`);
+  if (running) out.push(`${running} act${running === 1 ? "" : "s"} running; a pass never waits on them`);
+  const t = s.last_tick;
+  if (def && t?.at && !inProgress) {
+    const late = now.getTime() - Date.parse(t.at) - def.every - (t.took_ms ?? 0);
+    if (late > Math.max(def.every, 5 * MIN)) out.push(`the last pass is ${ago(t.at)}m old, past its every of ${def.every / MIN}m, and none is under way: is the loop's job running? (hud job status ${def.name})`);
+  }
+  return out;
+}
+
+function statusText(root, name, store = null, now = new Date()) {
   const { def, errors } = loadDef(root, name);
   const s = readState(root, name);
   const out = [`# ${name}${store ? ` (on ${store})` : ""}${def ? ` — ${def.title}` : ""}`];
   if (errors.length) out.push(`invalid:\n  ${errors.join("\n  ")}`);
   if (def?.inherited?.length) out.push(`from ${DEFAULTS_FILE}: ${def.inherited.join(", ")}`);
   for (const w of loadDefaults(root).errors) out.push(`warning: ${w}`);
+  for (const w of configWarnings(root, name)) out.push(`warning: ${w}`);
   const yours = Object.values(s.items).filter((r) => r.status === "held" && r.hold_kind === "you").length;
   if (yours) out.push(`${yours} held for you as of the last tick; \`hud loop pending\` checks them now`);
   if (def) out.push(`caps: ${s.dispatched_today ?? 0}/${def.caps.per_day} today, ${def.oldest ? `${s.oldest_today ?? 0}/${def.oldest.per_day} oldest slots, ` : ""}${def.caps.per_item_per_day ? `${def.caps.per_item_per_day} per item a day, ` : ""}${def.caps.concurrent} at once, ${def.caps.attempts} attempts; every ${def.every / MIN}m${def.quiet ? `, ${def.quiet / MIN}m quiet` : ""}${def.other === "hold" ? ", other held" : ""}${def.hours ? `, ${def.hours.from}-${def.hours.to} on days ${def.hours.days.join(",")}` : ""}`);
   const t = s.last_tick;
-  out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}` : "never ticked");
+  out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}${typeof t.took_ms === "number" ? `, took ${Math.round(t.took_ms / 1000)}s` : ""}` : "never ticked");
+  out.push(...tickNotes(s, def, now));
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
   const items = Object.entries(s.items);
   for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {
@@ -1321,17 +1460,26 @@ function execCheck(argv, { cwd, env }) {
  * machine that runs no loop sees the one that does. Three kinds:
  *
  *   awaiting    the act finished and its result waits on the operator
- *               (done.awaiting): re-read from the done mark now, then, with
- *               done.awaiting.check, confirmed by that command, so a result
- *               handled since the last pass (posted by hand, say) drops off
- *               on the next call
- *   held        held for one of `kinds` by discover's own hold
+ *               (done.awaiting): read from the done mark now for every item
+ *               of a loop with done.awaiting, whatever its recorded status,
+ *               so an act that ended since the last pass, or an item
+ *               discover holds for some other reason, is not missed; then,
+ *               with done.awaiting.check, confirmed by that command, so a
+ *               result handled since (posted by hand, say) drops off
+ *   held        held for one of `kinds` by discover's own hold; a team hold
+ *               is labelled with who reviewed and which team it waits on
  *   deadletter  the act gave up; nothing retries it until it changes
+ *
+ * `kinds` defaults to _defaults.json's pending_kinds, else PENDING_KINDS
+ * (you and team). The guarantee, which `audit` checks: every rendered,
+ * unposted result at the current generation of an item a loop knows is
+ * listed.
  *
  * A check that cannot tell keeps the item, marked `unverified`, rather than
  * hide work. Reads only: nothing here writes a tree or a store.
  */
-export async function pending(root, { kinds = ["you"], check = true, listStores, runCheck = execCheck, now = new Date() } = {}) {
+export async function pending(root, { kinds, check = true, listStores, runCheck = execCheck, now = new Date() } = {}) {
+  kinds ??= pendingKinds(root);
   const trees = treesFor(root, { stores: true, listStores });
   // A loop runs on one machine; where several trees carry its state, the one
   // that ticked last is the live one.
@@ -1348,50 +1496,51 @@ export async function pending(root, { kinds = ["you"], check = true, listStores,
   for (const [name, { tree, state }] of [...live].sort(([a], [b]) => a.localeCompare(b))) {
     const { def } = loadDef(tree.root, name);
     for (const [id, rec] of Object.entries(state.items)) {
-      const base = { loop: name, store: tree.store, id, url: rec.url ?? null, title: rec.title ?? null, head: rec.vars?.head ?? null, verdict: null, since: rec.finished ?? null, reason: rec.reason ?? null, checked: null, unverified: null };
+      const base = { loop: name, store: tree.store, id, url: rec.url ?? null, title: rec.title ?? null, head: rec.vars?.head ?? null, verdict: null, since: rec.finished ?? null, reason: rec.reason ?? null, hold_kind: rec.hold_kind ?? null, checked: null, unverified: null };
+      // The done mark is asked first, whatever the record says. The record
+      // is the last pass's (or the last settle's) view: an act that ended
+      // since, a state written before the settle marked holds, or an item
+      // discover holds for another reason (a team hold, checks running) all
+      // leave a rendered, unposted result behind a status that is not
+      // `held`+`awaiting`. Read-only: the record is not changed here.
+      const mark = def?.done?.awaiting ? findAwaiting(trees, tree, def, rec, id) : null;
+      if (mark && kinds.includes(mark.hold_kind)) {
+        const row = { ...base, kind: "awaiting", hold_kind: mark.hold_kind, reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
+        items.push(row);
+        queueCheck(row, mark, rec, tree, def);
+        continue;
+      }
       if (rec.status === "deadletter") {
         items.push({ ...base, kind: "deadletter" });
         continue;
       }
-      if (rec.status !== "held" || !kinds.includes(rec.hold_kind ?? "")) continue;
-      if (!rec.awaiting || !def?.done?.awaiting) {
-        // discover's own words for the hold, not a later reason (outside
-        // the lanes, say) laid over it.
-        items.push({ ...base, kind: "held", reason: rec.hold ?? rec.reason ?? null });
-        continue;
-      }
-      const vars = { ...(rec.vars ?? {}), session: rec.session };
-      // The mark may be in any tree (done.stores): the first that still says
-      // it awaits is the one to show.
-      let mark = null;
-      for (const t of [tree, ...trees.filter((x) => x !== tree)]) {
-        try {
-          mark = awaitingMark(t.root, def, vars);
-        } catch {
-          mark = null;
-        }
-        if (mark) break;
-      }
-      if (!mark) continue; // the mark moved on (posted through the review tools): nothing waits
-      const row = { ...base, kind: "awaiting", reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
-      items.push(row);
-      if (check && def.done.awaiting.check) {
-        let argv;
-        try {
-          argv = def.done.awaiting.check.map((a) => fill(a, { ...vars, machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));
-        } catch (e) {
-          row.unverified = `the check could not be filled: ${e.message}`;
-          continue;
-        }
-        checks.push(
-          runCheck(argv, { cwd: tree.root, env: { ...process.env, HUD_ROOT: tree.root } }).then(({ code, out }) => {
-            if (code === 0) row.checked = true;
-            else if (code === HANDLED) row.handled = out || "handled";
-            else row.unverified = out || "the check could not tell";
-          }),
-        );
-      }
+      // A record held as awaiting whose mark no longer says so: the mark
+      // moved on (posted through the review tools), so nothing waits.
+      if (rec.status !== "held" || rec.awaiting || !kinds.includes(rec.hold_kind ?? "")) continue;
+      // discover's own words for the hold, not a later reason (outside the
+      // lanes, say) laid over it, and who it is about when discover said.
+      const detail = Object.fromEntries(HOLD_DETAIL.map((k) => [k, typeof rec[k] === "string" ? rec[k] : null]));
+      items.push({ ...base, kind: "held", reason: rec.hold ?? rec.reason ?? null, ...detail, label: holdLabel(rec) });
     }
+  }
+  // With done.awaiting.check, the command confirms the row still waits now:
+  // exit 0 yes, HANDLED no (it drops), anything else keeps it unverified.
+  function queueCheck(row, mark, rec, tree, def) {
+    if (!check || !def.done.awaiting.check) return;
+    let argv;
+    try {
+      argv = def.done.awaiting.check.map((a) => fill(a, { ...recVars(rec, row.id), machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));
+    } catch (e) {
+      row.unverified = `the check could not be filled: ${e.message}`;
+      return;
+    }
+    checks.push(
+      runCheck(argv, { cwd: tree.root, env: { ...process.env, HUD_ROOT: tree.root } }).then(({ code, out }) => {
+        if (code === 0) row.checked = true;
+        else if (code === HANDLED) row.handled = out || "handled";
+        else row.unverified = out || "the check could not tell";
+      }),
+    );
   }
   await Promise.all(checks);
   // One row per item: several loops can hold the same one. The row that says
@@ -1457,6 +1606,150 @@ export async function pending(root, { kinds = ["you"], check = true, listStores,
   return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, asks: [...asks.values()], summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict, closed } };
 }
 
+// ------------------------------------------------------------------ audit
+
+export const AUDIT_SCHEMA = "hud.loop-pending-audit/1";
+/** Where review runs leave their state, in every tree (the review skill's layout). */
+export const REVIEW_RUNS = "projects/*/prs/PR-*/raw/state.json";
+
+/** A pull request's state and head through `gh`: `{state, head}`, or `{error}`. One call. */
+function ghPrState(repo, pr) {
+  return new Promise((resolve) => {
+    execFile("gh", ["pr", "view", String(pr), "-R", repo, "--json", "state,headRefOid"], { timeout: CHECK_TIMEOUT, encoding: "utf8" }, (err, stdout, stderr) => {
+      if (err) return resolve({ error: String(stderr).trim().split("\n").pop() || err.message });
+      try {
+        const v = JSON.parse(stdout);
+        resolve({ state: v.state, head: v.headRefOid });
+      } catch (e) {
+        resolve({ error: e.message });
+      }
+    });
+  });
+}
+
+/**
+ * Checks `pending`'s guarantee against the trees themselves: every review
+ * run (REVIEW_RUNS, in this tree and every read-only store) whose phase is
+ * `rendered` is a candidate; one that `pending` (defaults, without checks)
+ * lists as awaiting at the run's head, or that was closed out at that head,
+ * is covered. Each candidate left is asked of GitHub once (`prState`): open
+ * at the run's head means `pending` hides a review that waits on the
+ * operator. No model, no writes; `hidden` non-empty means the list cannot be
+ * trusted when empty, and `unknown` lists runs GitHub could not answer for.
+ */
+export async function audit(root, { listStores, prState = ghPrState, now = new Date() } = {}) {
+  const trees = treesFor(root, { stores: true, listStores });
+  const roots = trees.map((t) => t.root);
+  const doc = await pending(root, { check: false, listStores, now });
+  // Listed as a result to act on, or as posted with its close-out missed
+  // (the run is handled; what waits is the reaction, and pending says so).
+  const listed = new Map(doc.items.filter((r) => r.kind === "awaiting" || r.kind === "closeout").map((r) => [r.id, r]));
+  // A mark a loop's done test refuses (a preliminary pass) is not a result.
+  const refusals = [];
+  for (const name of listLoops(root)) {
+    const not = loadDef(root, name).def?.done?.not ?? {};
+    const literal = Object.entries(not).filter(([, v]) => typeof v !== "string" || !v.includes("{"));
+    if (literal.length) refusals.push(literal);
+  }
+  const refused = (data) => refusals.some((pairs) => pairs.some(([k, v]) => data[k] === v));
+  // Every loop that knows an item, and as what, for saying why it is hidden.
+  const known = new Map();
+  for (const t of trees) {
+    for (const name of listLoops(t.root)) {
+      for (const [id, rec] of Object.entries(readState(t.root, name).items)) {
+        (known.get(id) ?? known.set(id, []).get(id)).push(`${name}${t.store ? ` on ${t.store}` : ""} (${rec.status}${rec.awaiting ? ", awaiting" : ""})`);
+      }
+    }
+  }
+  const byKey = new Map();
+  for (const t of trees) {
+    for (const file of globFiles(t.root, REVIEW_RUNS)) {
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (!isObject(data) || data.phase !== "rendered" || typeof data.repo !== "string" || !data.pr || typeof data.head !== "string" || refused(data)) continue;
+      const ref = `${data.repo}#${data.pr}`;
+      const key = `${ref}@${data.head}`;
+      if (!byKey.has(key)) byKey.set(key, { ref, head: data.head, verdict: typeof data.verdict === "string" ? data.verdict : null, run: file, store: t.store });
+    }
+  }
+  const candidates = [...byKey.values()].sort((a, b) => a.ref.localeCompare(b.ref) || a.head.localeCompare(b.head));
+  const covered = [];
+  const hidden = [];
+  const unknown = [];
+  const settled = [];
+  for (const c of candidates) {
+    const row = listed.get(c.ref);
+    const closed = closeoutFor(roots, c.ref);
+    if ((row && (!row.head || row.head === c.head)) || (closed && closed.head === c.head)) {
+      covered.push({ ...c, by: row ? "pending" : "closeout" });
+      continue;
+    }
+    const [repo] = c.ref.split("#");
+    const live = await prState(repo, c.ref.slice(repo.length + 1));
+    if (live.error) unknown.push({ ...c, error: live.error });
+    else if (live.state !== "OPEN") settled.push({ ...c, why: `the pull request is ${String(live.state).toLowerCase()}` });
+    else if (live.head !== c.head) settled.push({ ...c, why: `its head moved to ${String(live.head).slice(0, 8)}` });
+    else hidden.push({ ...c, known: known.get(c.ref) ?? [] });
+  }
+  return { schema: AUDIT_SCHEMA, at: now.toISOString(), candidates: candidates.length, covered, hidden, unknown, settled };
+}
+
+/** audit() as lines for a person. */
+export function auditText(doc) {
+  const out = [`${doc.candidates} rendered run${doc.candidates === 1 ? "" : "s"}: ${doc.covered.length} listed or closed out, ${doc.settled.length} on a closed pull request or an old head, ${doc.hidden.length} hidden, ${doc.unknown.length} unknown`];
+  const short = (h) => String(h).slice(0, 8);
+  for (const h of doc.hidden) {
+    out.push(`  hidden: ${h.ref}  ${h.verdict ?? "result"} at ${short(h.head)}, open at that head, not in hud loop pending`);
+    out.push(`      run: ${h.run}${h.store ? ` (on ${h.store})` : ""}`);
+    out.push(h.known.length ? `      known to: ${h.known.join(", ")}` : `      outside every loop: \`hud loop request <loop> ${h.ref}\` brings it in`);
+  }
+  for (const u of doc.unknown) out.push(`  unknown: ${u.ref}  ${u.verdict ?? "result"} at ${short(u.head)}: ${u.error}`);
+  if (!doc.hidden.length && !doc.unknown.length) out.push("pending lists every rendered review that still waits");
+  return out.join("\n");
+}
+
+/**
+ * The vars a record's done test is filled from: what the loop kept (the act's
+ * vars, the item's fields), its session, and the id; for a state written
+ * before records kept the item's fields, the generation stands in for
+ * nothing else, so such a record may not fill and is then not provable here
+ * (`--audit` finds what that hides).
+ */
+function recVars(rec, id) {
+  return { id, generation: rec.generation, ...(rec.vars ?? {}), ...(rec.session ? { session: rec.session } : {}) };
+}
+
+/**
+ * The awaiting mark for a record, looked for in its own tree first and then
+ * every other: the first that still says it awaits, or null.
+ */
+function findAwaiting(trees, tree, def, rec, id) {
+  const vars = recVars(rec, id);
+  for (const t of [tree, ...trees.filter((x) => x !== tree)]) {
+    try {
+      const m = awaitingMark(t.root, def, vars);
+      if (m) return m;
+    } catch {
+      /* a template the record cannot fill */
+    }
+  }
+  return null;
+}
+
+/**
+ * A discover hold in a person's words: for a team hold whose record names
+ * who reviewed and which team it waits on, "<who> approved; waits on your
+ * team <team>"; else the hold's own text.
+ */
+export function holdLabel(rec) {
+  if (rec.hold_kind === "team" && rec.hold_by) return `${rec.hold_by} ${rec.hold_review ?? "reviewed"}; waits on your team${rec.hold_for ? ` ${rec.hold_for}` : ""}`;
+  return rec.hold ?? rec.reason ?? null;
+}
+
 const fileTime = (file) => {
   try {
     return fs.statSync(file).mtime.toISOString();
@@ -1471,8 +1764,9 @@ export function pendingText(doc) {
   const short = (h) => (h ? String(h).slice(0, 8) : null);
   const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
   for (const r of doc.items) {
-    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : "held";
-    out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${r.reason && r.kind !== "awaiting" ? `  ${r.reason}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
+    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
+    const why = r.kind === "awaiting" ? null : r.label ?? r.reason;
+    out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${why ? `  ${why}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
     if (r.closeout_missed) out.push(`      close-out did not run: ${r.closeout_missed.reason} (react by hand, then \`hud loop sources ${r.id} --closed\`)`);
     if (r.url) out.push(`      ${r.url}`);
     for (const s of r.sources ?? []) out.push(`      asked: ${s.permalink ?? `slack ${s.channel} ${s.ts}`}`);
@@ -1493,6 +1787,22 @@ export function discoverWarnings(root, name) {
   }
 }
 
+/**
+ * What a loop's own config loses against the defaults: a loop that writes
+ * its own done.awaiting replaces the default's whole, so a default `check`
+ * does not reach it, and `pending` lists its results unchecked (a review
+ * posted by hand stays listed until the mark moves).
+ */
+export function configWarnings(root, name) {
+  const { def } = loadDef(root, name);
+  const aw = def?.done?.awaiting;
+  if (!aw || aw.check || def.inherited?.includes("done.awaiting")) return [];
+  const dflt = loadDefaults(root).value?.done?.awaiting;
+  return isObject(dflt) && strList(dflt.check) && dflt.check.length
+    ? [`its own done.awaiting has no check, while ${DEFAULTS_FILE}'s has one: hud loop pending lists its results unchecked; add the check, or drop the block to inherit the default`]
+    : [];
+}
+
 /** Pulls "--flag value" pairs out of argv; the rest, minus bare flags, is positional. */
 function valueFlags(argv, names) {
   const values = {};
@@ -1510,6 +1820,7 @@ const USAGE = `usage: hud loop list
        hud loop status [<name>] [--json | --rows] [--stores]
        hud loop request <name> <ref> [--slack-channel <id> --slack-ts <ts> [--permalink <url>] [--from <id>]]
        hud loop pending [--json] [--no-check] [--kind <hold kind>]...
+       hud loop pending --audit [--json]
        hud loop sources <ref> [--json | --closed]
        hud loop sources --backfill [--dry-run | --write]`;
 
@@ -1531,6 +1842,7 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
         // What the loop's discover could not resolve (a group, a mapping):
         // the loop stays valid, and this is where a person hears about it.
         for (const w of discoverWarnings(root, n)) process.stdout.write(`  warning: ${w}\n`);
+        for (const w of configWarnings(root, n)) process.stdout.write(`  warning: ${w}\n`);
       }
       return 0;
     }
@@ -1602,8 +1914,13 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       return 0;
     }
     case "pending": {
+      if (flags.has("--audit")) {
+        const doc = await audit(root);
+        process.stdout.write((flags.has("--json") ? JSON.stringify(doc, null, 2) : auditText(doc)) + "\n");
+        return doc.hidden.length || doc.unknown.length ? 1 : 0;
+      }
       const kinds = rest.flatMap((a, i) => (rest[i - 1] === "--kind" ? [a] : []));
-      const doc = await pending(root, { kinds: kinds.length ? kinds : ["you"], check: !flags.has("--no-check") });
+      const doc = await pending(root, { kinds: kinds.length ? kinds : undefined, check: !flags.has("--no-check") });
       process.stdout.write((flags.has("--json") ? JSON.stringify(doc, null, 2) : pendingText(doc)) + "\n");
       return 0;
     }
