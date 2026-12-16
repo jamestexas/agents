@@ -38,6 +38,23 @@ export const REVIEW_GATED = /codeowners|review[- ]?gate|approval/i;
 
 const firstLine = (s) => String(s ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) ?? '';
 
+/**
+ * Sorts checks ({name, state}) into failing, still running and waiting on a
+ * review, by the rule above; passing checks are dropped. post.mjs send sorts
+ * the live PR's checks with this too, so both read a check the same way.
+ */
+export function classifyChecks(checks, reviewGated = REVIEW_GATED) {
+  const failing = []; const pending = []; const awaitingReview = [];
+  for (const c of Array.isArray(checks) ? checks : []) {
+    const st = String(c?.state ?? '').toUpperCase();
+    if (PASSING.has(st)) continue;
+    if (reviewGated.test(String(c?.name ?? ''))) awaitingReview.push(c.name);
+    else if (FAILING.has(st)) failing.push(c.name);
+    else pending.push(c.name);
+  }
+  return { failing, pending, awaitingReview };
+}
+
 export function assess({ origTarget, origContext, recheckTarget, recheckContext, checks, checksStatus, viewer, prState, reviewGated = REVIEW_GATED }) {
   const then = origTarget?.head ?? null;
   const now = recheckTarget?.head ?? null;
@@ -46,16 +63,7 @@ export function assess({ origTarget, origContext, recheckTarget, recheckContext,
   // and a missing state is printed so the operator sees it was not checked.
   const state = { value: prState ?? null, open: prState == null || String(prState).toUpperCase() === 'OPEN' };
 
-  const failing = []; const pending = []; const awaitingReview = [];
-  if (checksStatus === 'RAN' && Array.isArray(checks)) {
-    for (const c of checks) {
-      const st = String(c.state ?? '').toUpperCase();
-      if (PASSING.has(st)) continue;
-      if (reviewGated.test(String(c.name ?? ''))) awaitingReview.push(c.name);
-      else if (FAILING.has(st)) failing.push(c.name);
-      else pending.push(c.name);
-    }
-  }
+  const { failing, pending, awaitingReview } = checksStatus === 'RAN' ? classifyChecks(checks, reviewGated) : { failing: [], pending: [], awaitingReview: [] };
   const checksOut = { status: checksStatus ?? 'UNAVAILABLE', failing, pending, awaiting_review: awaitingReview };
 
   const since = origContext?.generated_at ?? null;

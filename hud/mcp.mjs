@@ -25,9 +25,24 @@
 // Nothing here writes a review body or chooses a verdict: both come from the
 // review's run in the HUD (work/post.md, state.json), so a caller steered by
 // text it read can at most publish a review that already exists, for the
-// commit it was written about. Configure this server only where a person
-// answers the tool's permission prompt, never in an unattended loop's runs,
-// and leave review_post on "ask": that prompt is the sign-off on each post.
+// commit it was written about. Configure this server only in a session a
+// person supervises, never in an unattended loop's runs.
+//
+// review_post's permission is your choice. Leave it on "ask" to sign off each
+// post at the prompt. Set it to "allow" to rely on the checks post.mjs send
+// makes on every post, whether or not review_preview ran first: the PR is
+// still open at the head you name, the head has not moved, no person reviewed
+// since the review without the body naming them, no check fails that the
+// approval did not weigh, and the posting policy, read again at send, does
+// not make the author discuss-only or the PR your own.
+//
+// A long-lived server keeps running the code it started with. Each call
+// compares the checkout (git HEAD, and the newest hud/*.mjs mtime) with what
+// it started at; when they differ, the call runs in a fresh process of the
+// current mcp.mjs (`node hud/mcp.mjs --call <tool> <json>`), so a post and its
+// close-out always run the checkout's code, and the result says the server
+// is stale and to reconnect with /mcp. Only a stale server pays for the extra
+// process: a current one runs the call in place, as before.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -35,7 +50,8 @@ import readline from 'node:readline';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { addRequest, listLoops, loadDef, treesFor } from './loop.mjs';
-import { addSource, closeOut, closeoutText } from './review-sources.mjs';
+import { recordMissed } from './closeout-missed.mjs';
+import { addSource, closeOut, closeoutText, sourcesFor } from './review-sources.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const SCRIPTS = path.resolve(here, '..', 'skills', 'review', 'scripts');
@@ -67,6 +83,72 @@ export function findRun(root, ref) {
 function sh(cmd, args, opts = {}) {
   const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: 300_000, ...opts });
   return { status: r.status, out: `${r.stdout ?? ''}${r.stderr ?? ''}`.trim() };
+}
+
+/**
+ * What code this server would run if it started now: the checkout's commit,
+ * and the newest mtime among hud/*.mjs (a pull or an edit moves it, and it
+ * covers every module the server imports). sha is null outside a git checkout.
+ */
+export function machineryIdentity(dir = here) {
+  const r = spawnSync('git', ['-C', dir, 'rev-parse', 'HEAD'], { encoding: 'utf8', timeout: 10_000 });
+  const sha = r.status === 0 ? r.stdout.trim() : null;
+  let mtime = 0;
+  try {
+    for (const f of fs.readdirSync(dir)) if (f.endsWith('.mjs')) mtime = Math.max(mtime, fs.statSync(path.join(dir, f)).mtimeMs);
+  } catch { /* unreadable: mtime stays 0 */ }
+  return { sha, mtime };
+}
+
+/** null when the running code is the checkout's, else the line a result carries. */
+export function staleness(started, current) {
+  if (!started || !current) return null;
+  if (started.sha === current.sha && started.mtime === current.mtime) return null;
+  const short = (s) => (s ? s.slice(0, 12) : 'an unknown commit');
+  const edited = started.sha === current.sha ? ' with hud modules changed since' : '';
+  return `hud mcp started at ${short(started.sha)}, checkout is at ${short(current.sha)}${edited}; reconnect with /mcp`;
+}
+
+const rootsOf = (root, listStores) => treesFor(root, { stores: true, ...(listStores ? { listStores } : {}) }).map((t) => t.root);
+
+/**
+ * When a posted review's close-out could not run and a Slack message asked
+ * for it: records the miss for `hud loop pending` and returns the paragraph
+ * the tool result ends with. Without an asking message there is nothing to
+ * close out, so nothing is said or written.
+ */
+function missedCloseout({ root, roots, ref, head = null, reviewUrl = null, reason, now }) {
+  let asked = [];
+  try { asked = sourcesFor(roots, ref); } catch { /* an unreadable ledger has nothing to react on */ }
+  if (!asked.length) return '';
+  let note = '';
+  try {
+    recordMissed(root, { ref, head, reviewUrl, reason, now });
+  } catch (e) {
+    note = ` Recording it for \`hud loop pending\` failed too: ${e.message}.`;
+  }
+  return `\n\nclose-out did not run: ${reason}. ${asked.length} Slack message${asked.length === 1 ? '' : 's'} asked for this review and got no reaction: react by hand, then \`hud loop sources ${ref} --closed\`; \`hud loop pending\` keeps it until then.${note}`;
+}
+
+// A --call child prints its result on one line after this mark, so stray
+// output from anything it runs cannot be mistaken for it.
+const CALL_MARK = 'hud-mcp-call ';
+const FRESH_TIMEOUT = 900_000;
+
+/** Runs one tool call in a fresh process of the checkout's mcp.mjs. */
+function callFresh(name, args, { root, run: exec = sh, listStores, now = new Date() }) {
+  const r = exec(process.execPath, [path.join(here, 'mcp.mjs'), '--call', String(name), JSON.stringify(args ?? {})], { env: { ...process.env, HUD_ROOT: root }, timeout: FRESH_TIMEOUT });
+  const line = String(r.out ?? '').split('\n').reverse().find((l) => l.startsWith(CALL_MARK));
+  let res;
+  try { res = JSON.parse(line.slice(CALL_MARK.length)); } catch { res = undefined; }
+  if (res && typeof res.text === 'string') return { text: res.text, isError: Boolean(res.isError) };
+  const tail = String(r.out ?? '').split('\n').slice(-3).join(' ').trim() || 'no output';
+  const why = `the fresh hud mcp process for ${name} failed (exit ${r.status ?? 'none'}): ${tail}`;
+  if (name === 'review_post' && REF.test(args?.pr ?? '')) {
+    const missed = missedCloseout({ root, roots: rootsOf(root, listStores), ref: args.pr, head: SHA.test(args.head ?? '') ? args.head : null, now, reason: `${why}; whether the review posted is not known, so check the PR` });
+    return { text: `${why}${missed}`, isError: true };
+  }
+  return { text: why, isError: true };
 }
 
 export const TOOLS = [
@@ -107,9 +189,23 @@ export function requestLoop(root, name) {
   return takes.length === 1 ? takes[0] : null;
 }
 
-/** Runs one tool call; returns { text, isError }. Pure apart from the scripts it runs. */
-export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = new Date() } = {}) {
-  const roots = () => treesFor(root, { stores: true, ...(listStores ? { listStores } : {}) }).map((t) => t.root);
+/**
+ * Runs one tool call; returns { text, isError }. With `started` (the
+ * server's identity at startup), a call made after the checkout moved runs
+ * in a fresh process of the current code, and its result says so.
+ */
+export function call(name, args, opts = {}) {
+  const { started, identity = machineryIdentity } = opts;
+  const stale = started ? staleness(started, identity()) : null;
+  if (!stale) return callHere(name, args, opts);
+  const root = opts.root || process.env.HUD_ROOT || path.join(os.homedir(), 'hud');
+  const r = callFresh(name, args, { ...opts, root });
+  return { text: `${r.text}\n\n${stale}`, isError: r.isError };
+}
+
+/** One tool call in this process. Pure apart from the scripts it runs. */
+function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = new Date() } = {}) {
+  const roots = () => rootsOf(root, listStores);
   if (!REF.test(args?.pr ?? '')) return { text: 'pr must look like owner/repo#N', isError: true };
   if (name === 'review_request') {
     const loop = requestLoop(root, args.loop);
@@ -144,17 +240,20 @@ export function call(name, args, { root = process.env.HUD_ROOT || path.join(os.h
   }
   if (name === 'review_post') {
     if (!SHA.test(args.head ?? '')) return { text: 'head must be the full 40-character sha review_preview showed', isError: true };
+    // post.mjs send makes every check (open, head, policy, new reviews,
+    // failing checks) on its own, so this tool is safe without a preview.
     const sent = node('post.mjs', 'send', args.head);
     if (sent.status !== 0) return { text: sent.out, isError: true };
-    // Close-out runs only after GitHub took the review: post.mjs's checks
-    // (head, state, new activity, policy) all stood in front of it.
+    // Close-out runs only after GitHub took the review. When it cannot run
+    // and someone asked for the review in Slack, say so and leave a mark
+    // pending shows, rather than end quietly with the asking messages bare.
     const posted = /^posted (\S+): (\S+)$/m.exec(sent.out);
-    if (!posted) return { text: sent.out, isError: false };
+    if (!posted) return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref: args.pr, head: args.head, now, reason: 'post.mjs send succeeded but printed no "posted <state>: <url>" line to close out from' })}`, isError: false };
     let closed;
     try {
       closed = closeOut({ root, roots: roots(), ref: args.pr, head: args.head, state: posted[1], reviewUrl: posted[2], now, run: (argv) => { const r = exec(argv[0], argv.slice(1), { env }); return { status: r.status, out: r.out }; } });
     } catch (e) {
-      return { text: `${sent.out}\n\nclose-out failed (the review is posted): ${e.message}`, isError: false };
+      return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref: args.pr, head: args.head, reviewUrl: posted[2], now, reason: `closeOut threw: ${e.message}` })}`, isError: false };
     }
     return { text: closed ? `${sent.out}\n\n${closeoutText(closed)}` : sent.out, isError: false };
   }
@@ -181,16 +280,25 @@ export function handle(msg, opts) {
   }
 }
 
-function main() {
+function main(argv) {
+  // One-shot: what a stale server hands a call to, so it runs this code.
+  if (argv[0] === '--call') {
+    let args;
+    try { args = JSON.parse(argv[2] ?? '{}'); } catch { args = null; }
+    const r = args && typeof args === 'object' ? callHere(argv[1], args) : { text: 'hud mcp --call <tool> <json>: the arguments are not a JSON object', isError: true };
+    process.stdout.write(`${CALL_MARK}${JSON.stringify(r)}\n`);
+    return;
+  }
+  const started = machineryIdentity();
   const rl = readline.createInterface({ input: process.stdin });
   rl.on('line', (line) => {
     if (!line.trim()) return;
     let msg;
     try { msg = JSON.parse(line); } catch { return; }
-    const out = handle(msg);
+    const out = handle(msg, { started });
     if (out) process.stdout.write(`${JSON.stringify(out)}\n`);
   });
 }
 
 const real = (p) => { try { return fs.realpathSync(p); } catch { return p; } };
-if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) main();
+if (process.argv[1] && real(process.argv[1]) === real(fileURLToPath(import.meta.url))) main(process.argv.slice(2));

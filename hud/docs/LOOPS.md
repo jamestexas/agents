@@ -296,6 +296,7 @@ standing for the next generation. A request lapses after a day.
 ```sh
 hud loop request reviews owner/repo#123 --slack-channel C0000000000 --slack-ts 1765300000.000100
 hud loop sources owner/repo#123             # where it was asked, and whether it closed out
+hud loop sources owner/repo#123 --closed    # you reacted by hand: clear a missed close-out
 hud loop sources --backfill --dry-run       # what slack-watch's done marks would attach
 hud loop sources --backfill --write         # attach them
 ```
@@ -341,6 +342,14 @@ under `asks` with that PR named, and needs a reaction by hand.
 
 `hud loop pending` shows each row's sources (`sources` in `--json`, each
 with its permalink). A PR closed out at the head its row is about drops off.
+
+When the review posted but close-out did not run at all (post.mjs printed no
+posted review, closeOut threw, a stale server's fresh process failed),
+`review_post` says `close-out did not run: <reason>` and writes a
+`closeout_missed` line to the ledger. `pending` keeps that PR, with the
+reason (`closeout_missed` in `--json`), even after the loop has let it go,
+until a later `closeout` line clears it: a close-out that runs, or
+`hud loop sources <ref> --closed` once you have reacted by hand.
 
 `--backfill` matches slack-watch's handled requests (`watch/*/done/*.json`)
 to the review runs in the tree by PR. An older mark is read through its key

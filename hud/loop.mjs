@@ -38,7 +38,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { readStores } from "./server.mjs";
-import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, refsOfSource, runExists, sourcesFor } from "./review-sources.mjs";
+import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, normRef, permalinkOf, refsOfSource, runExists, sourcesFor } from "./review-sources.mjs";
+import { missedFor, recordClosedByHand, standingMisses } from "./closeout-missed.mjs";
 
 export const SCHEMA = "hud.loop/1";
 export const STATE_SCHEMA = "hud.loop-state/1";
@@ -1410,15 +1411,32 @@ export async function pending(root, { kinds = ["you"], check = true, listStores,
   // names none, means nothing waits any more.
   const roots = trees.map((t) => t.root);
   const config = closeoutConfig(root);
+  const sourcesOf = (id) => sourcesFor(roots, id).map((s) => ({ ...s, permalink: permalinkOf(s, config) }));
+  // A review posted whose close-out never ran (closeout-missed.mjs) still
+  // waits: its asking messages got nothing. It stays, with why, until a
+  // close-out clears it, whether or not a loop still holds the item.
+  const misses = standingMisses(roots);
+  const missOf = (m) => ({ reason: m.reason, at: m.at, head: m.head ?? null, review_url: m.review_url ?? null });
   let closed = 0;
   const kept = [];
   for (const r of byId.values()) {
+    const k = normRef(r.id)?.toLowerCase();
+    const m = k ? misses.get(k) : undefined;
+    if (m) {
+      misses.delete(k);
+      kept.push({ ...r, sources: sourcesOf(r.id), closed_at: null, closeout_missed: missOf(m) });
+      continue;
+    }
     const c = closeoutFor(roots, r.id);
     if (c && (r.head && c.head ? c.head === r.head : String(c.closed_at) >= String(r.since ?? ""))) {
       closed++;
       continue;
     }
-    kept.push({ ...r, sources: sourcesFor(roots, r.id).map((s) => ({ ...s, permalink: permalinkOf(s, config) })), closed_at: null });
+    kept.push({ ...r, sources: sourcesOf(r.id), closed_at: null });
+  }
+  for (const m of misses.values()) {
+    const [, repo, n] = /^(.+)#(\d+)$/.exec(m.ref);
+    kept.push({ loop: null, loops: [], store: null, id: m.ref, url: `https://github.com/${repo}/pull/${n}`, title: null, head: m.head ?? null, verdict: null, since: m.at, reason: null, checked: null, unverified: null, kind: "closeout", sources: sourcesOf(m.ref), closed_at: null, closeout_missed: missOf(m) });
   }
   const byVerdict = {};
   for (const r of kept) if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
@@ -1453,8 +1471,9 @@ export function pendingText(doc) {
   const short = (h) => (h ? String(h).slice(0, 8) : null);
   const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
   for (const r of doc.items) {
-    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : "held";
-    out.push(`  ${r.id}  ${what}  [${r.loops.join(", ")}]${r.reason && r.kind !== "awaiting" ? `  ${r.reason}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
+    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : "held";
+    out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${r.reason && r.kind !== "awaiting" ? `  ${r.reason}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
+    if (r.closeout_missed) out.push(`      close-out did not run: ${r.closeout_missed.reason} (react by hand, then \`hud loop sources ${r.id} --closed\`)`);
     if (r.url) out.push(`      ${r.url}`);
     for (const s of r.sources ?? []) out.push(`      asked: ${s.permalink ?? `slack ${s.channel} ${s.ts}`}`);
   }
@@ -1491,7 +1510,7 @@ const USAGE = `usage: hud loop list
        hud loop status [<name>] [--json | --rows] [--stores]
        hud loop request <name> <ref> [--slack-channel <id> --slack-ts <ts> [--permalink <url>] [--from <id>]]
        hud loop pending [--json] [--no-check] [--kind <hold kind>]...
-       hud loop sources <ref> [--json]
+       hud loop sources <ref> [--json | --closed]
        hud loop sources --backfill [--dry-run | --write]`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
@@ -1565,11 +1584,19 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       }
       const ref = rest.filter((a) => !a.startsWith("--"))[0];
       if (!ref) throw new Error(USAGE);
+      // --closed: the operator reacted by hand; record it so a missed
+      // close-out stops waiting on them.
+      if (flags.has("--closed")) {
+        const rec = recordClosedByHand(root, ref);
+        process.stdout.write(`${rec.ref}: recorded as closed out by hand at ${rec.closed_at}\n`);
+        return 0;
+      }
       const config = closeoutConfig(root);
-      const doc = { ref, sources: sourcesFor(roots, ref).map((s) => ({ ...s, permalink: permalinkOf(s, config) })), closeout: closeoutFor(roots, ref) };
+      const doc = { ref, sources: sourcesFor(roots, ref).map((s) => ({ ...s, permalink: permalinkOf(s, config) })), closeout: closeoutFor(roots, ref), closeout_missed: missedFor(roots, ref) };
       if (flags.has("--json")) process.stdout.write(`${JSON.stringify(doc, null, 2)}\n`);
       else {
         process.stdout.write(`${ref}: ${doc.sources.length} source${doc.sources.length === 1 ? "" : "s"}${doc.closeout ? `, closed out ${doc.closeout.closed_at}` : ""}\n`);
+        if (doc.closeout_missed) process.stdout.write(`  close-out did not run (${doc.closeout_missed.at}): ${doc.closeout_missed.reason}\n`);
         for (const s of doc.sources) process.stdout.write(`  slack ${s.channel} ${s.ts}${s.permalink ? `  ${s.permalink}` : ""}\n`);
       }
       return 0;

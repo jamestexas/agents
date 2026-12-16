@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { call } from "../mcp.mjs";
-import { main, pending } from "../loop.mjs";
+import { main, pending, pendingText } from "../loop.mjs";
+import { missedFor } from "../closeout-missed.mjs";
 import { CLOSEOUT_CONFIG, SOURCES_FILE, backfillPlan, closeoutFor, normRef, sourcesFor } from "../review-sources.mjs";
 import { REACT_TOOL, reactArgv, reactOutcome } from "../slack-react.mjs";
 
@@ -277,4 +278,92 @@ test("normRef reads a ref or a pull URL, and one PR is one key whatever its case
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+// ------------------------------------------------------------ close-out that did not run
+
+
+test("a post whose output names no review: the result says close-out did not run, and the miss is recorded", (t) => {
+  const { root } = tree(t);
+  call("review_request", { pr: REF, source: MSG1 }, opts(root, runner()));
+  const run = (cmd, args) => (path.basename(args[0] ?? "") === "post.mjs" ? { status: 0, out: "something unexpected" } : { status: 0, out: "" });
+  const r = call("review_post", { pr: REF, head: HEAD }, opts(root, run));
+  assert.equal(r.isError, false);
+  assert.match(r.text, /close-out did not run: post\.mjs send succeeded but printed no "posted <state>: <url>" line/);
+  assert.match(r.text, /1 Slack message asked for this review/);
+  const m = missedFor([root], REF);
+  assert.equal(m.head, HEAD);
+  assert.equal(closeoutFor([root], REF), null);
+});
+
+test("closeOut throwing is a missed close-out, said plainly (and a failure to record it is said too)", (t) => {
+  const { root, put } = tree(t);
+  call("review_request", { pr: REF, source: MSG1 }, opts(root, runner()));
+  put(`loops/${CLOSEOUT_CONFIG}`, CONFIG);
+  // Reaction failures are caught inside closeOut; a clock that throws
+  // escapes it (and breaks recording the miss as well).
+  const run = runner();
+  const r = call("review_post", { pr: REF, head: HEAD }, opts(root, run, { now: { toISOString() { throw new Error("clock broke"); } } }));
+  assert.equal(r.isError, false);
+  assert.match(r.text, /posted APPROVED/);
+  assert.match(r.text, /close-out did not run: closeOut threw: clock broke/);
+  assert.match(r.text, /Recording it for `hud loop pending` failed too: clock broke/);
+});
+
+test("with no Slack source, a close-out that cannot run says nothing and records nothing", (t) => {
+  const { root } = tree(t);
+  const run = (cmd, args) => (path.basename(args[0] ?? "") === "post.mjs" ? { status: 0, out: "something unexpected" } : { status: 0, out: "" });
+  const r = call("review_post", { pr: REF, head: HEAD }, opts(root, run));
+  assert.equal(r.text, "something unexpected");
+  assert.equal(fs.existsSync(path.join(root, "loops", SOURCES_FILE)), false);
+});
+
+test("a stale server whose fresh process fails: close-out did not run, recorded, plus the stale line", (t) => {
+  const { root } = tree(t);
+  call("review_request", { pr: REF, source: MSG1 }, opts(root, runner()));
+  const run = () => ({ status: 1, out: "SyntaxError: boom" });
+  const r = call("review_post", { pr: REF, head: HEAD }, opts(root, run, { started: { sha: "1".repeat(40), mtime: 1 }, identity: () => ({ sha: "2".repeat(40), mtime: 2 }) }));
+  assert.equal(r.isError, true);
+  assert.match(r.text, /close-out did not run: the fresh hud mcp process for review_post failed \(exit 1\): SyntaxError: boom/);
+  assert.match(r.text, /reconnect with \/mcp$/);
+  assert.ok(missedFor([root], REF));
+});
+
+test("hud loop pending keeps a missed close-out with its reason, and a later close-out clears it", async (t) => {
+  const { root } = tree(t);
+  call("review_request", { pr: REF, source: MSG1 }, opts(root, runner()));
+  const bad = (cmd, args) => (path.basename(args[0] ?? "") === "post.mjs" ? { status: 0, out: "garbled" } : { status: 0, out: "" });
+  call("review_post", { pr: REF, head: HEAD }, opts(root, bad));
+  let doc = await pending(root, { check: false, listStores: () => [] });
+  assert.deepEqual(doc.items.map((r) => [r.id, r.kind]), [[REF, "closeout"]], "kept though no loop holds it");
+  assert.match(doc.items[0].closeout_missed.reason, /printed no "posted/);
+  assert.deepEqual(doc.items[0].sources.map((s) => s.channel), ["C0000000000"]);
+  assert.match(pendingText(doc), /posted at aaaaaaaa, not closed out\n {6}close-out did not run: post\.mjs send succeeded/);
+
+  // A close-out that runs later (here: the same post reported properly) clears it.
+  call("review_post", { pr: REF, head: HEAD }, opts(root, runner(), { now: new Date("2026-12-03T00:00:00Z") }));
+  doc = await pending(root, { check: false, listStores: () => [] });
+  assert.deepEqual(doc.items, []);
+  assert.equal(missedFor([root], REF), null);
+});
+
+test("a loop row with a missed close-out keeps the row and carries the reason; --closed clears it", async (t) => {
+  const { root, put } = tree(t);
+  put("loops/reviews/state.json", { schema: "hud.loop-state/1", items: { [REF]: { status: "held", hold_kind: "you", reason: "held", vars: { id: REF, number: 123, head: HEAD } } }, last_tick: { at: "2026-12-01T00:00:00Z" } });
+  call("review_request", { pr: REF, source: MSG1 }, opts(root, runner()));
+  call("review_post", { pr: REF, head: HEAD }, opts(root, (cmd, args) => (path.basename(args[0] ?? "") === "post.mjs" ? { status: 0, out: "garbled" } : { status: 0, out: "" })));
+  let doc = await pending(root, { check: false, listStores: () => [] });
+  assert.equal(doc.items.length, 1);
+  assert.equal(doc.items[0].kind, "held");
+  assert.ok(doc.items[0].closeout_missed);
+  const write = process.stdout.write;
+  process.stdout.write = () => true;
+  try {
+    await main(["sources", REF, "--closed"], root);
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.equal(missedFor([root], REF), null);
+  doc = await pending(root, { check: false, listStores: () => [] });
+  assert.equal(doc.items.length, 0, "closed out by hand");
 });

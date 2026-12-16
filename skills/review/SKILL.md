@@ -959,7 +959,12 @@ posts that payload only if it was staged for `<head>` and the live PR is
 still open at `<head>`, never for the operator's own PR (staged only, by
 policy) or for an approval staged over failing checks once auto-merge has
 come on, or once a person has reviewed since it was staged (stage again and
-weigh it), and records the URL with `state.mjs <run> posted`. The checkable
+weigh it), and records the URL with `state.mjs <run> posted`. It also asks
+again what `stage` asked, against the policy as it is now and the live PR:
+no policy, a discuss-only author, the operator's own PR, a person who
+reviewed since the snapshot and whom the staged body does not name, and, for
+an approval, a check failing now that the payload did not weigh. So a
+caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).
 

@@ -149,17 +149,22 @@ test('stage: the operator\'s own PR is staged but marked stage-only', () => {
 
 // ---- send
 
+const rootOf = new Map();
 function staged(over = {}, autoMerge = () => false) {
   const { run, root } = runDir(over);
   const r = stage(run, { root, runCheck: ok, autoMerge });
   fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
+  rootOf.set(run, root);
   return run;
 }
-const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+// send reads the policy from the tree it is given: the run's own synthetic
+// tree, never the default one.
+const sendTo = (run, head, o = {}) => send(run, head, { root: rootOf.get(run) ?? path.join(os.tmpdir(), 'rv-post-no-tree'), ...o });
+const fakeGh = ({ state = 'OPEN', head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
   const fn = (args, input) => {
     calls.push({ args, input });
-    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews }), stderr: '' };
+    if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
   };
   fn.calls = calls;
@@ -170,7 +175,7 @@ test('send: posts the staged payload at the named head and records it', () => {
   const run = staged({ findings: [finding()] });
   const gh = fakeGh();
   const recorded = [];
-  const r = send(run, HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
+  const r = sendTo(run, HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   const post = gh.calls.find((c) => c.args[0] === 'api');
   assert.deepEqual(post.args.slice(0, 2), ['api', 'repos/owner/repo/pulls/1/reviews']);
@@ -183,19 +188,19 @@ test('send: posts the staged payload at the named head and records it', () => {
 
 test('send: refuses a head other than the staged one, a moved or closed PR, an own PR, nothing staged', () => {
   const never = () => { throw new Error('no GitHub call expected'); };
-  assert.match(send(staged(), 'other', { runGh: never }).reasons.join(), /staged review is for abc123, not other/);
-  assert.match(send(staged(), HEAD, { runGh: fakeGh({ head: 'def456' }) }).reasons.join(), /head moved to def456/);
-  assert.match(send(staged(), HEAD, { runGh: fakeGh({ state: 'MERGED' }) }).reasons.join(), /the PR is merged/);
-  assert.match(send(staged({ author: 'me' }), HEAD, { runGh: never }).reasons.join(), /own PR/);
+  assert.match(sendTo(staged(), 'other', { runGh: never }).reasons.join(), /staged review is for abc123, not other/);
+  assert.match(sendTo(staged(), HEAD, { runGh: fakeGh({ head: 'def456' }) }).reasons.join(), /head moved to def456/);
+  assert.match(sendTo(staged(), HEAD, { runGh: fakeGh({ state: 'MERGED' }) }).reasons.join(), /the PR is merged/);
+  assert.match(sendTo(staged({ author: 'me' }), HEAD, { runGh: never }).reasons.join(), /own PR/);
   const { run } = runDir();
-  assert.match(send(run, HEAD, { runGh: never }).reasons.join(), /nothing staged/);
+  assert.match(sendTo(run, HEAD, { runGh: never }).reasons.join(), /nothing staged/);
 });
 
 test('send: a review the operator already posted by hand at this head is recorded, not sent again', () => {
   const recorded = [];
   const reviews = [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2099-01-01T00:00:00Z', commit: { oid: HEAD } }];
   const gh = fakeGh({ reviews });
-  const r = send(staged(), HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
+  const r = sendTo(staged(), HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /you already posted APPROVED at this head: https:\/\/github.com\/owner\/repo\/pull\/1; recorded/);
   assert.equal(gh.calls.filter((c) => c.args[0] === 'api').length, 0, 'nothing is posted');
@@ -204,13 +209,13 @@ test('send: a review the operator already posted by hand at this head is recorde
 
 test('send: a review of mine at an older head does not stop the post', () => {
   const reviews = [{ author: { login: 'me' }, state: 'COMMENTED', submittedAt: '2000-01-01T00:00:00Z', commit: { oid: 'older' } }];
-  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
 });
 
 test('send: a refused review is reported and not recorded', () => {
   const recorded = [];
-  const r = send(staged(), HEAD, { runGh: fakeGh({ post: null }), record: (...a) => recorded.push(a) });
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ post: null }), record: (...a) => recorded.push(a) });
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /GitHub refused the review: HTTP 422/);
   assert.equal(recorded.length, 0);
@@ -218,10 +223,10 @@ test('send: a refused review is reported and not recorded', () => {
 
 test('send: an approval staged over failing checks is refused if auto-merge came on since', () => {
   const over = { fresh: failingFresh(), policy: IF_AUTO };
-  const on = send(staged(over), HEAD, { runGh: fakeGh({ autoMergeRequest: { enabledAt: 'now' } }) });
+  const on = sendTo(staged(over), HEAD, { runGh: fakeGh({ autoMergeRequest: { enabledAt: 'now' } }) });
   assert.equal(on.ok, false);
   assert.match(on.reasons.join(), /auto-merge is on now.*stage again/);
-  const off = send(staged(over), HEAD, { runGh: fakeGh(), record: () => {} });
+  const off = sendTo(staged(over), HEAD, { runGh: fakeGh(), record: () => {} });
   assert.equal(off.ok, true, JSON.stringify(off.reasons));
 });
 
@@ -295,7 +300,7 @@ test('stage: bot activity and plain PR comments need no naming', () => {
 
 test('send: a human review submitted after staging is refused until it is staged again', () => {
   const later = new Date(Date.now() + 60_000).toISOString();
-  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews: [{ author: { login: 'peer' }, submittedAt: later }] }) });
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews: [{ author: { login: 'peer' }, submittedAt: later }] }) });
   assert.equal(r.ok, false);
   assert.match(r.reasons.join(), /peer reviewed after this was staged; stage again and weigh it/);
 });
@@ -307,6 +312,68 @@ test('send: earlier reviews, the operator\'s own and bots\' do not block', () =>
     { author: { login: 'me' }, submittedAt: later },
     { author: { login: 'scanner[bot]' }, submittedAt: later },
   ];
-  const r = send(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
+// ---- send asks again what stage asked: a payload staged earlier is held to
+// the policy as it is now and to the live PR, so calling send without a fresh
+// preview gets every refusal a preview would have given.
+
+test('send: an author made discuss-only after staging is refused, with nothing posted', () => {
+  const run = staged();
+  fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), POLICY.replace('[quiet*, other]', '[quiet*, some*]'));
+  const gh = fakeGh();
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /someone is discuss-only in the policy/);
+  assert.equal(gh.calls.length, 0, 'refused before GitHub is asked anything');
+});
+
+test('send: no posting policy now is refused', () => {
+  const run = staged();
+  fs.rmSync(path.join(rootOf.get(run), 'review-policy.md'));
+  const r = sendTo(run, HEAD, { runGh: fakeGh(), record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /no posting policy/);
+});
+
+test('send: the operator\'s own PR is refused from the policy even when the payload says otherwise', () => {
+  const run = staged({ author: 'me', policy: POLICY.replace('own: stage', 'own: send') });
+  fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), POLICY);
+  const r = sendTo(run, HEAD, { runGh: fakeGh(), record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /own PR/);
+});
+
+const failingRollup = [
+  { __typename: 'CheckRun', name: 'ci / e2e', status: 'COMPLETED', conclusion: 'FAILURE' },
+  { __typename: 'StatusContext', context: 'lint', state: 'SUCCESS' },
+  { __typename: 'CheckRun', name: 'codeowners approval', status: 'COMPLETED', conclusion: 'FAILURE' },
+  { __typename: 'CheckRun', name: 'slow', status: 'IN_PROGRESS', conclusion: '' },
+];
+
+test('send: an approval with a check failing now that it did not weigh is refused (auto-merge on)', () => {
+  const r = sendTo(staged(), HEAD, { runGh: fakeGh({ autoMergeRequest: { enabledAt: 'now' }, statusCheckRollup: failingRollup }), record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /a check is failing now that the staged approval did not weigh \(ci \/ e2e\); stage again/);
+  assert.doesNotMatch(r.reasons.join(), /codeowners|slow/, 'a review gate and a running check do not count');
+});
+
+test('send: a failing check refuses an approval, never a comment; a weighed one does not refuse', () => {
+  const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: fakeGh({ statusCheckRollup: failingRollup }), record: () => {} });
+  assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
+  const over = { fresh: failingFresh(['ci / e2e']), policy: IF_AUTO };
+  const weighed = sendTo(staged(over), HEAD, { runGh: fakeGh({ statusCheckRollup: failingRollup }), record: () => {} });
+  assert.equal(weighed.ok, true, JSON.stringify(weighed.reasons));
+});
+
+test('send: a person who reviewed since the run read the PR, unnamed in the staged body, is refused', () => {
+  const run = staged({ fresh: { since: '2026-01-01T00:00:00Z' } });
+  const reviews = [{ author: { login: 'peer' }, submittedAt: '2026-01-02T00:00:00Z' }];
+  const r = sendTo(run, HEAD, { runGh: fakeGh({ reviews }), record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join(), /peer reviewed since the review, and the staged body does not name them/);
+  const named = staged({ fresh: { since: '2026-01-01T00:00:00Z' }, body: 'TL;DR: fine. peer approved too.' });
+  assert.equal(sendTo(named, HEAD, { runGh: fakeGh({ reviews }), record: () => {} }).ok, true);
 });

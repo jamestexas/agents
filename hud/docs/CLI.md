@@ -593,7 +593,7 @@ machine opts in with one line. Details: [JOBS.md](JOBS.md).
 
 ## Posting a review from a session
 
-`hud mcp` is a small MCP server (stdio, no dependencies) with two tools for
+`hud mcp` is a small MCP server (stdio, no dependencies) with three tools for
 a session a person supervises:
 
 - `review_preview {pr}` rechecks the live pull request against the HUD's
@@ -618,11 +618,31 @@ for the commit it was written about.
 claude mcp add hud -- hud mcp
 ```
 
-Add it where you answer the permission prompts yourself, and leave
-`review_post` on "ask": that prompt is your sign-off on each post. Never give
-it to an unattended loop's runs. A loop whose act passes
-`--strict-mcp-config --mcp-config '{"mcpServers":{}}'` loads no MCP servers
-at all.
+Add it to sessions you supervise. Whether `review_post` asks is your choice:
+
+- **"ask"** when you want to sign off each post at the permission prompt.
+- **"allow"** when you rely on the server's own checks. `post.mjs send` makes
+  them on every post, whether or not `review_preview` ran first: the PR is
+  still open, its head is the one you name and has not moved, no person
+  reviewed since the review without the body naming them, no check fails
+  that an approval did not weigh, and the posting policy, read again at
+  send, does not make the author discuss-only or the PR your own.
+
+Either way, never give this server to an unattended loop's runs. A loop
+whose act passes `--strict-mcp-config --mcp-config '{"mcpServers":{}}'`
+loads no MCP servers at all.
+
+The server is long-lived, so it can outlive a pull. Each call compares the
+checkout (git HEAD and the hud modules' mtimes) with what the server started
+at. If they differ, the call runs in a fresh `node hud/mcp.mjs --call` of the
+current code, so a post and its close-out never run stale code, and the
+result ends with `hud mcp started at <sha>, checkout is at <sha>; reconnect
+with /mcp`.
+
+When a posted review was asked for in Slack and its close-out could not run
+at all, the result says `close-out did not run: <reason>`, and `hud loop
+pending` keeps the PR with that reason until a close-out clears it (react by
+hand, then `hud loop sources <ref> --closed`).
 
 ## One project in one place
 
