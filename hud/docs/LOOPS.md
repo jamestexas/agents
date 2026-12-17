@@ -712,6 +712,10 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   current head (with `--followup`, only while nobody answered since), and optionally one another person
   already reviewed at its current head when nothing waits on you, or a bot's
   pull request over N lines.
+- **Precedence**: the skip and hold rules above are applied first match
+  wins, in the order of the exported `RULES` table in
+  `loops/github-prs.mjs`; each rule there carries a one-line `why`. That
+  table, not this list, is the order.
 
 ### `loops/slack-watch.mjs`
 

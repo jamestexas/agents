@@ -52,6 +52,10 @@
 // A changes-requested at an older head holds nothing: the review checks
 // whether it was addressed.
 //
+// Which of these applies is decided by RULES, below: the skip/hold policy as
+// one ordered table, first match wins, each rule with a one-line why. The
+// paragraphs above describe the rules; RULES is their precedence.
+//
 // Each item carries additions, deletions and changed_lines, a short
 // body_excerpt and a reviews_summary, for a loop's act.triage.
 //
@@ -261,6 +265,146 @@ export function followupOf(pr, me, since) {
   return { since, at, replies, rerequested_at: rerequested, resolved, flags };
 }
 
+/**
+ * Everything the skip/hold rules read, computed once. Pure. The three facts
+ * `toItem` already needs for attention (`mineAtHead`, `blockingStale`,
+ * `followup`) are passed in rather than computed twice.
+ */
+function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
+  const author = pr.author?.login ?? null;
+  const reviews = pr.reviews?.nodes ?? [];
+  // Another person's (not a bot's, not yours, not the author's) approval or
+  // changes-requested at this head: the first one GitHub lists.
+  const by = reviews.find(
+    (r) => r.commit?.oid === pr.headRefOid && ["APPROVED", "CHANGES_REQUESTED"].includes(r.state) && !isBot(r.author) && r.author?.login !== me && r.author?.login !== author,
+  );
+  // Still waiting on you: a pending request to you, or to a team you named.
+  const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
+  const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
+  // Each other person's standing decision at this head: their latest
+  // approval, changes-requested or dismissal there, a dismissal dropped.
+  const decided = new Map();
+  for (const r of [...reviews].sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)))) {
+    if (r.commit?.oid !== pr.headRefOid || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
+    if (isBot(r.author) || r.author?.login === me || r.author?.login === author) continue;
+    decided.set(r.author.login, r);
+  }
+  const standing = [...decided.values()];
+  return {
+    isDraft: Boolean(pr.isDraft),
+    own: author === me,
+    mineAtHead,
+    followup,
+    blockingStale,
+    botOverLimit: opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines,
+    botMaxLines: opts.botMaxLines,
+    by,
+    waiting,
+    crAtHead: standing.find((r) => r.state === "CHANGES_REQUESTED"),
+    approvedAtHead: standing.find((r) => r.state === "APPROVED"),
+    requested: Boolean(opts.requested),
+    despiteChangesRequested: Boolean(opts.despiteChangesRequested),
+    skipReviewedAtHead: Boolean(opts.skipReviewedAtHead),
+  };
+}
+
+const holdOn = (item, r, text, kind, forWhom) => {
+  item.hold = text;
+  item.hold_kind = kind;
+  item.hold_by = r.author.login;
+  item.hold_review = r.state === "APPROVED" ? "approved" : "requested changes";
+  item.hold_for = forWhom;
+};
+
+/**
+ * The pull-request skip/hold policy, in precedence order: `toItem` applies
+ * the first rule whose `when` holds and no other. Order is the policy, so a
+ * reorder is a behaviour change (hud/test/loop-rules.test.mjs pins the ids).
+ * A rule may decide to do nothing; it still stops the rules after it.
+ * Attention that is not a skip/hold decision (replies, a follow-up, a stale
+ * block of yours) is set in `toItem` before these run.
+ */
+export const RULES = [
+  {
+    id: "draft",
+    why: "a draft is not ready for review",
+    when: (f) => f.isDraft,
+    then: (f, item) => { item.skip = "draft"; },
+  },
+  {
+    id: "own",
+    why: "you do not review your own pull request",
+    when: (f) => f.own,
+    then: (f, item) => { item.skip = "your own pull request"; },
+  },
+  {
+    id: "reviewed-by-you-at-head",
+    why: "your review is at this head and nobody answered since (a follow-up would be work)",
+    when: (f) => f.mineAtHead && !f.followup,
+    then: (f, item) => { item.skip = "you reviewed this head"; },
+  },
+  {
+    id: "bot-over-limit",
+    why: "with --bot-max-lines, a bot's pull request larger than N changed lines",
+    when: (f) => f.botOverLimit,
+    then: (f, item) => { item.skip = `a bot's pull request over ${f.botMaxLines} lines`; },
+  },
+  {
+    // A block of yours at an older head is yours to lift, so no rule below
+    // applies to it: they exist to spare a review nobody asked for. A
+    // follow-up reads replies to your own review: another person's review at
+    // this head is one of the things it weighs, not a reason to hold it. The
+    // --ci hold still applies to both.
+    id: "yours-to-lift",
+    why: "a stale block of yours or a follow-up: another person's review at this head is noted, never held or skipped",
+    when: (f) => f.blockingStale || f.followup,
+    then: () => {},
+  },
+  {
+    // Held on this head, so a push re-arms the standing request.
+    id: "asked-changes-requested",
+    why: "an ask goes past an approval but not past another person's changes-requested at this head, unless --despite-changes-requested",
+    when: (f) => f.requested && f.crAtHead && !f.despiteChangesRequested,
+    then: (f, item) => {
+      holdOn(item, f.crAtHead, `${f.crAtHead.author.login} requested changes at this head; waiting on new commits, or request again with --despite-changes-requested`, "you", "you");
+    },
+  },
+  {
+    // An ask usually comes because of that approval ("I have one, I need
+    // yours"), so holding on it would hold every such ask. The review names
+    // the approval, so the post weighs it.
+    id: "asked",
+    why: "an ask is never held or skipped for another person's review at this head; an approval there is noted in attention",
+    when: (f) => f.requested,
+    then: (f, item) => {
+      if (f.approvedAtHead) {
+        const note = `asked: ${f.approvedAtHead.author.login}'s approval at this head does not hold an ask`;
+        item.attention = item.attention ? `${item.attention}; ${note}` : note;
+      }
+    },
+  },
+  {
+    id: "reviewed-at-head-waiting-on-you",
+    why: "someone else reviewed this head and a request to you or your --team stands: your call, not another full review",
+    when: (f) => f.by && f.waiting,
+    then: (f, item) => {
+      const verb = f.by.state === "APPROVED" ? "approved" : "requested changes";
+      item.hold = `${f.by.author.login} ${verb} at this head; still waiting on ${f.waiting.login ? "you" : f.waiting.combinedSlug}`;
+      item.hold_kind = f.waiting.login ? "you" : "team";
+      // The same, as fields, so a reader can label the hold without parsing it.
+      item.hold_by = f.by.author.login;
+      item.hold_review = verb;
+      item.hold_for = f.waiting.login ? "you" : f.waiting.combinedSlug;
+    },
+  },
+  {
+    id: "reviewed-at-head",
+    why: "with --skip-reviewed-at-head, another person reviewed this head and nothing waits on you",
+    when: (f) => f.by && f.skipReviewedAtHead,
+    then: (f, item) => { item.skip = `reviewed at this head by ${f.by.author.login}`; },
+  },
+];
+
 /** A search result's pull request as a loop item. Pure, so it is tested without GitHub. */
 export function toItem(pr, me, weight, opts) {
   if (!pr || !pr.url || !pr.repository) return null;
@@ -348,69 +492,10 @@ export function toItem(pr, me, weight, opts) {
     item.attention_kind = "blocking";
     item.attention = `your changes-requested review stands at ${latestMine.commit.oid.slice(0, 7)}; the head is now ${String(pr.headRefOid).slice(0, 7)}${replies ? `, ${replies} ${replies === 1 ? "reply" : "replies"} since` : ""}`;
   }
-  if (pr.isDraft) item.skip = "draft";
-  else if (author === me) item.skip = "your own pull request";
-  else if (mineAtHead && !followup) item.skip = "you reviewed this head";
-  else if (opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines) {
-    item.skip = `a bot's pull request over ${opts.botMaxLines} lines`;
-  } else {
-    const by = reviews.find(
-      (r) => r.commit?.oid === pr.headRefOid && ["APPROVED", "CHANGES_REQUESTED"].includes(r.state) && !isBot(r.author) && r.author?.login !== me && r.author?.login !== author,
-    );
-    // Still waiting on you: a pending request to you, or to a team you named.
-    const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
-    const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
-    // Each other person's standing decision at this head: their latest
-    // approval, changes-requested or dismissal there, a dismissal dropped.
-    const decided = new Map();
-    for (const r of [...reviews].sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)))) {
-      if (r.commit?.oid !== pr.headRefOid || !["APPROVED", "CHANGES_REQUESTED", "DISMISSED"].includes(r.state)) continue;
-      if (isBot(r.author) || r.author?.login === me || r.author?.login === author) continue;
-      decided.set(r.author.login, r);
-    }
-    const standing = [...decided.values()];
-    const crAtHead = standing.find((r) => r.state === "CHANGES_REQUESTED");
-    const approvedAtHead = standing.find((r) => r.state === "APPROVED");
-    const holdOn = (r, text, kind, forWhom) => {
-      item.hold = text;
-      item.hold_kind = kind;
-      item.hold_by = r.author.login;
-      item.hold_review = r.state === "APPROVED" ? "approved" : "requested changes";
-      item.hold_for = forWhom;
-    };
-    // A block of yours at an older head is yours to lift, so no rule below
-    // applies to it: they exist to spare a review nobody asked for.
-    if (blockingStale || followup) {
-      // reviewed by someone else at this head: noted, never held or skipped.
-      // A follow-up reads replies to your own review: another person's
-      // review at this head is one of the things it weighs, not a reason to
-      // hold it. The --ci hold still applies to both.
-    } else if (opts.requested && crAtHead && !opts.despiteChangesRequested) {
-      // An ask, from Slack or by hand, goes past an approval but not past
-      // another person's block at this head unless the operator says so.
-      // Held on this head, so a push re-arms the standing request.
-      holdOn(crAtHead, `${crAtHead.author.login} requested changes at this head; waiting on new commits, or request again with --despite-changes-requested`, "you", "you");
-    } else if (opts.requested) {
-      // Asked for: another person's approval at this head is noted, never
-      // held or skipped. An ask usually comes because of that approval ("I
-      // have one, I need yours"), so holding on it would hold every such ask.
-      // The review names the approval, so the post weighs it.
-      if (approvedAtHead) {
-        const note = `asked: ${approvedAtHead.author.login}'s approval at this head does not hold an ask`;
-        item.attention = item.attention ? `${item.attention}; ${note}` : note;
-      }
-    } else if (by && waiting) {
-      // Someone else reviewed this head and it still waits on you: a person's
-      // call (often a quick approval), not another full review.
-      const verb = by.state === "APPROVED" ? "approved" : "requested changes";
-      item.hold = `${by.author.login} ${verb} at this head; still waiting on ${waiting.login ? "you" : waiting.combinedSlug}`;
-      item.hold_kind = waiting.login ? "you" : "team";
-      // The same, as fields, so a reader can label the hold without parsing it.
-      item.hold_by = by.author.login;
-      item.hold_review = verb;
-      item.hold_for = waiting.login ? "you" : waiting.combinedSlug;
-    } else if (by && opts.skipReviewedAtHead) item.skip = `reviewed at this head by ${by.author.login}`;
-  }
+  const facts = prFacts(pr, me, opts, { mineAtHead, blockingStale, followup });
+  // The skip/hold decision: the first rule whose `when` holds decides, and
+  // a rule that decides to do nothing still stops the rules after it.
+  RULES.find((r) => r.when(facts))?.then(facts, item);
   return item;
 }
 
