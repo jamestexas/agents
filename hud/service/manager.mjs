@@ -138,9 +138,21 @@ export function launchdManager({ exec = realExec, home = os.homedir(), uid = pro
     },
     logs: (name, { lines = 40, follow = false, root = lastRoot } = {}) =>
       exec(["tail", "-n", String(lines), ...(follow ? ["-f"] : []), logFile(root, name)], { inherit: true }),
+    /**
+     * Agents from before jobs that run the same work: the server's own agent
+     * (hud install), and, for the bucket sync, hand-made `<label>.remote` and
+     * `<label>.sync` agents, the launchd twins of systemd's hud-remote.service
+     * and hud-sync.timer. A loaded one blocks a start, so the work never runs
+     * twice.
+     */
     async legacy(job) {
       if (job.kind === "serve" && (await loaded(serverLabel))) return [{ unit: serverLabel, state: "loaded", fix: "hud uninstall (the server's own agent from hud install)" }];
-      return [];
+      if (job.kind !== "sync") return [];
+      const found = [];
+      for (const l of [`${serverLabel}.remote`, `${serverLabel}.sync`]) {
+        if (await loaded(l)) found.push({ unit: l, state: "loaded", fix: `launchctl bootout ${domain}/${l}, then remove ~/Library/LaunchAgents/${l}.plist` });
+      }
+      return found;
     },
   };
 }

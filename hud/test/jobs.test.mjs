@@ -198,7 +198,7 @@ test("hud job list says each job's kind, whether it runs here, and why a stanza 
     "loops/reviews.json": LOOP,
     [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["reviews"]\n[jobs.typo]\nkind = "comand"\n',
   });
-  const { code, out } = await cli(root, ["list"]);
+  const { code, out } = await cli(root, ["list"], { manager: { legacy: async () => [] } });
   assert.equal(code, 0);
   assert.match(out, /^reviews\s+loop\s+runs here/m);
   assert.match(out, /^remote\s+sync\s+-/m);

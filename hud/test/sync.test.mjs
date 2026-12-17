@@ -222,6 +222,15 @@ test("an un-ignored or tracked hud.local.toml is refused, staging nothing", (t) 
   assert.match(tracked.err, /rm --cached/);
 });
 
+test("with no [backup] but [remote] on, status says the bucket gets a copy, never that the tree is copied nowhere", (t) => {
+  const { root } = tree(t, "status-remote", { files: { [CONFIG_LOCAL_TOML]: '[remote]\nurl = "gs://bkt/hud"\nhost = "a"\n' } });
+  const r = hud(root, ["status"]);
+  assert.equal(r.code, 0, r.err);
+  assert.match(r.out, /backup\s+git: none — \[remote\] bucket\s+no git backup configured; \[remote\] copies the tree to its bucket on each push/);
+  assert.doesNotMatch(r.out, /copied anywhere/);
+  assert.equal(JSON.parse(hud(root, ["status", "--json"]).out).backup.status, "local", "the state word is unchanged");
+});
+
 test("status reports local, then command, never absent for an unconfigured tree", (t) => {
   const { parent, root } = tree(t, "status");
   let r = hud(root, ["status"]);

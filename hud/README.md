@@ -112,9 +112,9 @@ come from `$HUD_ROOT/hud.toml`; `HUD_ROOT`, `HUD_PORT`, `HUD_HOST` and
 rather than asserting it.
 
 Two keys are not read by `server.mjs` at all, and `hud.toml` cannot tell you
-so: `[serve] port` reaches it only as `HUD_PORT`, and **`[serve] host` is read
-by nothing** — the server binds `127.0.0.1` literally, so that key cannot
-expose the HUD. Which component consumes each key:
+so: `[serve] port` reaches it only as `HUD_PORT`, and **`[serve] host` is never
+read by the server** (only the URLs `hud status` and `hud new` print use it) —
+the server binds `127.0.0.1` literally, so that key cannot expose the HUD. Which component consumes each key:
 [docs/SOURCES.md](docs/SOURCES.md#serve).
 
 ## Further reading

@@ -144,8 +144,11 @@ be a way round it.
 - **A job this machine does not list.** Add it to `[jobs] run` first, so the
   config says what the machine runs.
 - **The same work under an older unit.** `hud-loop@<name>` for a loop,
-  `hud-remote` or `hud-sync.timer` for `remote`, the server's launchd agent
-  for `serve`: start names the unit and the command that stops it. An old
+  `hud-remote` or `hud-sync.timer` for `remote` (on macOS, launchd agents
+  named `<label>.remote` and `<label>.sync`), the server's launchd agent
+  for `serve`: start names the unit and the command that stops it, and
+  `hud job list` shows such a job as `runs here the old way: <unit>`
+  rather than `-`, so the list says what actually runs. An old
   unit refuses while it is active, on its way up (a `Restart=always` unit
   waiting out its `RestartSec` reads `activating`) or enabled (it starts
   again at the next login), so the command to run is always `disable --now`.

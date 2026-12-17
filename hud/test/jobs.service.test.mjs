@@ -151,6 +151,22 @@ test("launchd: serve refuses while the server's own agent is loaded", async (t) 
   assert.match(r.err, /local\.hud is loaded/);
 });
 
+test("launchd: hand-made <label>.remote and <label>.sync agents run the bucket sync, so starting the remote job is refused and job list says where it runs", async (t) => {
+  const root = tree(t, listed(["mail", "remote"], '[remote]\nurl = "gs://bkt/hud"\nhost = "a"\n'));
+  const fx = fakeExec({ "launchctl print gui/501/local.hud.remote": { status: 0 }, "launchctl print gui/501/local.hud.sync": { status: 0 }, "launchctl print": { status: 113 } });
+  const manager = launchdManager({ exec: fx.exec, home: home(t), uid: 501 });
+  const r = await cli(root, ["start", "remote"], { manager });
+  assert.equal(r.code, 1);
+  assert.match(r.err, /local\.hud\.remote is loaded and runs the same work as job remote: stop it first \(launchctl bootout gui\/501\/local\.hud\.remote, then remove/);
+  assert.match(r.err, /local\.hud\.sync is loaded/);
+  const unlisted = tree(t, listed(["mail"]));
+  const list = await cli(unlisted, ["list"], { manager });
+  assert.match(list.out, /^remote\s+sync\s+runs here the old way: local\.hud\.remote, local\.hud\.sync \(to move it to jobs: launchctl bootout/m);
+  assert.match(list.out, /^mail\s+mail\s+runs here$/m);
+  const none = launchdManager({ exec: fakeExec({ "launchctl print": { status: 113 } }).exec, home: home(t), uid: 501 });
+  assert.match((await cli(unlisted, ["list"], { manager: none })).out, /^remote\s+sync\s+-$/m, "nothing older loaded: -");
+});
+
 test("hud job status: the heartbeat, the unit's state and, for a loop, today's caps", async (t) => {
   const root = tree(t, {
     ...listed(["reviews"]),
