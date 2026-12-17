@@ -71,3 +71,30 @@ WantedBy=timers.target
 
 The script needs a subcommand: run bare, it prints its usage and writes
 nothing.
+
+## Reading the reviews loop's PR snapshot
+
+The HUD's GitHub discover keeps a snapshot of its last pass,
+`<HUD_ROOT>/loops/<loop>/prs-snapshot.json` (its format is in the HUD's
+`docs/LOOPS.md`, "The PR snapshot"). Name it, and the board stands on it
+instead of asking GitHub again about the pull requests the loop just read:
+
+```toml
+[jobs.review-queue]
+kind  = "command"
+every = "5m"
+cmd   = ["node", "~/agents/skills/review/scripts/review-queue.mjs", "print",
+         "--pr-snapshot", "~/hud/loops/reviews/prs-snapshot.json"]
+board = "reviews/review-queue"
+```
+
+or `Environment=REVIEW_PR_SNAPSHOT=%h/hud/loops/reviews/prs-snapshot.json`
+in the systemd unit. `--pr-snapshot-max-age <minutes>`
+(`REVIEW_PR_SNAPSHOT_MAX_AGE`, default 10: twice a 5-minute loop's `every`)
+is how old, by the snapshot's own `at`, it may be. Fresh, it answers for
+every pull request it shows merged or closed, or whose last read is as of
+its latest update, and supplies your login; GitHub is asked only about the
+rest. Stale, missing, broken or not named: every pull request is read live,
+as before. The board is the same for the same pull-request state either way.
+The file is read as JSON data; the script imports nothing from the HUD, so
+the license line between the two is not crossed.
