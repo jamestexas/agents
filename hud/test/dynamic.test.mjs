@@ -618,17 +618,17 @@ test("tree is cached with an ETag and rebuilt when the HUD changes", async (t) =
   const a = await get("/api/tree");
   assert.ok(a.headers.get("etag"), "the tree carries an ETag");
   assert.equal(a.headers.get("cache-control"), "no-cache");
-  // The watcher can still report the fixture's own writes just after it
-  // starts (macOS FSEvents), so wait until two reads agree.
+  // The watcher can still report the fixture's own writes well after it
+  // starts (macOS FSEvents, later still under a loaded suite), so wait until
+  // the ETag has held for a quiet half second, not just two quick reads.
   let etag = a.headers.get("etag");
-  let settled = false;
-  for (let i = 0; i < 100 && !settled; i++) {
-    await new Promise((r) => setTimeout(r, 20));
+  let since = Date.now();
+  for (const deadline = Date.now() + 15_000; Date.now() - since < 500 && Date.now() < deadline; ) {
+    await new Promise((r) => setTimeout(r, 50));
     const next = (await get("/api/tree")).headers.get("etag");
-    settled = next === etag;
-    etag = next;
+    if (next !== etag) [etag, since] = [next, Date.now()];
   }
-  assert.ok(settled, "unchanged HUD, same body");
+  assert.ok(Date.now() - since >= 500, "unchanged HUD, same body");
 
   const revalidate = await fetch(base + "/api/tree", { headers: { "if-none-match": etag } });
   assert.equal(revalidate.status, 304, "a matching ETag costs no body");
