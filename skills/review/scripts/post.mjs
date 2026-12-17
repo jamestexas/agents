@@ -113,6 +113,9 @@
 //                                # a matching run that is not success, or
 //                                # still pending at the deadline, holds the
 //                                # approval back
+//   request_changes: allow       # comment: a REQUEST_CHANGES verdict is posted
+//                                # as a COMMENT (same body and findings); any
+//                                # other value is treated as comment, warned
 //   ---
 //
 // The approval gate never refuses and never blocks: when it holds an APPROVE
@@ -156,7 +159,7 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
@@ -180,6 +183,12 @@ export function parsePolicy(text) {
     else if (key === 'approve_gate_check') policy.approve_gate_check = names(raw);
     else if (key === 'approve_gate_block_checks') policy.approve_gate_block_checks = names(raw);
     else if (key === 'approve_gate_skip_title') policy.approve_gate_skip_title = unquote(raw);
+    else if (key === 'request_changes') {
+      // allow (default) or comment; anything else fails closed to comment.
+      const v = unquote(raw).toLowerCase();
+      if (REQUEST_CHANGES.includes(v)) policy.request_changes = v;
+      else { policy.request_changes = 'comment'; policy.request_changes_warning = `policy request_changes: ${unquote(raw)} is not allow or comment; treated as comment`; }
+    }
     else if (key === 'approve_gate_wait_min') {
       const n = Number(unquote(raw));
       if (unquote(raw) !== '' && Number.isFinite(n) && n >= 0) policy.approve_gate_wait_min = n;
@@ -212,6 +221,10 @@ export function diffLines(patch) {
 }
 
 const FAILED_CHECKS = ['cap', 'cap_if_automerge'];
+const REQUEST_CHANGES = ['allow', 'comment'];
+export const RC_DOWNGRADE = 'policy request_changes: comment';
+/** A REQUEST_CHANGES event the policy posts as a COMMENT, else the event itself. */
+const rcEvent = (policy, event) => (event === 'REQUEST_CHANGES' && policy?.request_changes === 'comment' ? 'COMMENT' : event);
 const withPrefix = (prefix, s) => (prefix && !s.startsWith(prefix) ? `${prefix}${s}` : s);
 
 /**
@@ -314,7 +327,9 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
   // the safe side, and send asks again before posting.
   const auto = failedCap && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr) : undefined;
   const overFailing = failedCap && auto === false;
-  const event = failedCap && !overFailing ? 'COMMENT' : verdict;
+  const capEvent = failedCap && !overFailing ? 'COMMENT' : verdict;
+  const event = rcEvent(policy, capEvent);
+  const downgraded = event !== capEvent ? { downgraded: RC_DOWNGRADE } : {};
   const lines = diffLines(readText(path.join(run, 'evidence', 'git', 'diff.patch')));
   const texts = readJSON(path.join(run, 'work', 'post.comments.json')) ?? {};
   const findings = readJSON(path.join(run, 'work', 'findings.json'));
@@ -358,7 +373,7 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
     ok: true,
     payload: {
       repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
-      event, capped: event !== verdict ? `${verdict} capped at COMMENT: a check failed${auto === null ? ' (auto-merge state unknown)' : auto ? ' and auto-merge is on' : ''}` : null,
+      event, ...downgraded, capped: capEvent !== verdict ? `${verdict} capped at COMMENT: a check failed${auto === null ? ' (auto-merge state unknown)' : auto ? ' and auto-merge is on' : ''}` : null,
       approved_over_failing: overFailing ? failing : null,
       render,
       auto_merge: auto ?? null,
@@ -592,11 +607,20 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     if (!gate.approve) event = 'COMMENT';
     try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event }, null, 2)}\n`); } catch { /* the result still carries it */ }
   }
+  // request_changes: comment posts a REQUEST_CHANGES as a COMMENT, as the
+  // policy says now; one staged as a COMMENT under it carries its reason.
+  const warnings = policy?.request_changes_warning ? [policy.request_changes_warning] : [];
+  let downgraded = payload.downgraded ?? null;
+  if (rcEvent(policy, event) !== event) { event = 'COMMENT'; downgraded = RC_DOWNGRADE; }
+  if (downgraded) {
+    try { fs.writeFileSync(path.join(run, 'work', 'post.policy.json'), `${JSON.stringify({ from: 'REQUEST_CHANGES', event, reason: downgraded, warnings }, null, 2)}\n`); } catch { /* the result still carries it */ }
+  }
+  const extra = { ...(gate ? { gate } : {}), ...(downgraded ? { downgraded } : {}), ...(warnings.length ? { warnings } : {}) };
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body: payload.body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
-  if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...(gate ? { gate } : {}) };
+  if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...extra };
   record(run, out.html_url, out.state);
-  return { ok: true, url: out.html_url, state: out.state, ...(gate ? { gate } : {}) };
+  return { ok: true, url: out.html_url, state: out.state, ...extra };
 }
 
 const readJSONText = (t) => { try { return JSON.parse(t); } catch { return undefined; } };
@@ -644,12 +668,16 @@ function main(argv) {
     if (p.render) console.log(`render: ${p.render.status}${p.render.restored ? ` (${p.render.restored} dropped item(s) added back)` : ''}`);
     const policy = parsePolicy(readText(path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md')));
     if (p.event === 'APPROVE' && gateConfigured(policy)) console.log(`gate: send waits up to ${policy.approve_gate_wait_min} min for ${[...policy.approve_gate_check, ...policy.approve_gate_block_checks].join(', ')} at the head, and posts a COMMENT if they do not clear it`);
+    if (policy?.request_changes_warning) console.error(`warning: ${policy.request_changes_warning}`);
+    if (p.downgraded) console.log(`REQUEST_CHANGES will post as COMMENT: ${p.downgraded}`);
     console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}${over}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
     console.log('---');
     console.log(p.body);
     for (const c of p.comments) console.log(`--- ${c.path}:${c.start_line ? `${c.start_line}-` : ''}${c.line}\n${c.body}`);
     return 0;
   }
+  for (const w of r.warnings ?? []) console.error(`warning: ${w}`);
+  if (r.downgraded) console.log(`REQUEST_CHANGES posted as COMMENT: ${r.downgraded}`);
   if (r.gate) console.log(r.gate.approve ? `gate: passed at ${r.gate.head}` : `gate: APPROVE posted as COMMENT: ${r.gate.reason}`);
   console.log(`posted ${r.state}: ${r.url}`);
   return 0;

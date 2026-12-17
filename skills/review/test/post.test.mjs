@@ -55,8 +55,8 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' });
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: true\n---\n').settles_overrides_changes_requested, true);
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: yes\n---\n').settles_overrides_changes_requested, false, 'only true opts in');
   assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
@@ -978,4 +978,75 @@ test('gate unset: no head re-read', () => {
   const gh = gateGh([[]]);
   sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
   assert.equal(gh.calls.filter((x) => x.args[1] === 'repos/owner/repo/pulls/1').length, 0);
+});
+
+// ---- request_changes: allow | comment
+
+const RC = (v) => POLICY.replace('own: stage', `own: stage\nrequest_changes: ${v}`);
+
+test('parsePolicy: request_changes defaults to allow; an unknown value fails closed to comment with a warning', () => {
+  assert.equal(parsePolicy(POLICY).request_changes, 'allow');
+  assert.equal(parsePolicy(POLICY).request_changes_warning, undefined);
+  assert.equal(parsePolicy(RC('comment')).request_changes, 'comment');
+  assert.equal(parsePolicy(RC('allow')).request_changes, 'allow');
+  const odd = parsePolicy(RC('never'));
+  assert.equal(odd.request_changes, 'comment');
+  assert.match(odd.request_changes_warning, /request_changes: never.*comment/);
+});
+
+test('request_changes: comment: stage previews COMMENT and send posts COMMENT, body and findings kept, reason recorded', () => {
+  const run = staged({ policy: RC('comment'), state: { verdict: 'REQUEST_CHANGES' }, findings: [finding()] });
+  const payload = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.payload.json'), 'utf8'));
+  assert.equal(payload.event, 'COMMENT');
+  assert.equal(payload.downgraded, 'policy request_changes: comment');
+  assert.equal(payload.capped, null, 'not a failed-check cap');
+  const gh = fakeGh({ post: { html_url: 'https://example.test/r/3', state: 'COMMENTED' } });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const sent = JSON.parse(gh.calls.find((c) => c.args.includes('--input')).input);
+  assert.equal(sent.event, 'COMMENT');
+  assert.match(sent.body, /TL;DR: fine\./);
+  assert.equal(sent.comments.length, 1);
+  assert.equal(r.downgraded, 'policy request_changes: comment');
+  assert.match(fs.readFileSync(path.join(run, 'work', 'post.policy.json'), 'utf8'), /policy request_changes: comment/);
+});
+
+test('request_changes: comment set after staging still posts COMMENT at send', () => {
+  const run = staged({ state: { verdict: 'REQUEST_CHANGES' } });
+  fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), RC('comment'));
+  const gh = fakeGh();
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.equal(r.downgraded, 'policy request_changes: comment');
+});
+
+test('request_changes: an unknown value posts COMMENT and warns', () => {
+  const run = staged({ policy: RC('sometimes'), state: { verdict: 'REQUEST_CHANGES' } });
+  const gh = fakeGh();
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.match(r.warnings.join(), /request_changes: sometimes/);
+});
+
+test('request_changes unset or allow: REQUEST_CHANGES posts byte for byte as before', () => {
+  for (const policy of [POLICY, RC('allow')]) {
+    const run = staged({ policy, state: { verdict: 'REQUEST_CHANGES' }, findings: [finding()] });
+    const payload = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.payload.json'), 'utf8'));
+    assert.equal(payload.event, 'REQUEST_CHANGES');
+    assert.ok(!('downgraded' in payload), 'no new payload key');
+    const gh = fakeGh();
+    const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+    assert.equal(gh.calls.find((c) => c.args.includes('--input')).input, JSON.stringify({ commit_id: HEAD, event: 'REQUEST_CHANGES', body: payload.body, comments: payload.comments }));
+    assert.ok(!('downgraded' in r));
+  }
+});
+
+test('request_changes: comment leaves APPROVE and COMMENT alone', () => {
+  for (const verdict of ['APPROVE', 'COMMENT']) {
+    const run = staged({ policy: RC('comment'), state: { verdict } });
+    const gh = fakeGh();
+    const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+    assert.equal(sentEvent(gh), verdict);
+    assert.ok(!('downgraded' in r));
+  }
 });

@@ -1160,13 +1160,14 @@ COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`,
-`settles_overrides_changes_requested`, `bot_marker`, and the `approve_gate_*`
-keys below; see the header of `scripts/post.mjs`).
+`settles_overrides_changes_requested`, `bot_marker`, `request_changes`, and
+the `approve_gate_*` keys below; see the header of `scripts/post.mjs`).
 `send` applies the changes-requested opt-in as the policy says at send time,
 so turning it off refuses a payload staged while it was on.
 
-Two optional keys make posts recognisable and approvals patient. Every value
-comes from the policy; with none of them set, nothing changes.
+A few optional keys make posts recognisable and approvals patient, and keep
+blocking reviews a person's call. Every value comes from the policy; with none
+of them set, nothing changes.
 
 - `bot_marker`: a string, often an HTML comment, that becomes the last line
   of every body the skill posts: the review body, each inline comment, a
@@ -1174,6 +1175,14 @@ comes from the policy; with none of them set, nothing changes.
   added once: a body that already ends with it is left alone, so staging and
   then sending never doubles it, and `send` marks a payload staged before the
   key was set.
+- `request_changes`: `allow` (default) or `comment`. With `comment`, a
+  REQUEST_CHANGES verdict is posted as a COMMENT with the same body and
+  findings: `stage` previews it (`downgraded` in the payload) and `send`
+  applies the policy as it is at send time, prints `REQUEST_CHANGES posted as
+  COMMENT: policy request_changes: comment`, writes `work/post.policy.json`
+  and returns the reason as `downgraded`. Any other value is treated as
+  `comment`, with a warning. APPROVE and COMMENT are untouched; a follow-up
+  is always a COMMENT already.
 - The approval gate, so an approval never lands before the checks that should
   precede it have posted. `send` runs it just before posting an APPROVE,
   against the head it has just re-read, reading check runs over REST only
@@ -1204,6 +1213,7 @@ comes from the policy; with none of them set, nothing changes.
 ---
 prefix: "[bot] "
 bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
+request_changes: comment
 approve_gate_check: [Example gate]
 approve_gate_wait_min: 10
 approve_gate_skip_title: "Approved at {head}"
@@ -1214,7 +1224,8 @@ approve_gate_block_checks: ["security/*", "ci/**/e2e"]
 With that policy, approving `o/r#123` waits up to ten minutes for a completed
 "Example gate" run on the head, posts a COMMENT instead if that run's title
 reads `Approved at <head>`, and posts a COMMENT if any `security/...` or
-`ci/.../e2e` run failed or is still running.
+`ci/.../e2e` run failed or is still running. A REQUEST_CHANGES verdict goes
+out as a COMMENT.
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one
