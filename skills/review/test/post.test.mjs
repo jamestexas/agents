@@ -53,8 +53,10 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false });
+  assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: true\n---\n').settles_overrides_changes_requested, true);
+  assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: yes\n---\n').settles_overrides_changes_requested, false, 'only true opts in');
   assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
   assert.equal(parsePolicy('---\nfailed_checks: ignore\n---\n').failed_checks, 'cap', 'an unknown value falls back to the cap');
   assert.equal(parsePolicy(undefined), null);
@@ -417,12 +419,14 @@ test('send: a person who reviewed since the run read the PR, unnamed in the stag
 const cr = (over = {}) => ({ kind: 'review', author: 'octo-reviewer', is_bot: false, state: 'CHANGES_REQUESTED', at: '2026-01-01T00:00:00Z', commit: 'older1', url: 'https://example.test/rv/1', body: 'please add the nil check', ...over });
 const thread = (over = {}, first = {}) => ({ path: 'svc/a.go', line: 11, state: 'unresolved', resolved: false, outdated: false, comments: [{ author: 'octo-reviewer', is_bot: false, at: '2026-01-01T00:00:00Z', url: 'https://example.test/t/1', body: 'why?', ...first }], ...over });
 const reviewsOf = (...items) => ({ reviews: { status: 'ok', items } });
+// The policy key that lets a Settles line go over another person's changes-requested.
+const OPT_IN = POLICY.replace('own: stage', 'own: stage\nsettles_overrides_changes_requested: true');
 
-test('stage: an APPROVE over another reviewer\'s changes-requested (older head) is refused; a Settles line passes', () => {
+test('stage: an APPROVE over another reviewer\'s changes-requested (older head) is refused; opted in, a Settles line passes', () => {
   const refused = stage(runDir({ context: reviewsOf(cr()) }).run, { root: runDir().root, runCheck: ok });
   assert.equal(refused.ok, false);
   assert.match(refused.reasons.join('\n'), /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`, or post COMMENT\/REQUEST_CHANGES/);
-  const { run, root } = runDir({ context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.' });
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.' });
   const r = stage(run, { root, runCheck: ok });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   assert.deepEqual(r.payload.objections, [{ login: 'octo-reviewer', kind: 'changes_requested', url: 'https://example.test/rv/1' }]);
@@ -433,7 +437,7 @@ test('stage: a login merely mentioned, or a longer login that starts the same, d
     const { run, root } = runDir({ context: reviewsOf(cr()), body });
     assert.equal(stage(run, { root, runCheck: ok }).ok, false, body);
   }
-  const { run, root } = runDir({ context: reviewsOf(cr()), body: 'TL;DR: fine.\n- settles @Octo-Reviewer : fixed in abc.' });
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), body: 'TL;DR: fine.\n- settles @Octo-Reviewer : fixed in abc.' });
   assert.equal(stage(run, { root, runCheck: ok }).ok, true, 'a bullet, any case, spaces before the colon');
 });
 
@@ -486,7 +490,7 @@ test('stage: COMMENT and REQUEST_CHANGES are never refused by the objection rule
 });
 
 test('stage: a render that drops the Settles line gets it added back', () => {
-  const { run, root } = runDir({ policy: RENDER, context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: fixed in abc1234.' });
+  const { run, root } = runDir({ policy: RENDER.replace('own: stage', 'own: stage\nsettles_overrides_changes_requested: true'), context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: fixed in abc1234.' });
   const p = stage(run, { root, runCheck: ok, runRender: () => ({ status: 0, stdout: 'Themed.' }) }).payload;
   assert.match(p.body, /^\[bot\] Themed\.\n\nSettles @octo-reviewer: fixed in abc1234\.$/);
   assert.equal(p.render.restored, 1);
@@ -505,12 +509,77 @@ test('send: a changes-requested that landed after staging is refused, even with 
   assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
 });
 
-test('send: an older live changes-requested, unsettled, is refused; settled (behind the prefix) it posts', () => {
+test('send: an older live changes-requested, unsettled, is refused; opted in and settled (behind the prefix) it posts', () => {
   const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
   assert.match(r.reasons.join('\n'), /octo-reviewer's changes-requested stands/);
-  const settled = staged({ context: reviewsOf(cr()), body: 'Settles @octo-reviewer: fixed in abc1234.\n\nTL;DR: fine.' });
+  const settled = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: 'Settles @octo-reviewer: fixed in abc1234.\n\nTL;DR: fine.' });
   const ok2 = sendTo(settled, HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
   assert.equal(ok2.ok, true, JSON.stringify(ok2.reasons));
+});
+
+// ---- a Settles line over another person's changes-requested needs the policy's opt-in
+
+const SETTLED = 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.';
+const heldBy = /octo-reviewer's changes-requested stands, and a Settles line does not approve over another person's changes-requested.*post COMMENT or REQUEST_CHANGES.*ask octo-reviewer to re-review or dismiss their review.*settles_overrides_changes_requested: true/;
+
+test('stage: by default an APPROVE with a Settles line over another person\'s changes-requested is refused, naming them and the ways on', () => {
+  for (const c of [cr({ commit: HEAD }), cr()]) {
+    const { run, root } = runDir({ context: reviewsOf(c), body: SETTLED });
+    const r = stage(run, { root, runCheck: ok });
+    assert.equal(r.ok, false, `at ${c.commit}`);
+    assert.match(r.reasons.join('\n'), heldBy);
+  }
+});
+
+test('stage: with settles_overrides_changes_requested: true the Settles line goes over it, as before', () => {
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr({ commit: HEAD })), body: SETTLED });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
+test('stage: by default a Settles line still settles another person\'s open thread', () => {
+  const { run, root } = runDir({ context: { threads: { status: 'ok', items: [thread()] } }, body: SETTLED });
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.deepEqual(r.payload.objections.map((o) => o.kind), ['thread']);
+});
+
+test('stage: COMMENT and REQUEST_CHANGES with a Settles line over a changes-requested are never refused by the opt-in rule', () => {
+  for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
+    const { run, root } = runDir({ state: { verdict }, context: reviewsOf(cr({ commit: HEAD })), body: SETTLED });
+    const r = stage(run, { root, runCheck: ok });
+    assert.equal(r.ok, true, `${verdict}: ${JSON.stringify(r.reasons)}`);
+  }
+});
+
+test('send: by default an APPROVE with a Settles line over a live changes-requested is refused; nothing is posted', () => {
+  // staged opted in, then the policy no longer opts in: send reads the policy as it is now
+  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: SETTLED });
+  fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), POLICY);
+  const gh = fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join('\n'), heldBy);
+  assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
+  // a changes-requested that landed after staging, over a body that settles by line
+  const late = staged({ body: SETTLED });
+  const r2 = sendTo(late, HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
+  assert.match(r2.reasons.join('\n'), heldBy);
+});
+
+test('send: opted in, an APPROVE with a Settles line over a live changes-requested posts', () => {
+  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: SETTLED });
+  const r = sendTo(run, HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+});
+
+test('send: by default a Settles line still settles a live open thread; a COMMENT over a changes-requested posts', () => {
+  const r = sendTo(staged({ body: SETTLED }), HEAD, { runGh: fakeGh({ threads: [liveThread()] }), record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
+    const c = sendTo(staged({ state: { verdict }, body: SETTLED }), HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
+    assert.equal(c.ok, true, `${verdict}: ${JSON.stringify(c.reasons)}`);
+  }
 });
 
 test('send: an open live thread by another person refuses an approval; resolved or outdated does not', () => {

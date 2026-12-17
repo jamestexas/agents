@@ -30,8 +30,10 @@
 //     not settle: their latest review that took a position is
 //     CHANGES_REQUESTED (at any head; COMMENTED does not clear it), or a
 //     thread they started is unresolved and not outdated. A line
-//     `Settles @<login>: <why>` settles every objection of that login; one
-//     refusal per login otherwise. Read from the recheck's PR context when
+//     `Settles @<login>: <why>` settles every objection of that login, except
+//     a changes-requested, which it goes over only when the policy sets
+//     `settles_overrides_changes_requested: true`; one refusal per login
+//     otherwise. Read from the recheck's PR context when
 //     there is one, else the run's; unreadable threads refuse the approval
 //     too. Skipped when a failed check caps the approval at COMMENT anyway.
 //     See scripts/objections.mjs.
@@ -87,6 +89,13 @@
 //                                # on (or unknown); otherwise approve and name
 //                                # the failing checks in the body
 //   render: node ~/bin/theme.mjs # optional: rewrites the body (below)
+//   settles_overrides_changes_requested: false
+//                                # true: a `Settles @<login>:` line lets an
+//                                # APPROVE go over that person's standing
+//                                # CHANGES_REQUESTED review. false (default):
+//                                # it settles their open threads only, and the
+//                                # approval is refused until they re-review or
+//                                # their review is dismissed
 //   ---
 //
 // render, when set, is a shell command stage runs with the payload as JSON
@@ -118,7 +127,7 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
@@ -131,6 +140,8 @@ export function parsePolicy(text) {
     else if (key === 'own') policy.own = unquote(raw);
     else if (key === 'failed_checks') policy.failed_checks = unquote(raw);
     else if (key === 'render') policy.render = unquote(raw) || null;
+    // Only a literal true opts in: anything else keeps the guard.
+    else if (key === 'settles_overrides_changes_requested') policy.settles_overrides_changes_requested = unquote(raw).toLowerCase() === 'true';
   }
   if (!FAILED_CHECKS.includes(policy.failed_checks)) policy.failed_checks = 'cap';
   return policy;
@@ -225,7 +236,7 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       const c = fromContext(ctx);
       if (!c.threadsKnown) reasons.push(`could not read review threads (${ctx.threads?.status ?? 'missing'}); not approving blind`);
       objections = standingObjections({ reviews: c.reviews, threads: c.threads, viewer: s.viewer ?? null, author: c.author ?? author, head: s.head ?? null });
-      if (body) reasons.push(...refusals(settledIn(body, objections).unsettled));
+      if (body) reasons.push(...refusals(settledIn(body, objections, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true }).unsettled));
     }
   }
   if (reasons.length) return { ok: false, reasons };
@@ -487,7 +498,7 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
       const objections = standingObjections({ reviews: fromLiveReviews(now.reviews), threads: threads.threads, viewer, author, head: payload.head });
       const prefix = policy?.prefix ?? '';
       const body = String(payload.body ?? '');
-      reasons.push(...refusals(settledIn(prefix && body.startsWith(prefix) ? body.slice(prefix.length) : body, objections).unsettled));
+      reasons.push(...refusals(settledIn(prefix && body.startsWith(prefix) ? body.slice(prefix.length) : body, objections, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true }).unsettled));
     }
   }
   if (reasons.length) return { ok: false, reasons };
