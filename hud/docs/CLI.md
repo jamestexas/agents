@@ -26,8 +26,9 @@ else in the HUD.
 Two caveats the file itself cannot tell you: `server.mjs` reads `HUD_PORT` from
 the environment, not `[serve] port` — the service works because `install.sh`
 renders that value into the plist — and it binds `127.0.0.1` literally, so
-**`[serve] host` is not read by anything**. It cannot expose the HUD, and it is
-not what keeps it loopback-only.
+**`[serve] host` is never read by the server**. Only the URLs `hud status` and
+`hud new` print use it. It cannot expose the HUD, and it is not what keeps it
+loopback-only.
 
 ## What the verbs refuse to do
 

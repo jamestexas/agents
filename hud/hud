@@ -721,8 +721,10 @@ report_upstreams() {
 # BACKUP_STATUS is a closed seven-state vocabulary, the same contract the
 # upstream table keeps — exactly one word from a fixed set, and a reason that is
 # never blank:
-#   local     local-only by config (neither push nor cmd): committed here, not
-#             copied anywhere. The reason carries any uncommitted-change count.
+#   local     no git backup by config (neither push nor cmd): committed here.
+#             With [remote] on, the reason says the bucket still gets a copy;
+#             without it, that nothing else does. The reason carries any
+#             uncommitted-change count.
 #   command   backup is by `cmd` only. It runs elsewhere and leaves nothing
 #             here to read, so status cannot verify it offline — and says so
 #             rather than guessing. The reason carries any uncommitted count.
@@ -785,6 +787,10 @@ probe_backup_local() {
     (( BACKUP_DIRTY > 0 )) && pending=", $BACKUP_DIRTY uncommitted change(s) — 'hud sync' commits them"
     if [[ -n "$BACKUP_CMD" ]]; then
         set_backup command "backup runs by command after each 'hud sync'; status cannot verify it offline$pending"
+    elif [[ -n "$REMOTE_ON" ]]; then
+        # No git backup, but [remote] copies the tree to its bucket on every
+        # push: "copied nowhere" would be false.
+        set_backup local "no git backup configured; [remote] copies the tree to its bucket on each push (see the stores rows)$pending"
     else
         set_backup local "local-only by config; committed here, not copied anywhere$pending"
     fi
@@ -885,7 +891,7 @@ report_backup() {
     local target="${BACKUP_URL:-}" detail
     case "$BACKUP_STATUS" in
         absent) target="none — not backed up" ;;
-        local) target="none — local-only" ;;
+        local) if [[ -n "$REMOTE_ON" ]]; then target="git: none — [remote] bucket"; else target="none — local-only"; fi ;;
         command) target="by command: ${BACKUP_ARGV[0]}" ;;
         unknown) target="${BACKUP_URL:-n/a}" ;;
     esac

@@ -541,9 +541,21 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
     switch (verb) {
       case "list": {
         for (const w of reg.warnings) err(`hud: ${w}\n`);
+        let mgr = null;
+        const listManager = () => (mgr ??= defaultManager({ serverLabel: loadConfig(root).serve?.label }));
         for (const job of [...reg.jobs.values()].sort((a, b) => a.name.localeCompare(b.name))) {
-          if (job.error) out(`${job.name.padEnd(20)} ${"INVALID".padEnd(8)} ${job.error}\n`);
-          else out(`${job.name.padEnd(20)} ${job.kind.padEnd(8)} ${reg.run.includes(job.name) ? "runs here" : "-"}\n`);
+          if (job.error) {
+            out(`${job.name.padEnd(20)} ${"INVALID".padEnd(8)} ${job.error}\n`);
+            continue;
+          }
+          // Work an older unit runs (from before jobs) is running here too,
+          // just not as this job: say so, rather than "-".
+          let old = [];
+          try {
+            old = await (opts.manager ?? listManager()).legacy(job);
+          } catch {}
+          const where = reg.run.includes(job.name) ? "runs here" : old.length ? `runs here the old way: ${old.map((o) => o.unit).join(", ")} (to move it to jobs: ${old[0].fix}, then list ${job.name} in [jobs] run)` : "-";
+          out(`${job.name.padEnd(20)} ${job.kind.padEnd(8)} ${where}\n`);
         }
         for (const e of reg.errors.filter((e) => !reg.jobs.has(e.split(":")[0].replace(/^jobs\./, "")))) err(`hud: ${e}\n`);
         return 0;
