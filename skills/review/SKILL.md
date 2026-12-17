@@ -1209,6 +1209,15 @@ of them set, nothing changes.
   `head moved during gate wait (<old> -> <new>)`). A COMMENT or REQUEST_CHANGES
   verdict is never gated.
 
+  A downgraded review says so in its first paragraph, after the policy
+  `prefix`: `**Posted as a comment, not an approval:** the approval waits on
+  required checks.` (or `**Posted as a comment, not a change request.**` under
+  `request_changes: comment`), so a COMMENT never reads as the approval its
+  body was written as. The note is generic; the reason stays in the run's
+  files. Every `gh` call goes through `scripts/gh-run.mjs`, whose 64 MiB
+  buffer reads a commit with many check runs whole, and which names a spawn
+  error (`ENOBUFS`, `ETIMEDOUT`) rather than reporting `exit null`.
+
 ```yaml
 ---
 prefix: "[bot] "

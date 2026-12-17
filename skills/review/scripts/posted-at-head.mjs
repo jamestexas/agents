@@ -15,6 +15,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { runGh } from './gh-run.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -49,10 +50,7 @@ const readJSON = (p) => {
   }
 };
 
-function gh(args) {
-  const r = spawnSync('gh', args, { encoding: 'utf8', timeout: 60000 });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-}
+const gh = (args) => runGh(args);
 
 /**
  * Checks GitHub for the run's PR at its head. `runGh` is injectable for tests.
