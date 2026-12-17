@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { readStores } from "../server.mjs";
+import { isClosed, isFresh, readSnapshot } from "./snapshot.mjs";
 import {
   BACKOFF_BASE,
   BACKOFF_MAX,
@@ -135,7 +136,7 @@ const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempt
  * the highest-ranked go first: lane order, then the item's weight, then the
  * longest waiting.
  */
-export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map(), budget = null } = {}) {
+export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map(), budget = null, closed = () => false } = {}) {
   const t = now.getTime();
   const state = structuredClone(prev ?? emptyState(def.name));
   const day = localDay(now, def.hours?.tz);
@@ -308,6 +309,12 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   // and its rendered verdict must not vanish from `pending` with it.
   for (const [id, rec] of Object.entries(state.items)) {
     if (seen.has(id) || rec.status === "running") continue;
+    // Held on a pull request discovery saw merged or closed: nothing is left
+    // to wait for, rendered result or not.
+    if (rec.status === "held" && closed(id)) {
+      delete state.items[id];
+      continue;
+    }
     const last = Date.parse(rec.finished ?? rec.seen_at ?? 0);
     const doneWork = rec.status === "done" || (rec.status === "held" && Boolean(rec.awaiting));
     if (!doneWork || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
@@ -949,7 +956,11 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
     for (const [id, rec] of Object.entries(readState(root, other).items)) if (stillRunning(rec, timeout)) busy.set(id, other);
   }
   const budget = def.caps.usd_per_day ? { projected: projectedCost(root, def) } : null;
-  const p = plan(def, state, found, now, { doneAlready, busy, budget });
+  // Discovery's PR snapshot, written by the discover that just ran: which
+  // pull requests it saw merged or closed.
+  const snap = readSnapshot(root, name);
+  const closed = (id) => isFresh(snap, def.every, now) && isClosed(snap, id);
+  const p = plan(def, state, found, now, { doneAlready, busy, budget, closed });
   const lastTick = () => {
     const reasons = {};
     for (const s of p.skipped) reasons[s.reason] = (reasons[s.reason] ?? 0) + 1;
