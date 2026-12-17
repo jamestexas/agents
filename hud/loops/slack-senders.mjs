@@ -142,8 +142,7 @@ export function applyEmailReads(cache, reads, now = new Date()) {
 /** The VIP senders: vip ids, group members and mapped GitHub team members. */
 export function vipSet(sc, cache) {
   const out = new Set(sc.vip);
-  // refreshCommands, run first, leaves an entry with members for every group.
-  for (const g of sc.groups) for (const m of cache.groups[g].members) out.add(m);
+  for (const g of sc.groups) for (const m of cache.groups[g]?.members ?? []) out.add(m);
   for (const team of sc.githubTeams) {
     for (const login of cache.github[`team:${team}`]?.logins ?? []) {
       const id = cache.github[`login:${login}`]?.slack;

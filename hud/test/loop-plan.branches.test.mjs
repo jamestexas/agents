@@ -59,11 +59,28 @@ test("plan: a triage skip with no reason says so on the next pass", () => {
   assert.equal(reasonOf(plan(def(), prev, [item("a")], NOW), "a"), "skipped by triage: no reason given");
 });
 
+test("plan: a deadletter recorded without a reason reads as failed", () => {
+  const prev = stateWith({ a: { generation: "g1", status: "deadletter", attempts: 2 } });
+  assert.equal(reasonOf(plan(def(), prev, [item("a")], NOW), "a"), "deadlettered: failed");
+});
+
 // ------------------------------------------------------------------ quiet
 
 test("plan: quiet without the item's changed_at waits from when the loop first saw it", () => {
   const p = plan(def({ quiet: "15m" }), null, [item("a")], NOW);
   assert.equal(reasonOf(p, "a"), "settling: changed 0m ago, acts after 15m quiet");
+});
+
+test("plan: quiet with no record of when the generation was seen counts from now", () => {
+  const prev = stateWith({ a: { generation: "g1", status: "new", attempts: 0 } });
+  assert.equal(reasonOf(plan(def({ quiet: "15m" }), prev, [item("a")], NOW), "a"), "settling: changed 0m ago, acts after 15m quiet");
+});
+
+// --------------------------------------------------------------- forgetting
+
+test("plan: an undiscovered record with no time at all is forgotten", () => {
+  const prev = stateWith({ gone: { generation: "g1", status: "done", attempts: 0 } });
+  assert.equal(plan(def(), prev, [], NOW).state.items.gone, undefined);
 });
 
 // ------------------------------------------------------------ oldest slots
@@ -87,6 +104,26 @@ test("plan: an oldest pick through a hold that cannot start is recorded held", (
   const evening = new Date(2026, 5, 17, 20, 0, 0);
   const found = [item("a", { created_at: "2026-04-01T00:00:00Z", hold: "sam approved; waiting on org/owners", hold_kind: "team" })];
   assert.equal(plan(def({ oldest: OLD }), null, found, evening).state.items.a.status, "held");
+});
+
+// ------------------------------------------------------------ caps, budget
+
+test("plan: a day's spend recorded without dollars counts as nothing spent", () => {
+  const d = def({ caps: { ...RAW.caps, usd_per_day: 5 } });
+  const prev = stateWith({}, { spend: { day: DAY } });
+  assert.deepEqual(ids(plan(d, prev, [item("a")], NOW, { budget: { projected: 1 } })), ["a"]);
+});
+
+test("plan: a start recorded today without a count does not hit the per-item cap", () => {
+  const d = def({ caps: { ...RAW.caps, per_item_per_day: 1 } });
+  const prev = stateWith({ a: { generation: "g0", status: "done", attempts: 0, started_day: DAY } });
+  assert.deepEqual(ids(plan(d, prev, [item("a")], NOW)), ["a"]);
+});
+
+test("plan: a start recorded today without a count is counted as the first", () => {
+  const d = def({ caps: { ...RAW.caps, per_item_per_day: 2 } });
+  const prev = stateWith({ a: { generation: "g0", status: "done", attempts: 0, started_day: DAY } });
+  assert.equal(plan(d, prev, [item("a")], NOW).state.items.a.started_today, 1);
 });
 
 // ------------------------------------------------------------------- lanes

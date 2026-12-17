@@ -263,8 +263,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       continue;
     }
     if (rec.status === "deadletter") {
-      // settle() always records a reason when it deadletters.
-      skipped.push({ id: item.id, lane, reason: `deadlettered: ${rec.reason}` });
+      skipped.push({ id: item.id, lane, reason: `deadlettered: ${rec.reason ?? "failed"}` });
       continue;
     }
     if (rec.next_at && Date.parse(rec.next_at) > t) {
@@ -273,12 +272,10 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     }
     // Quiet: a generation acts once it has stopped moving, so a burst of
     // changes is one act on the last of them. The item's own changed_at says
-    // when it last changed; without one, when this loop first saw it
-    // (generation_seen_at, set above whenever the generation moves, so a
-    // new record has it too).
+    // when it last changed; without one, when this loop first saw it.
     // A request skips it: the person asking is saying the change is done.
     if (def.quiet && item.requested !== true) {
-      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at);
+      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at ?? "") || t;
       const left = changed + def.quiet - t;
       if (left > 0) {
         rec.status = "settling";
@@ -297,8 +294,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   // and its rendered verdict must not vanish from `pending` with it.
   for (const [id, rec] of Object.entries(state.items)) {
     if (seen.has(id) || rec.status === "running") continue;
-    // Every record plan() has touched carries seen_at.
-    const last = Date.parse(rec.finished ?? rec.seen_at);
+    const last = Date.parse(rec.finished ?? rec.seen_at ?? 0);
     const doneWork = rec.status === "done" || (rec.status === "held" && Boolean(rec.awaiting));
     if (!doneWork || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
   }
@@ -345,8 +341,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   // --max-budget-usd). An act that would take the day past the budget is
   // held, kind "budget", unless its request said --over-budget.
   const cap = def.caps.usd_per_day ?? null;
-  // A day's spend record is created with usd (addSpend, triage).
-  const spentToday = state.spend?.day === day ? state.spend.usd : 0;
+  const spentToday = state.spend?.day === day ? state.spend.usd ?? 0 : 0;
   const projected = Math.max(0, Number(budget?.projected) || 0);
   let committed = spentToday + projected * running;
   let budgetHit = false;
@@ -355,8 +350,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     let budgetHold = false;
     if (!open && e.item.requested !== true) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
-    // started_today is only ever written together with started_day (below).
-    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && e.rec.started_today >= def.caps.per_item_per_day) {
+    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
     } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
     else if (cap !== null && e.item.over_budget !== true && (spentToday >= cap || committed + projected > cap)) {
@@ -381,7 +375,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // A retry finishes work already started; only a fresh generation counts
     // against the item's own daily cap.
     if (e.rec.attempts === 0) {
-      e.rec.started_today = e.rec.started_day === day ? e.rec.started_today + 1 : 1;
+      e.rec.started_today = e.rec.started_day === day ? (e.rec.started_today ?? 0) + 1 : 1;
       e.rec.started_day = day;
     }
     e.rec.picked = e.oldest ? "oldest" : null;
