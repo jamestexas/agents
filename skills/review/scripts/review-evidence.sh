@@ -12,6 +12,12 @@
 # head, checks and activity and has no use for a checkout or a second round of
 # builds and tests. (It used to check the PR out again, after phase 6's
 # cleanup had removed the worktree, and nothing removed it a second time.)
+# When GraphQL refuses (a spent GraphQL budget, while REST still has calls
+# left), the recheck reads the head and state, the checks and the PR's
+# reviews and threads over REST instead (scripts/rest-fallback.mjs): probes
+# core/pr-shas-rest, core/pr-checks-rest and core/pr-context-rest beside the
+# FAILED GraphQL ones. REST has no thread resolution, so an APPROVE over
+# another person's thread still waits for GraphQL (objections.mjs).
 #
 # --since SHA is the head an earlier review of this PR saw (a re-review; the
 # caller gets it from `prior-context.mjs <run> head`). core/since-last-review
@@ -73,6 +79,7 @@ is_worktree_of() {
 }
 
 status_of()   { jq -r --arg n "$1" '.probes[]|select(.name==$n)|.status' "$MANIFEST"; }
+reason_of()   { jq -r --arg n "$1" '.probes[]|select(.name==$n)|(.reason // "") | sub("\\s+$"; "") | if . == "" then "no reason recorded" else . end' "$MANIFEST"; }
 # redact_probe <pack/name> <replacement> <why>: a pinned replay replaces a
 # probe's output that carries text from after the pinned head, and the
 # manifest records the new hash and why.
@@ -154,15 +161,29 @@ if [ "$MODE" = pr ]; then
             || die "no origin/upstream remote in $REPO_DIR"
         REPO="$(echo "$REPO" | sed -E 's#\.git$##; s#.*[:/]([^/]+/[^/]+)$#\1#')"
     fi
-    # one GraphQL query for the shas; REST is the fallback nobody wants at rate-limit time
+    # one GraphQL query for the shas
     # shellcheck disable=SC2016  # $o/$r/$n are GraphQL variables, not shell ones
     probe core pr-shas --needs gh -- gh api graphql \
         -f query='query($o:String!,$r:String!,$n:Int!){repository(owner:$o,name:$r){defaultBranchRef{name} pullRequest(number:$n){number title state isDraft author{login} headRefOid baseRefOid baseRefName headRefName mergedAt mergeCommit{oid} reviewDecision changedFiles}}}' \
         -F o="${REPO%%/*}" -F r="${REPO##*/}" -F n="$PR"
-    if [ "$(jq -r '.probes[]|select(.name=="core/pr-shas")|.status' "$MANIFEST")" = RAN ]; then
-        HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' "$OUTDIR/probes/core/pr-shas.out")"
-        BASE_BRANCH="$(jq -r '.data.repository.pullRequest.baseRefName' "$OUTDIR/probes/core/pr-shas.out")"
-        DEFAULT_BRANCH="$(jq -r '.data.repository.defaultBranchRef.name // empty' "$OUTDIR/probes/core/pr-shas.out")"
+    SHAS="$OUTDIR/probes/core/pr-shas.out"
+    # The recheck reads over REST when GraphQL refuses: GitHub budgets the
+    # two apart, and a spent GraphQL budget (up to an hour to reset) would
+    # otherwise hold a rendered review back with REST calls to spare. Each
+    # REST read is its own probe beside the GraphQL one, which stays FAILED
+    # in the manifest; rest-fallback.mjs writes the GraphQL read's shape and
+    # says what REST cannot carry. Only the recheck: a full review needs
+    # pr-context's whole document, which REST does not rebuild, and a pinned
+    # replay reads history REST does not have.
+    REST_FALLBACK=""; [ -n "$CORE_ONLY" ] && [ -z "$AT" ] && REST_FALLBACK=1
+    if [ "$(status_of core/pr-shas)" != RAN ] && [ -n "$REST_FALLBACK" ]; then
+        probe core pr-shas-rest --needs gh -- node "$HERE/rest-fallback.mjs" shas "$REPO" "$PR"
+        [ "$(status_of core/pr-shas-rest)" = RAN ] && SHAS="$OUTDIR/probes/core/pr-shas-rest.out"
+    fi
+    if [ "$(status_of core/pr-shas)" = RAN ] || [ "$SHAS" != "$OUTDIR/probes/core/pr-shas.out" ]; then
+        HEAD="$(jq -r '.data.repository.pullRequest.headRefOid' "$SHAS")"
+        BASE_BRANCH="$(jq -r '.data.repository.pullRequest.baseRefName' "$SHAS")"
+        DEFAULT_BRANCH="$(jq -r '.data.repository.defaultBranchRef.name // empty' "$SHAS")"
         # the remote whose URL names this repo; in a fork setup that is usually `upstream`
         REMOTE="$(git -C "$REPO_DIR" remote -v | awk -v r="$REPO" '$3=="(fetch)" {
             u=$2; sub(/\.git$/, "", u); n=length(r)
@@ -269,9 +290,17 @@ if [ "$MODE" = pr ]; then
             echo "$WT" > "$OUTDIR/git/worktree-path"
         fi
     else
-        die "cannot resolve PR $REPO#$PR without gh; see manifest"
+        why="the GraphQL read failed: $(reason_of core/pr-shas)"
+        [ -n "$REST_FALLBACK" ] && why="$why; the REST read failed too: $(reason_of core/pr-shas-rest)"
+        die "cannot resolve PR $REPO#$PR ($why); see $MANIFEST"
     fi
     probe core pr-context --needs gh -- "$PR_CONTEXT" --pr "$REPO#$PR" --similar 3
+    if [ "$(status_of core/pr-context)" != RAN ] && [ -n "$REST_FALLBACK" ]; then
+        # the PR, its reviews and its threads, which is all the recheck reads
+        # from the context; thread resolution is `unknown` over REST
+        probe core pr-context-rest --needs gh -- node "$HERE/rest-fallback.mjs" context "$REPO" "$PR"
+        [ "$(status_of core/pr-context-rest)" = RAN ] && cp "$OUTDIR/probes/core/pr-context-rest.out" "$OUTDIR/pr/context.json"
+    fi
     if [ "$(status_of core/pr-context)" = RAN ]; then
         if [ -n "$PIN" ]; then
             # what was said after the PR moved past the pinned head is cut out,
@@ -324,6 +353,11 @@ if [ "$MODE" = pr ]; then
         fi
     else
         probe core pr-checks  --needs gh -- gh pr checks "$PR" --repo "$REPO" --json name,state,link,workflow
+        # `gh pr checks` reads GraphQL too; freshness.mjs reads this probe
+        # when that one did not run
+        if [ "$(status_of core/pr-checks)" != RAN ] && [ -n "$REST_FALLBACK" ]; then
+            probe core pr-checks-rest --needs gh -- node "$HERE/rest-fallback.mjs" checks "$REPO" "$HEAD"
+        fi
     fi
     # Each check run's own summary, one JSON object per line. Some CI reports
     # many checks inside one run's summary (a table of sub-checks, the failed

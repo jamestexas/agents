@@ -14,6 +14,11 @@
 //     and does not clear it here.
 //   - thread: a review thread they started that is unresolved and not
 //     outdated.
+//   - thread_unknown: a review thread they started whose resolved state could
+//     not be read (`resolved: null`: a REST read, rest-fallback.mjs, since
+//     REST carries no resolution). It may be an open objection, so it refuses
+//     an APPROVE, and no Settles line settles it: nobody read what it says
+//     about the thread. It clears when the thread is read over GraphQL again.
 //
 // An approval goes over them only when the body names each such person on a
 // line of its own:
@@ -58,7 +63,8 @@ export function standingObjections({ reviews = [], threads = [], viewer = null, 
   }
   for (const t of threads.filter(other)) {
     if (t.resolved || t.outdated) continue;
-    out.push({ login: t.login, kind: 'thread', url: t.url ?? null, path: t.path ?? null, line: t.line ?? null, at: t.at ?? null });
+    const kind = t.resolved === null ? 'thread_unknown' : 'thread';
+    out.push({ login: t.login, kind, url: t.url ?? null, path: t.path ?? null, line: t.line ?? null, at: t.at ?? null });
   }
   return out;
 }
@@ -68,11 +74,11 @@ const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The settle line for a login, as a regex over a whole body. */
 export const settleLine = (login) => new RegExp(`^\\s*[-*]?\\s*Settles\\s+@${escapeRe(login)}(?![\\w-])\\s*:\\s*\\S`, 'im');
 
-/** Splits objections into those the body settles and those it does not. */
+/** Splits objections into those the body settles and those it does not; a thread_unknown is never settled. */
 export function settledIn(body, objections = []) {
   const text = String(body ?? '');
   const settled = []; const unsettled = [];
-  for (const o of objections) (settleLine(o.login).test(text) ? settled : unsettled).push(o);
+  for (const o of objections) (o.kind !== 'thread_unknown' && settleLine(o.login).test(text) ? settled : unsettled).push(o);
   return { settled, unsettled };
 }
 
@@ -87,14 +93,16 @@ export function refusals(unsettled) {
   const by = new Map();
   for (const o of unsettled) {
     const k = o.login;
-    const e = by.get(k) ?? { cr: false, threads: 0 };
-    if (o.kind === 'changes_requested') e.cr = true; else e.threads += 1;
+    const e = by.get(k) ?? { cr: false, threads: 0, unknown: 0 };
+    if (o.kind === 'changes_requested') e.cr = true; else if (o.kind === 'thread_unknown') e.unknown += 1; else e.threads += 1;
     by.set(k, e);
   }
-  return [...by].map(([who, e]) => {
+  return [...by].flatMap(([who, e]) => {
+    const unknown = e.unknown ? [`${who} started ${e.unknown} review thread(s) whose resolved state could not be read (GraphQL unavailable; REST does not carry it), so they may still stand and no Settles line can settle them; recheck after the GraphQL rate limit resets, or post COMMENT`] : [];
+    if (!e.cr && !e.threads) return unknown;
     const what = [e.cr ? 'changes-requested' : null, e.threads ? `${e.threads} open thread(s)` : null].filter(Boolean).join(' and ');
     const verb = !e.cr && e.threads === 1 ? 'stands' : e.cr && !e.threads ? 'stands' : 'stand';
-    return `${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES`;
+    return [`${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES`, ...unknown];
   });
 }
 
@@ -108,7 +116,9 @@ export function fromContext(context) {
     .map((r) => ({ login: r.author, state: r.state, at: r.at ?? null, commit: r.commit ?? null, url: r.url ?? null, bot: r.is_bot === true }));
   const threads = (Array.isArray(context?.threads?.items) ? context.threads.items : []).map((t) => {
     const first = t.comments?.[0] ?? {};
-    return { login: first.author ?? null, resolved: t.resolved ?? t.state === 'resolved', outdated: Boolean(t.outdated), path: t.path ?? null, line: t.line ?? null, url: first.url ?? null, at: first.at ?? null, bot: first.is_bot === true };
+    // `unknown` (a REST read) stays null: unread is not unresolved, nor resolved
+    const unknown = t.state === 'unknown';
+    return { login: first.author ?? null, resolved: unknown ? null : (t.resolved ?? t.state === 'resolved'), outdated: unknown ? null : Boolean(t.outdated), path: t.path ?? null, line: t.line ?? null, url: first.url ?? null, at: first.at ?? null, bot: first.is_bot === true };
   });
   return {
     reviews, threads,

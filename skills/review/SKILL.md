@@ -1033,6 +1033,26 @@ seconds, with no second round of builds and tests), then:
 node $SKILL/scripts/freshness.mjs <run> <run>/recheck
 ```
 
+**GraphQL spent, REST not.** GitHub budgets GraphQL and REST apart, and
+GraphQL can refuse every query ("API rate limit already exceeded") while REST
+still has thousands of calls left. The recheck then reads over REST
+(`scripts/rest-fallback.mjs`) instead of stopping until the reset: the head,
+state and base from `pulls/{n}`, the checks from `commits/{sha}/check-runs`
+(every run, each with its workflow from `actions/runs`, latest per workflow
+and name) and `commits/{sha}/status`, the reviews and PR comments from
+`pulls/{n}/reviews` and `issues/{n}/comments`, and the threads from
+`pulls/{n}/comments`. Each is its own probe (`core/pr-shas-rest`,
+`core/pr-checks-rest`, `core/pr-context-rest`) beside the FAILED GraphQL one,
+in the GraphQL read's shape, and `freshness.mjs` reads them in its place and
+says so. `post.mjs send` does the same for its live read. REST carries no
+thread resolution: a thread read over REST is `unknown`, and an APPROVE over
+one another person started is refused until GraphQL answers again (a
+`Settles` line does not settle a thread nobody could read). Threads by the
+author, the operator or a bot, and a PR with no threads, decide exactly as
+over GraphQL. `reviewDecision` has no REST field either; nothing here reads
+it. With REST refused too, the recheck still stops, naming both failures.
+Only the recheck falls back: a full review still needs GraphQL.
+
 The review ran against a snapshot, and the PR keeps moving while the review
 runs. `freshness.mjs` compares the snapshot to the live PR on four axes and
 writes `work/freshness.json`:
@@ -1117,9 +1137,11 @@ no policy, a discuss-only author, the operator's own PR, a person who
 reviewed since the snapshot and whom the staged body does not name, and, for
 an approval, a check failing now that the payload did not weigh, and
 another person's standing objection on the live PR (reviews from `gh pr
-view`, threads from GraphQL) that the staged body does not settle, which
+view`, threads from GraphQL; both over REST when GraphQL refuses, as above)
+that the staged body does not settle, which
 catches a changes-requested that landed after staging; threads it cannot
-read refuse an approval, never a COMMENT or REQUEST_CHANGES. So a
+read, or whose resolution it cannot read, refuse an approval, never a
+COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).
