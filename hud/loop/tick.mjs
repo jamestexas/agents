@@ -41,6 +41,8 @@ import {
   emptyState,
   isDone,
   logDir,
+  maxBudgetIn,
+  maxBudgetOf,
   projectedCost,
   readRequests,
   readState,
@@ -499,18 +501,25 @@ export function costOf(root, def, rec) {
 }
 
 /**
- * Adds one settled act to the day's spend: its cost when it reported one,
- * else one more act that did not. `usd` sums only what was reported, and a
- * day with nothing reported is shown as not reported, never as $0.
+ * Adds one settled act to the day's spend: its cost when it reported one;
+ * else, when `charged` is a number (the budget it was given, see settle), that
+ * amount, counted as `estimated`; else one more act that did not report.
+ * A day with nothing reported or charged is shown as not reported, never $0.
+ * The fields are read with `??`: a state from an older version, or edited by
+ * hand, may lack `estimated` or any of them.
  */
-function addSpend(state, def, cost) {
+function addSpend(state, def, cost, charged = null) {
   const day = localDay(new Date(), def.hours?.tz);
   if (state.spend?.day !== day) state.spend = { day, usd: 0, reported: 0, unreported: 0 };
-  if (cost === null) state.spend.unreported++;
-  else {
-    state.spend.usd = Math.round((state.spend.usd + cost) * 1e6) / 1e6;
-    state.spend.reported++;
-  }
+  const s = state.spend;
+  const add = (usd) => (s.usd = Math.round(((s.usd ?? 0) + usd) * 1e6) / 1e6);
+  if (cost !== null) {
+    add(cost);
+    s.reported = (s.reported ?? 0) + 1;
+  } else if (charged !== null) {
+    add(charged);
+    s.estimated = (s.estimated ?? 0) + 1;
+  } else s.unreported = (s.unreported ?? 0) + 1;
 }
 
 /**
@@ -518,8 +527,18 @@ function addSpend(state, def, cost) {
  * or deadletter. With act.cost_field, the act's log is read for what it cost,
  * whichever process settles it (the one that started it, or reap after a
  * restart), and the cost goes on the event and into the day's spend.
+ *
+ * Fail closed: with caps.usd_per_day, an act that reported no cost is charged
+ * the --max-budget-usd it was given, so a lost final line (a long act whose
+ * log ends empty) cannot let the cap stop holding. The charge is marked as an
+ * estimate (cost_usd null, cost_charged_usd, cost_source "budget") and never
+ * feeds the projection, which reads reported costs only. With no budget
+ * known, the act is "not reported", as before.
+ *
+ * `ended` is how the act's process ended, `{exit, signal}`, when the process
+ * that started it heard it exit; null from reap, which cannot know.
  */
-function settle(root, def, state, id, why) {
+function settle(root, def, state, id, why, ended = null) {
   const rec = state.items[id];
   if (!rec || rec.status !== "running") return;
   const vars = { ...(rec.vars ?? {}), session: rec.session };
@@ -533,14 +552,27 @@ function settle(root, def, state, id, why) {
   rec.finished = new Date().toISOString();
   delete rec.pid;
   delete rec.machine;
+  // How the process ended. A child's exit is heard only by the process
+  // that spawned it; reap settles acts whose spawner died, and the
+  // exit code and signal of a process that is not our child cannot be read
+  // back, so there both are null: unknown, not a clean exit.
+  rec.exit = ended?.exit ?? null;
+  rec.signal = ended?.signal ?? null;
   let spent = {};
   let cost = null;
+  let charged = null;
   if (def.act.cost_field) {
     cost = costOf(root, def, rec);
-    addSpend(state, def, cost);
-    if (cost === null) delete rec.cost_usd;
-    else rec.cost_usd = cost;
-    spent = cost === null ? { cost: "not reported" } : { cost_usd: cost };
+    // The act's own budget, recorded at dispatch from its filled command;
+    // a record from before that was recorded falls back to the loop's.
+    if (cost === null && def.caps.usd_per_day) charged = rec.budget_usd ?? maxBudgetOf(def);
+    addSpend(state, def, cost, charged);
+    delete rec.cost_usd;
+    delete rec.cost_charged_usd;
+    delete rec.cost_source;
+    if (cost !== null) rec.cost_usd = cost;
+    else if (charged !== null) Object.assign(rec, { cost_charged_usd: charged, cost_source: "budget" });
+    spent = cost !== null ? { cost_usd: cost } : { cost: "not reported", ...(charged !== null ? { cost_charged_usd: charged, cost_source: "budget" } : {}) };
   }
   // One ledger line per settled act, whatever the outcome, for stats and
   // the budget's projection. A failed ledger write never fails the settle.
@@ -555,6 +587,9 @@ function settle(root, def, state, id, why) {
       settled: rec.finished,
       outcome,
       cost_usd: cost,
+      ...(charged !== null ? { cost_charged_usd: charged, cost_source: "budget" } : {}),
+      exit: rec.exit,
+      signal: rec.signal,
       ...(rec.mode ? { mode: rec.mode } : {}),
       ...(rec.triage ? { triage: { mode: rec.triage.mode, by: rec.triage.by, why: rec.triage.why } } : {}),
       ...(mark ? { mark: path.relative(root, mark.file) } : {}),
@@ -663,6 +698,11 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
     log: path.relative(root, log),
     vars: Object.fromEntries(Object.entries(vars).filter(([k]) => !["machinery", "root"].includes(k))),
     mode,
+    // The --max-budget-usd this act was given, filled with its own vars (a
+    // lane's included): what the budget charges it if it reports no cost.
+    budget_usd: maxBudgetIn(argv),
+    exit: null,
+    signal: null,
   });
   appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, ...(oldest ? { oldest: true } : {}), ...(mode ? { mode } : {}), generation: item.generation, session, url: rec.url, title: rec.title });
   children.set(item.id, child);
@@ -677,7 +717,7 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   child.on("exit", (code, signal) => {
     clearTimeout(timer);
     children.delete(item.id);
-    onExit(item.id, child.spawnError ? `could not start: ${child.spawnError}` : child.timedOut ? `timed out after ${def.act.timeout / MIN}m` : code ? `exited ${code}` : signal ? `killed by ${signal}` : null);
+    onExit(item.id, child.spawnError ? `could not start: ${child.spawnError}` : child.timedOut ? `timed out after ${def.act.timeout / MIN}m` : code ? `exited ${code}` : signal ? `killed by ${signal}` : null, { exit: code, signal });
   });
 }
 
@@ -949,11 +989,11 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   // until the next pass reaped it again.
   keepSettled(readState(root, name), p.state);
   for (const d of p.dispatch) {
-    dispatchOne(root, def, p.state, d, (id, why) => {
+    dispatchOne(root, def, p.state, d, (id, why, ended) => {
       // A later pass may have written state since this one: settle against
       // what is on disk now, never against this pass's copy.
       const current = readState(root, name);
-      settle(root, def, current, id, why);
+      settle(root, def, current, id, why, ended);
       writeState(root, name, current);
       onSettled?.(id);
     });

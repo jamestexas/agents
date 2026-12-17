@@ -91,7 +91,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
-| `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0 ([JOBS.md](JOBS.md#spend)) | none |
+| `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0, and with `caps.usd_per_day` is charged its `--max-budget-usd` ([JOBS.md](JOBS.md#spend)) | none |
 | `act.triage` | optional: `{ cmd?, small_lines?, small_mode?, timeout? }`, deciding before each dispatch whether the act runs `fast`, `full` or not at all (`skip`). See [Triage](#triage) | off |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have; a list accepts any of its values (a mark that moves on after the act, as `["rendered", "posted"]`, stays done) | none |
@@ -359,13 +359,38 @@ into the day's `spend` in the state, and onto one line of the act ledger.
 `caps.usd_per_day`, `$X` without, and `not reported` when no act reported a
 cost today, which is not a claim of $0. There is no fallback that estimates
 a cost from a transcript's tokens: the repository carries no price table,
-and tokens are not dollars.
+and tokens are not dollars. (A Claude Code session transcript records token
+usage, not dollars, and lives outside the HUD tree, so it is not read.)
+
+**With a budget, an act that reports nothing is charged its budget.** A long
+act can end with an empty log: killed, or its stdout lost, before it prints
+its final line. Counted as $0, such acts would let `caps.usd_per_day` stop
+holding. So with `caps.usd_per_day` set, an act that settles with no cost is
+charged the `--max-budget-usd` it was given: read at dispatch from its filled
+command, so a lane's `{budget}` var counts, and kept on the record as
+`budget_usd` (a record from before that falls back to the loop's own
+`--max-budget-usd`). The charge is marked an estimate everywhere it lands:
+`cost_usd: null, cost_charged_usd: <budget>, cost_source: "budget"` on the
+record, the event and the ledger line, and `estimated` in the day's `spend`.
+`spend today` adds it in and says `N act(s) charged at their budget (no cost
+reported)`. It never feeds the projection, which reads reported costs only.
+An act with no `--max-budget-usd` to charge, or a loop with no budget, is
+`not reported` as before.
+
+How each act's process ended goes on its record and ledger line: `exit` (its
+exit code) and `signal` (the signal that killed it, like `SIGTERM`), so an
+act killed after its work finished, before it printed its cost, is visible.
+Both are null when the act was settled by `reap`: the process that started
+it died, and a process that is not one's own child cannot have its exit read
+back.
 
 A budget the loop cannot count is a warning in `hud loop status`,
 `hud loop list` and `hud loop stats`, not a quiet `not reported`: either
 `caps.usd_per_day` is set with no `act.cost_field`, or the last 3 settled acts
 all reported nothing at the field (usually an act whose last output line is
-not `claude -p --output-format json`'s result).
+not `claude -p --output-format json`'s result, or one killed before it). The
+second says whether the budget charged those acts their `--max-budget-usd` or
+could not count them at all, and points at their `exit` and `signal`.
 
 `caps.usd_per_day` is checked in planning, before each dispatch. The
 projected cost of the next act is the median of the last 20 reported act
@@ -398,14 +423,16 @@ Every number comes from what the loop already keeps, and each says where:
 | skipped by triage | ledger lines with outcome `triage-skip` |
 | posted | done acts whose done mark, read now, no longer matches `done.awaiting` (the result left your hands). Not tracked for a loop without `done.awaiting`. A mark that a later act rewrote is read as it is now |
 | verdicts | the done mark's `verdict`, read now |
-| spend, spend per item | the ledger's `cost_usd`, summed, and summed by item id; acts that reported nothing are counted apart |
+| spend, spend per item | the ledger's `cost_usd`, summed, and summed by item id; acts that reported nothing are counted apart, and those the budget charged (`cost_charged_usd`) are counted and summed apart again, never in the reported dollars |
 | median start to done | over done acts |
 | modes | the triage mode each act ran in |
 
 The ledger is `loops/<name>/acts.jsonl`, one line per settled act or triage
 skip: id, generation, session, lane, started, settled, outcome (`done`,
 `failed`, `deadletter`, `triage-skip`), `cost_usd` (null when not reported),
-mode and triage when a triage decided, and the done mark's file. Once it
+`cost_charged_usd` and `cost_source: "budget"` when the budget charged an act
+that reported nothing, `exit` and `signal` (null when unknown), mode and
+triage when a triage decided, and the done mark's file. Once it
 passes 512 KB it is cut to its last 30 days.
 
 ## Triage
@@ -498,7 +525,8 @@ turns that into light work:
   (below). No dollar amount lives in code. The cost is reported through
   `act.cost_field` like any other act, counts in the day's spend. The budget projection (the median of recent
   act costs) is capped by `--max-budget-usd` as filled from the loop's own
-  `vars`, not a lane's, so it errs high, never low, for a follow-up.
+  `vars`, not a lane's, so it errs high, never low, for a follow-up. A
+  follow-up that reports no cost is charged its own, lane-filled budget.
 - **Posting.** Nothing is posted by the act. The draft waits on you, as
   `done.awaiting` reports it, and posts through the review skill's
   `post.mjs` when you say so: always as a COMMENT, never an approval.

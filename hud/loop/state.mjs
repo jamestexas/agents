@@ -162,8 +162,11 @@ export function requestEnv(r = {}) {
  * so `hud loop stats` and the budget's projection have a history longer than
  * the state's one day of spend. Fields: id, generation, session, lane,
  * started, settled, outcome (done | failed | deadletter | triage-skip),
- * cost_usd (null when the act reported nothing), mode and triage (when a
- * triage decided), mark (the done mark's file, relative to the tree). Kept
+ * cost_usd (null when the act reported nothing), cost_charged_usd and
+ * cost_source "budget" (when it reported nothing and caps.usd_per_day
+ * charged it its --max-budget-usd instead), exit and signal (how the act's
+ * process ended, null when unknown), mode and triage (when a triage
+ * decided), mark (the done mark's file, relative to the tree). Kept
  * to ACTS_KEEP_DAYS once it passes ACTS_TRIM_BYTES.
  */
 const actsFile = (root, name) => path.join(loopsDir(root), name, "acts.jsonl");
@@ -223,14 +226,23 @@ export const PROJECT_FROM = 20;
  * (or `--max-budget-usd=N`), filled from the loop's vars; else null.
  */
 export function maxBudgetOf(def) {
-  const cmd = def.act.cmd;
+  return maxBudgetIn(def.act.cmd, def.vars ?? {});
+}
+
+/**
+ * The `--max-budget-usd` a command carries, filled from `vars`, else null
+ * (no flag, a value `vars` cannot fill, or not a positive number). Given an
+ * act's filled argv and no vars, it is the budget that one act was given,
+ * lane vars and all.
+ */
+export function maxBudgetIn(cmd, vars = {}) {
   for (let i = 0; i < cmd.length; i++) {
     let v = null;
     if (cmd[i] === "--max-budget-usd") v = cmd[i + 1];
     else if (cmd[i].startsWith("--max-budget-usd=")) v = cmd[i].slice("--max-budget-usd=".length);
     if (v === null || v === undefined) continue;
     try {
-      v = fill(v, def.vars ?? {});
+      v = fill(v, vars);
     } catch {
       return null; // a per-item value: no single ceiling
     }
