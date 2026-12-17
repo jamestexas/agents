@@ -90,7 +90,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `discover` | a command (argv, no shell) that prints items: one JSON array, or one object per line | required |
 | `act.cmd` | a command (argv, no shell) run once per dispatched item | required |
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
-| `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
+| `act.timeout` | how long before the act is stopped and counted as failed. Just before the kill the loop records what the act was doing, as `timeout_diag` (see [Stats](#stats)) | `60m` |
 | `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0, and with `caps.usd_per_day` is charged its `--max-budget-usd` ([JOBS.md](JOBS.md#spend)) | none |
 | `act.on_dispatch` | optional: a command (argv, no shell) run once for each act the loop starts, right after it starts, filled with that act's vars (`{id}`, `{session}`, `{lane}`, the item's fields) plus `{machinery}` and `{root}`. Only a dispatch reaches it: an item held, skipped, settling or over a cap never does. Fire and forget; a failure is an `error` event. The review loop uses it for the start reaction on a Slack ask, see [Closing out a review asked for in Slack](#closing-out-a-review-asked-for-in-slack) | none |
 | `act.triage` | optional: `{ cmd?, small_lines?, small_mode?, timeout? }`, deciding before each dispatch whether the act runs `fast`, `full` or not at all (`skip`). See [Triage](#triage) | off |
@@ -107,7 +107,12 @@ string and number fields, the loop's `vars`, its lane's `vars`, and then
 `{session}` (a fresh UUID per act), `{lane}`, `{root}` and `{machinery}` (this
 directory, for the bundled adapters), and `{mode}` when the item names its
 own mode or a triage decided one. Each act also gets `HUD_LOOP_GENERATION`,
-the generation it is for, in its environment. A placeholder with no value refuses the
+the generation it is for, in its environment. Everything the loop starts
+(discover, triage, acts, `on_dispatch`, notify) gets `HUD_ROOT` and
+`HUD_MAIL=off`: the user's mail hooks run in a headless `claude -p` act too,
+and would have it wait on a `hud mail watch` until `act.timeout`, so
+`HUD_MAIL=off` silences them ([CLI.md](CLI.md#no-mail-hooks-in-loop-acts-or-headless-sessions)).
+A placeholder with no value refuses the
 act rather than running a half-built command. So one lane can run its acts
 differently, `{"vars": {"mode": "--deep"}}` against a loop-wide
 `{"vars": {"mode": "--default"}}` and an act of `[..., "/review {url} {mode}"]`.
@@ -435,6 +440,33 @@ skip: id, generation, session, lane, started, settled, outcome (`done`,
 that reported nothing, `exit` and `signal` (null when unknown), mode and
 triage when a triage decided, and the done mark's file. Once it
 passes 512 KB it is cut to its last 30 days.
+
+An act the loop killed at `act.timeout` also carries `timeout_diag`, on its
+line and on its item in `state.json`, taken just before the kill:
+
+```json
+"timeout_diag": {
+  "children": [{ "pid": 4242, "ppid": 4240, "command": "node .../mail.mjs watch --session loop-review-1" }],
+  "log_idle_s": 4380,
+  "transcript_idle_s": 4375
+}
+```
+
+- `children`: every process under the act (`ps -o pid=,ppid=,command=`,
+  walked down from its pid), at most 20, commands cut at 300 characters.
+  What it was waiting in is usually the deepest one.
+- `log_idle_s`: seconds since the act's log was last written.
+- `transcript_idle_s`: seconds since its Claude session transcript was last
+  written, found as `<config dir>/projects/*/<session>.jsonl` (the act's
+  `CLAUDE_CONFIG_DIR`, else `~/.claude`). Null when the act did not run
+  `claude` with `--session-id {session}`, so no transcript has that name.
+
+A part that fails is null, with the reason in `errors`; diagnostics never fail
+a settle. `hud loop status` shows the last three such acts under
+`## killed at timeout`, one line each:
+`- <settled> <id>  killed at timeout; log idle 73m, transcript idle 73m; running: 4242 node .../mail.mjs watch ...`.
+An act reaped after a restart has none: the process that would have looked
+was gone.
 
 ## Triage
 

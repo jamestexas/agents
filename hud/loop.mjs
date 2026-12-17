@@ -45,6 +45,7 @@
 //
 //   loop/config.mjs   the definition: schema, validation, _defaults.json, hours, templates
 //   loop/state.mjs    the files beside it: state, events, requests, the act ledger, done marks
+//   loop/timeout-diag.mjs  what an act was doing when its timeout killed it (no deps)
 //   loop/tick.mjs     a pass: lanes, plan, discover, triage, dispatch, settle, run
 //   loop/report.mjs   reading: status, stats, pending, audit, warnings
 //   loop/cli.mjs      the command line: main
@@ -105,6 +106,14 @@ export {
   REQUEST_TTL_MS,
   requestEnv,
 } from "./loop/state.mjs";
+export {
+  descendants,
+  diagLine,
+  listProcesses,
+  parsePs,
+  timeoutDiag,
+  transcriptFile,
+} from "./loop/timeout-diag.mjs";
 export {
   changedLines,
   costOf,
