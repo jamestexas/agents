@@ -80,10 +80,6 @@ test("historyHits: two messages at the same ts in different channels keep the or
 
 const hit = (over = {}) => ({ source: "asks", channel: "C_ONE", ts: "6.0", thread: null, from: "U_A", class: "request", text: "o/r#9", ...over });
 
-test("toItems: a hit without a class is an item with class -", () => {
-  assert.equal(toItems([hit({ class: "" })], [], { self: "U_ME" })[0].class, "-");
-});
-
 test("toItems: a reply naming a pull request is about that one, not the thread's", () => {
   const threads = [{ channel: "C_ONE", ts: "1.0", refs: ["o/r#1", "o/r#2"] }];
   const items = toItems([hit({ thread: "1.0", class: "reply-fixed", text: "#2 is fixed" })], threads, { self: "U_ME" });

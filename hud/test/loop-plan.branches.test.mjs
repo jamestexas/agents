@@ -133,21 +133,8 @@ test("lanesMatching: a ticket pattern without * matches only the same ticket", (
   assert.deepEqual([lanesMatching({ tickets: ["ABC-12"] }, lanes), lanesMatching({ tickets: ["ABC-1"] }, lanes)], [[], ["t"]]);
 });
 
-test("lanesMatching: a lane written without modes never matches on mode", () => {
-  const lanes = [{ name: "raw", match: { repos: [], paths: [], tickets: [], authors: [], groups: [] } }];
-  assert.deepEqual(lanesMatching({ mode: "followup" }, lanes), []);
-});
-
 test("laneVarsFor: an item in no lane gets no lane vars", () => {
   assert.deepEqual(laneVarsFor({ repo: "o/elsewhere" }, "other", def().lanes), {});
-});
-
-test("laneVarsFor: a matched lane written without vars contributes none", () => {
-  const lanes = [
-    { name: "owner", match: { repos: ["o/r"], paths: [], tickets: [], authors: [], groups: [] }, vars: { depth: "1" } },
-    { name: "bare", match: { repos: ["o/r"], paths: [], tickets: [], authors: [], groups: [] } },
-  ];
-  assert.deepEqual(laneVarsFor({ repo: "o/r" }, "owner", lanes), { depth: "1" });
 });
 
 test("plan: lane order outranks weight", () => {

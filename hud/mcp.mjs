@@ -55,13 +55,13 @@ import { fileURLToPath } from 'node:url';
 import { addRequest, listLoops, loadDef, treesFor } from './loop.mjs';
 import { recordMissed } from './closeout-missed.mjs';
 import { addSource, closeOut, closeoutText, sourcesFor } from './review-sources.mjs';
+import { readJSON } from './readjson.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const SCRIPTS = path.resolve(here, '..', 'skills', 'review', 'scripts');
 const REF = /^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)#(\d+)$/;
 const SHA = /^[0-9a-f]{40}$/;
 
-const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
 
 /** The newest review run for owner/repo#N under the HUD's projects, or null. */
 export function findRun(root, ref) {

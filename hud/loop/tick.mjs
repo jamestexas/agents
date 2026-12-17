@@ -55,6 +55,9 @@ const under = (file, prefix) => {
   return file === base || file.startsWith(base + "/");
 };
 
+/** The reason an item triage skipped is recorded and listed with. */
+const triageSkipReason = (why) => `skipped by triage: ${why || "no reason given"}`;
+
 /**
  * The lane an item belongs to: its own `lane` when it names one the loop has,
  * else the first lane whose match it meets, else OTHER. Lanes are in priority
@@ -83,7 +86,7 @@ export function lanesMatching(item, lanes) {
         l.match.tickets.some(ticketHit) ||
         (typeof item.author === "string" && l.match.authors.includes(item.author)) ||
         l.match.groups.some((g) => groups.includes(g)) ||
-        (typeof item.mode === "string" && (l.match.modes ?? []).includes(item.mode)),
+        (typeof item.mode === "string" && l.match.modes.includes(item.mode)),
     )
     .map((l) => l.name);
 }
@@ -98,7 +101,9 @@ export function lanesMatching(item, lanes) {
 export function laneVarsFor(item, lane, lanes) {
   const byName = new Map(lanes.map((l) => [l.name, l]));
   const others = lanesMatching(item, lanes).filter((n) => n !== lane).reverse();
-  return Object.assign({}, ...others.map((n) => byName.get(n)?.vars ?? {}), byName.get(lane)?.vars ?? {});
+  // `others` are lanes by construction and validateDef gives every lane its
+  // vars; `lane` may be OTHER, which has none.
+  return Object.assign({}, ...others.map((n) => byName.get(n).vars), byName.get(lane)?.vars ?? {});
 }
 
 const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempts - 1), BACKOFF_MAX);
@@ -244,7 +249,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // its why, until the generation moves. A request goes past it: a person
     // asked (and the request's own triage never skips, see triageFor).
     if (rec.triage?.mode === "skip" && item.requested !== true) {
-      const why = `skipped by triage: ${rec.triage.why || "no reason given"}`;
+      const why = triageSkipReason(rec.triage.why);
       Object.assign(rec, { status: "skipped", reason: why });
       skipped.push({ id: item.id, lane, reason: why });
       continue;
@@ -926,7 +931,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       p.state.dispatched_today = Math.max(0, p.state.dispatched_today - 1);
       if (rec.attempts === 0 && rec.started_day === day) rec.started_today = Math.max(0, (rec.started_today ?? 1) - 1);
       if (d.oldest) p.state.oldest_today = Math.max(0, (p.state.oldest_today ?? 1) - 1);
-      const why = `skipped by triage: ${t.why || "no reason given"}`;
+      const why = triageSkipReason(t.why);
       Object.assign(rec, { status: "skipped", reason: why, picked: null, finished: new Date().toISOString() });
       p.skipped.push({ id: d.item.id, lane: d.lane, reason: why });
       try {

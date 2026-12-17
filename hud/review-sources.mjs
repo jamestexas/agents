@@ -34,6 +34,7 @@
 // runs after a review was posted, and only reacts.
 import fs from "node:fs";
 import path from "node:path";
+import { readJSON } from "./readjson.mjs";
 import { reactArgv, reactOutcome, reactRefusal } from "./slack-react.mjs";
 
 export const SOURCES_FILE = "_sources.jsonl";
@@ -335,13 +336,6 @@ export function backfillPlan(root, { hasRun, roots = [root] } = {}) {
   } catch {
     return { plan, unmatched };
   }
-  const readJSON = (p) => {
-    try {
-      return JSON.parse(fs.readFileSync(p, "utf8"));
-    } catch {
-      return undefined;
-    }
-  };
   for (const loop of loops.sort()) {
     const doneDir = path.join(watch, loop, "done");
     let files = [];

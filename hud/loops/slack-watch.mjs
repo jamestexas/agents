@@ -65,6 +65,7 @@ import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { reactArgv } from "../slack-react.mjs";
 import { addSource } from "../review-sources.mjs";
+import { readJSON } from "../readjson.mjs";
 import { admits, applyEmailReads, applyProfiles, authorsToLookUp, loadCache, refreshCommands, saveCache, senderWarnings, sendersConfig, vipSet } from "./slack-senders.mjs";
 
 const SLACK = "mcp__claude_ai_Slack__";
@@ -74,13 +75,6 @@ const READER_TOOLS = [`${SLACK}slack_read_channel`, `${SLACK}slack_read_thread`,
 export const MAX_REFS = 20;
 const DAY = 24 * 60 * 60 * 1000;
 
-const readJSON = (p) => {
-  try {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
-    return undefined;
-  }
-};
 const dirOf = (root, name, ...rest) => path.join(root, "watch", name, ...rest);
 const safe = (s) => String(s).replace(/[^A-Za-z0-9_.-]/g, "_");
 
@@ -130,7 +124,8 @@ export function toItems(hits, threads, config) {
   const prefixes = (config.commands?.prefix ?? []).map((p) => p.toLowerCase());
   const items = [];
   // "-" stands for "none": the loop refuses an empty placeholder in an act.
-  const base = (h, kind) => ({ id: `slack:${h.channel}:${h.ts}`, generation: h.ts, key: safe(`${h.channel}-${h.ts}`), kind, channel: h.channel, ts: h.ts, thread: h.thread ?? "-", from: h.from, class: h.class || "-", text: h.text || "-" });
+  // Every hit has a class: parseHits requires one, historyHits sets "request".
+  const base = (h, kind) => ({ id: `slack:${h.channel}:${h.ts}`, generation: h.ts, key: safe(`${h.channel}-${h.ts}`), kind, channel: h.channel, ts: h.ts, thread: h.thread ?? "-", from: h.from, class: h.class, text: h.text || "-" });
   for (const h of hits) {
     if (config.commands && h.channel === config.commands.channel && !h.thread) {
       if (h.from === config.self && prefixes.some((p) => h.text.toLowerCase().startsWith(p))) items.push({ ...base(h, "command"), refs: "-" });
@@ -142,6 +137,8 @@ export function toItems(hits, threads, config) {
       // A reply naming PRs is about those (a bare #N read against the
       // thread's one repo); otherwise about every PR the thread asked for.
       const named = h.refs ?? refsIn(h.text, { repo: threadRepo(t.refs) });
+      // A thread file is read from disk: act always writes refs, but a hand
+      // edit may not, and one bad file must not fail the whole pass.
       items.push({ ...base(h, "reply"), refs: (named.length ? named : (t.refs ?? [])).join(" ") });
       continue;
     }
@@ -168,6 +165,9 @@ const tsLater = (a, b) => {
   const [bs, bf] = tsParts(b);
   return as > bs || (as === bs && af > bf);
 };
+
+/** Sorts anything with a Slack `ts` oldest first; equal ts keep their order. */
+export const byTsOldestFirst = (a, b) => (tsLater(a.ts, b.ts) ? 1 : tsLater(b.ts, a.ts) ? -1 : 0);
 
 /**
  * The cursors after a good pass: each source moves to the newest message the
@@ -363,7 +363,7 @@ export async function historyHits(cfg, cursors, { runClaude, lookback, warnings 
       hits.push({ source: p.search, channel: p.channel, ts: m.ts, thread: null, from: m.from, bot: m.bot, class: "request", text: m.text.replace(/\s+/g, " ").trim(), raw: m.text, refs });
     }
   }
-  return hits.sort((a, b) => (tsLater(a.ts, b.ts) ? 1 : tsLater(b.ts, a.ts) ? -1 : 0));
+  return hits.sort(byTsOldestFirst);
 }
 
 const warningsFile = (root, name) => path.join(root, "loops", name, "discover-warnings.json");
@@ -466,7 +466,7 @@ export function backlogMerge(root, name, fresh, { now = new Date(), days = 7, wa
     }
     keep.push(it);
   }
-  keep.sort((a, b) => (tsLater(a.ts, b.ts) ? 1 : tsLater(b.ts, a.ts) ? -1 : 0));
+  keep.sort(byTsOldestFirst);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, `${JSON.stringify(keep, null, 2)}\n`);
   return keep;

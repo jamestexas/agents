@@ -21,18 +21,11 @@
 // mapping, counts as empty and is reported; it never fails the pass.
 import fs from "node:fs";
 import path from "node:path";
+import { readJSON } from "../readjson.mjs";
 
 export const APPS = ["people", "vip", "none"];
 const HOUR = 60 * 60 * 1000;
 const USER = /^[UW][A-Z0-9]{2,31}$/;
-
-const readJSON = (p) => {
-  try {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
-    return undefined;
-  }
-};
 
 /** The senders block with its defaults, and what is wrong with it. */
 export function sendersConfig(cfg) {
