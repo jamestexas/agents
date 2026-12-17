@@ -27,6 +27,8 @@
 //                   (keyed by check suite), then the latest run per workflow
 //                   and name, the rule post.mjs's rollupChecks and gh apply
 //   statuses        GET commits/{sha}/status (latest per context already)
+//   gate runs       GET commits/{sha}/check-runs?filter=latest, every page
+//                   (checkRuns: post.mjs send's approval gate, REST only)
 //
 // What REST does not have:
 //   reviewDecision  no REST field. Written null; nothing in the recheck reads it.
@@ -187,6 +189,19 @@ export function checksFrom(entries) {
 }
 
 export const checks = (runGh, repo, sha) => checksFrom(rollup(runGh, repo, sha));
+
+/**
+ * The latest run of each check at sha, as REST gives them ({name, status,
+ * conclusion, output: {title}}, lower case), every page. For the approval
+ * gate (approve-gate.mjs), which matches runs by name; GitHub's
+ * `filter=latest` keeps one per name.
+ */
+export function checkRuns(runGh, repo, sha) {
+  return pages(runGh, `repos/${repo}/commits/${sha}/check-runs?per_page=100&filter=latest`).flatMap((pg) => {
+    if (!Array.isArray(pg?.check_runs)) throw new RestError(`gh api repos/${repo}/commits/${sha}/check-runs: a page has no check_runs`);
+    return pg.check_runs.map((c) => ({ name: c?.name ?? '?', status: c?.status ?? '', conclusion: c?.conclusion ?? null, output: { title: c?.output?.title ?? null } }));
+  });
+}
 
 const section = (status, reason, items) => ({ status, reason: reason || null, count: items.length, items });
 const found = (items, emptyReason) => (items.length ? section('ok', '', items) : section('empty', emptyReason, items));
