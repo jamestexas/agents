@@ -70,6 +70,7 @@
 // which names) does not count: it waits on the review itself.
 
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -944,9 +945,19 @@ const contextsOf = (node) => {
 const isClosedState = (st) => st === "MERGED" || st === "CLOSED";
 const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 
-/** What a snapshot was read with: another set of queries or flags is another snapshot. */
+/**
+ * What a snapshot was read with: another set of queries or flags, or another
+ * set of fields asked per pull request (a newer discoverer), is another
+ * snapshot, and the pass sweeps in full.
+ */
 export const snapshotKey = (queries, opts) =>
-  JSON.stringify({ q: queries.map((x) => [x.q ?? null, x.pr ?? null, x.weight]), followup: Boolean(opts.followup), ci: Boolean(opts.ci), groups: [...(opts.groups ?? [])] });
+  JSON.stringify({
+    q: queries.map((x) => [x.q ?? null, x.pr ?? null, x.weight]),
+    followup: Boolean(opts.followup),
+    ci: Boolean(opts.ci),
+    groups: [...(opts.groups ?? [])],
+    fields: crypto.createHash("sha256").update(prFields(opts)).digest("hex").slice(0, 12),
+  });
 
 /** `owner/repo#N` as GraphQL aliases can name it: owner, name, number, or null. */
 const splitRef = (ref) => {
