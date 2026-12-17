@@ -6,13 +6,16 @@
 // seconds, and it is deliberately narrow:
 //
 //   send    puts hosts/<me>/mail/to-<peer>/<id>.md, the same object name the
-//           next push would send, so that push finds it unchanged.
+//           next push would send, so that push finds it unchanged. A done
+//           mark (the reply), hosts/<me>/mail/done/<peer>/<id>.md, goes up
+//           the same way the moment it is written.
 //   poll    for each [read.<name>] remote store, lists
-//           hosts/<peer>/mail/to-<me>/ and nothing else, downloads what is
-//           new into <cache>/<name>/mail/to-<me>/, and removes what the
-//           sender no longer has. It also re-sends any of this host's own
-//           messages the bucket does not hold yet, so a send that failed
-//           goes out on the next cycle.
+//           hosts/<peer>/mail/to-<me>/ and hosts/<peer>/mail/done/<me>/
+//           and nothing else, downloads what is new into
+//           <cache>/<name>/mail/to-<me>/ and .../mail/done-<me>/, and
+//           removes what the peer no longer has. It also re-sends any of
+//           this host's own messages and done marks the bucket does not hold
+//           yet, so an upload that failed goes out on the next cycle.
 //
 // The local copy sits beside the store's `current` tree, never inside it: a
 // pull swaps `current` atomically, and writing into it would race that swap.
@@ -44,6 +47,17 @@ export function mailPrefix(from, to) {
   return `${hostPrefix(from)}mail/to-${to}/`;
 }
 
+/** hosts/<from>/mail/done/<to>/: where `from` marks `to`'s messages handled. */
+export function donePrefix(from, to) {
+  hostPrefix(to);
+  return `${hostPrefix(from)}mail/done/${to}/`;
+}
+
+/** Where the poller keeps one store's done marks for mail `host` sent. */
+export function fastDoneDir(storeName, host, env = process.env) {
+  return path.join(remoteCacheDir(storeName, env), "mail", `done-${host}`);
+}
+
 /** Where the poller keeps one store's copy of the mail addressed to `host`. */
 export function fastDir(storeName, host, env = process.env) {
   return path.join(remoteCacheDir(storeName, env), "mail", `to-${host}`);
@@ -60,28 +74,63 @@ export function classify(err) {
   return "failed";
 }
 
-/** Upload one of this host's messages now. `rel` is under the tree, e.g. mail/to-ws/<id>.md. */
+/**
+ * Upload one of this host's messages, or done marks, now. `rel` is under the
+ * tree: mail/to-<peer>/<id>.md or mail/done/<peer>/<id>.md.
+ */
 export async function sendNow({ root, backend, host, rel }) {
-  const m = /^mail\/to-([^/]+)\/([^/]+\.md)$/.exec(rel);
-  if (!m) throw new Error(`not a message path: ${rel}`);
-  const name = `${mailPrefix(host, m[1])}${m[2]}`;
+  const m = /^mail\/(?:to-([^/]+)|done\/([^/]+))\/([^/]+\.md)$/.exec(rel);
+  if (!m) throw new Error(`not a message or done-mark path: ${rel}`);
+  const name = m[1] !== undefined ? `${mailPrefix(host, m[1])}${m[3]}` : `${donePrefix(host, m[2])}${m[3]}`;
   await backend.put(name, fs.readFileSync(path.join(root, rel)));
   return name;
 }
 
-/** This host's outgoing messages, as tree-relative paths. */
+/** This host's outgoing messages and done marks, as tree-relative paths. */
 function outgoing(root) {
   const out = [];
-  let dirs = [];
-  try {
-    dirs = fs.readdirSync(path.join(root, "mail"), { withFileTypes: true }).filter((d) => d.isDirectory() && d.name.startsWith("to-"));
-  } catch {
-    return out;
-  }
-  for (const d of dirs) {
-    for (const f of fs.readdirSync(path.join(root, "mail", d.name))) if (MD.test(f) && !f.startsWith(".")) out.push(`mail/${d.name}/${f}`);
+  const dirsIn = (rel, keep) => {
+    try {
+      return fs.readdirSync(path.join(root, rel), { withFileTypes: true }).filter((d) => d.isDirectory() && keep(d.name)).map((d) => `${rel}/${d.name}`);
+    } catch {
+      return [];
+    }
+  };
+  for (const d of [...dirsIn("mail", (n) => n.startsWith("to-")), ...dirsIn("mail/done", () => true)]) {
+    for (const f of fs.readdirSync(path.join(root, d))) if (MD.test(f) && !f.startsWith(".")) out.push(`${d}/${f}`);
   }
   return out.sort();
+}
+
+/**
+ * Mirror the .md objects under `prefix` into `dir`: fetch what is new or
+ * changed, and, after a listing that succeeded, remove what is gone.
+ */
+async function mirror(backend, prefix, dir) {
+  const listing = (await backend.list(prefix)).filter((o) => MD.test(o.name.slice(prefix.length)));
+  fs.mkdirSync(dir, { recursive: true });
+  const want = new Set();
+  let fetched = 0;
+  for (const o of listing) {
+    const f = o.name.slice(prefix.length);
+    want.add(f);
+    const local = path.join(dir, f);
+    if (fs.existsSync(local) && md5(fs.readFileSync(local)) === o.md5) continue;
+    const buf = await backend.get(o.name);
+    const tmp = `${local}.tmp-${process.pid}`;
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, local);
+    fetched++;
+  }
+  // Only after a listing that succeeded: a failed one says nothing about
+  // what the sender still has.
+  let removed = 0;
+  for (const f of fs.readdirSync(dir)) {
+    if (!MD.test(f) || want.has(f)) continue;
+    fs.rmSync(path.join(dir, f), { force: true });
+    removed++;
+  }
+  return { fetched, removed, waiting: want.size };
 }
 
 /**
@@ -118,33 +167,13 @@ export async function pollOnce({ root, backend, host, stores, env = process.env,
 
   for (const s of stores) {
     try {
-      const listing = (await backend.list(mailPrefix(s.host, host))).filter((o) => MD.test(o.name.slice(mailPrefix(s.host, host).length)));
-      const dir = fastDir(s.name, host, env);
-      fs.mkdirSync(dir, { recursive: true });
-      const want = new Set();
-      let fetched = 0;
-      for (const o of listing) {
-        const f = o.name.slice(mailPrefix(s.host, host).length);
-        want.add(f);
-        const local = path.join(dir, f);
-        if (fs.existsSync(local) && md5(fs.readFileSync(local)) === o.md5) continue;
-        const buf = await backend.get(o.name);
-        const tmp = `${local}.tmp-${process.pid}`;
-        fs.writeFileSync(tmp, buf);
-        fs.renameSync(tmp, local);
-        fetched++;
-      }
-      // Only after a listing that succeeded: a failed one says nothing about
-      // what the sender still has.
-      let removed = 0;
-      for (const f of fs.readdirSync(dir)) {
-        if (!MD.test(f) || want.has(f)) continue;
-        fs.rmSync(path.join(dir, f), { force: true });
-        removed++;
-      }
+      const mail = await mirror(backend, mailPrefix(s.host, host), fastDir(s.name, host, env));
+      const done = await mirror(backend, donePrefix(s.host, host), fastDoneDir(s.name, host, env));
+      const fetched = mail.fetched + done.fetched;
+      const removed = mail.removed + done.removed;
       result.fetched += fetched;
       result.removed += removed;
-      result.peers[s.name] = { host: s.host, ok: true, fetched, removed, waiting: want.size };
+      result.peers[s.name] = { host: s.host, ok: true, fetched, removed, waiting: mail.waiting, replies: done.waiting };
     } catch (err) {
       result.peers[s.name] = { host: s.host, ok: false, error: String(err?.message ?? err) };
       fail(err);

@@ -227,8 +227,10 @@ export function sent({ root, host, peers }) {
     const peer = peers.find((p) => p.host === to);
     for (const f of listMd(path.join(root, MAIL, d))) {
       const { fields } = parse(fs.readFileSync(path.join(root, MAIL, d, f), "utf8"));
-      const donePath = peer ? path.join(peer.path, MAIL, "done", host, f) : null;
-      const state = !peer ? "unknown" : exists(donePath) ? "done" : "waiting";
+      // The receiver's done mark, from its pulled tree or the mail poller's
+      // copy, whichever has it first.
+      const donePath = peer ? [path.join(peer.path, MAIL, "done", host, f), ...(peer.fastDone ? [path.join(peer.fastDone, f)] : [])].find(exists) : undefined;
+      const state = !peer ? "unknown" : donePath ? "done" : "waiting";
       out.push({
         id: f.slice(0, -3),
         to,
@@ -640,8 +642,8 @@ async function context() {
   const { remoteCacheDir, remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);
-  const { fastDir } = await import("./remote/mail.mjs");
-  const peers = rc.stores.map((s) => ({ host: s.host, path: path.join(remoteCacheDir(s.name), "current"), ...(rc.host ? { fast: fastDir(s.name, rc.host) } : {}) }));
+  const { fastDir, fastDoneDir } = await import("./remote/mail.mjs");
+  const peers = rc.stores.map((s) => ({ host: s.host, path: path.join(remoteCacheDir(s.name), "current"), ...(rc.host ? { fast: fastDir(s.name, rc.host), fastDone: fastDoneDir(s.name, rc.host) } : {}) }));
   return { root, host: rc.host, peers, rc };
 }
 
@@ -855,7 +857,12 @@ async function main(argv) {
   if (verb === "done") {
     const [id, ...words] = args;
     const d = done({ ...ctx, id: id ?? "", note: words.join(" ") });
-    process.stdout.write(`marked ${d.id} done; the sender sees it after this machine pushes\n`);
+    const up = await uploadNow(ctx, d.path);
+    process.stdout.write(
+      up.ok
+        ? `marked ${d.id} done; uploaded, so the sender sees it once its mail poller next looks\n`
+        : `marked ${d.id} done; not uploaded yet (${up.error}), so the mail poller or the next push sends it\n`,
+    );
     return;
   }
   if (verb !== undefined) throw new Error(`unknown verb ${JSON.stringify(verb)}; use send, show, done, poll, watch, --hook or --install-hooks`);
