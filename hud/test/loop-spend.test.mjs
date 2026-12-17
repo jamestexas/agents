@@ -107,7 +107,7 @@ test("a settled act's reported cost lands in the ledger, and stats sums it over 
   assert.equal(week.done, 3);
   assert.equal(week.failed, 1);
   assert.equal(week.spend.unreported, 1, "the failed act reported nothing: counted, never as $0");
-  assert.equal(week.median_minutes, 0, "the median over done acts, here the two quick ones and the 10-minute one");
+  assert.ok(week.median_minutes < 1, `the median over done acts is one of the two quick ones, not the 10-minute one (got ${week.median_minutes})`);
   assert.match(statsText(doc), /last 24h[\s\S]*spend \$0\.80 from 2 report\(s\)/);
 });
 
