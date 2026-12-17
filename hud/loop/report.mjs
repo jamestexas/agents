@@ -112,15 +112,17 @@ export function tickNotes(s, def, now = new Date()) {
  * Today's spend in a person's words, or null for a loop that neither reads a
  * cost nor has a budget: "spend today: $X of $Y" with caps.usd_per_day, else
  * "$X"; "not reported" when no act reported a cost today, which is not $0.
+ * Acts the budget charged at their --max-budget-usd, having reported
+ * nothing, are in $X and said apart.
  */
 export function spendLine(state, def, now = new Date()) {
   const cap = def.caps.usd_per_day ?? null;
   if (!def.act.cost_field && cap === null) return null;
   const day = localDay(now, def.hours?.tz);
   const s = state.spend?.day === day ? state.spend : null;
-  const usd = s && (s.reported || s.usd) ? s.usd : null;
+  const usd = s && (s.reported || s.estimated || s.usd) ? s.usd ?? 0 : null;
   const of = cap !== null ? ` of $${cap.toFixed(2)}` : "";
-  const extra = s?.unreported ? `, ${s.unreported} act(s) not reported` : "";
+  const extra = `${s?.estimated ? `, ${s.estimated} act(s) charged at their budget (no cost reported)` : ""}${s?.unreported ? `, ${s.unreported} act(s) not reported` : ""}`;
   const held = cap !== null && state.budget_notified_day === day ? "; budget reached, new acts held until tomorrow" : "";
   return usd === null ? `spend today: not reported${cap !== null ? ` (budget $${cap.toFixed(2)})` : ""}${extra}${held}` : `spend today: $${usd.toFixed(2)}${of}${extra}${held}`;
 }
@@ -175,7 +177,9 @@ const STATS_WINDOWS = [
  *                  act rewrote is read as it is now
  *   verdicts       the done mark's `verdict`, read now, per done act
  *   spend          the ledger's cost_usd: acts and triage that reported a
- *                  cost; `unreported` counts acts that did not. Never a
+ *                  cost; `unreported` counts acts that did not; `charged`
+ *                  and `charged_usd` count those the budget charged their
+ *                  --max-budget-usd instead, kept apart. Never a
  *                  price-table estimate: tokens are not dollars
  *   per_item       reported spend summed by item id
  *   median_minutes start to settle, over done acts
@@ -232,6 +236,9 @@ export function stats(root, name, { now = new Date() } = {}) {
       if (aw && !awaits(data)) posted++;
     }
     const reported = settled.filter((a) => typeof a.cost_usd === "number");
+    // Charged at their budget, having reported nothing: an estimate, kept
+    // apart from reported dollars.
+    const chargedAt = settled.filter((a) => typeof a.cost_usd !== "number" && typeof a.cost_charged_usd === "number");
     const usd = Math.round(reported.reduce((n, a) => n + a.cost_usd, 0) * 1e6) / 1e6;
     const perItem = {};
     for (const a of reported) perItem[a.id] = Math.round(((perItem[a.id] ?? 0) + a.cost_usd) * 1e6) / 1e6;
@@ -249,7 +256,13 @@ export function stats(root, name, { now = new Date() } = {}) {
       posted,
       marks_unreadable: unknownMarks,
       verdicts,
-      spend: { usd: reported.length ? usd : null, reported: reported.length, unreported: runs.filter((a) => typeof a.cost_usd !== "number").length },
+      spend: {
+        usd: reported.length ? usd : null,
+        reported: reported.length,
+        unreported: runs.filter((a) => typeof a.cost_usd !== "number" && typeof a.cost_charged_usd !== "number").length,
+        charged: chargedAt.length,
+        charged_usd: chargedAt.length ? Math.round(chargedAt.reduce((n, a) => n + a.cost_charged_usd, 0) * 1e6) / 1e6 : null,
+      },
       per_item: perItem,
       usd_per_item: items ? Math.round((usd / items) * 1e4) / 1e4 : null,
       median_minutes: med === null ? null : Math.round(med * 10) / 10,
@@ -269,7 +282,7 @@ export function statsText(doc) {
     out.push("", `## last ${label}`);
     out.push(`started ${w.started}; done ${w.done}, failed ${w.failed}, gave up ${w.deadletter}, skipped by triage ${w.triage_skips}`);
     out.push(`posted ${w.posted === null ? "not tracked (no done.awaiting)" : w.posted}${w.marks_unreadable ? ` (${w.marks_unreadable} done mark(s) gone or unreadable)` : ""}${Object.keys(w.verdicts).length ? `; verdicts ${mix(w.verdicts)}` : ""}`);
-    out.push(`spend ${w.spend.usd === null ? "not reported" : `$${w.spend.usd.toFixed(2)} from ${w.spend.reported} report(s)`}${w.spend.unreported ? `, ${w.spend.unreported} act(s) not reported` : ""}${w.usd_per_item !== null ? `; $${w.usd_per_item.toFixed(2)} per item over ${Object.keys(w.per_item).length}` : ""}`);
+    out.push(`spend ${w.spend.usd === null ? "not reported" : `$${w.spend.usd.toFixed(2)} from ${w.spend.reported} report(s)`}${w.spend.charged ? `, ${w.spend.charged} act(s) charged $${w.spend.charged_usd.toFixed(2)} at their budget (no cost reported)` : ""}${w.spend.unreported ? `, ${w.spend.unreported} act(s) not reported` : ""}${w.usd_per_item !== null ? `; $${w.usd_per_item.toFixed(2)} per item over ${Object.keys(w.per_item).length}` : ""}`);
     const top = Object.entries(w.per_item).sort((a, b) => b[1] - a[1]).slice(0, 5);
     for (const [id, usd] of top) out.push(`  $${usd.toFixed(2)}  ${id}`);
     out.push(`median start to done ${w.median_minutes === null ? "n/a" : `${w.median_minutes}m`}${Object.keys(w.modes).length ? `; modes ${mix(w.modes)}` : ""}`);
@@ -671,7 +684,10 @@ export const UNREPORTED_RUN = 3;
  * act.cost_field reads no act's cost, so spend stays "not reported" and the
  * budget never holds anything; and a cost_field that the last few settled
  * acts all failed to report is pointing at nothing (an act that does not end
- * with `claude -p --output-format json`'s result, or a field of another name).
+ * with `claude -p --output-format json`'s result, or a field of another name,
+ * or a long act killed before its last line). With a budget, the warning says
+ * whether those acts were charged their --max-budget-usd (fail closed) or not
+ * counted at all (no budget known).
  */
 export function costWarnings(root, name, def) {
   const cap = def.caps.usd_per_day ?? null;
@@ -682,5 +698,7 @@ export function costWarnings(root, name, def) {
   const settled = readActs(root, name).filter((a) => a.outcome !== "triage-skip");
   const tail = settled.slice(-UNREPORTED_RUN);
   if (tail.length < UNREPORTED_RUN || tail.some((a) => typeof a.cost_usd === "number")) return [];
-  return [`the last ${UNREPORTED_RUN} acts reported no cost at act.cost_field "${def.act.cost_field}"${cap !== null ? ", so the budget is not counting them" : ""}: check that the act's last output line is a JSON object with that field (claude -p --output-format json prints total_cost_usd)`];
+  const charged = tail.every((a) => typeof a.cost_charged_usd === "number");
+  const budget = cap === null ? "" : charged ? ", so the budget charges each its --max-budget-usd instead" : ", so the budget is not counting them";
+  return [`the last ${UNREPORTED_RUN} acts reported no cost at act.cost_field "${def.act.cost_field}"${budget}: check that the act's last output line is a JSON object with that field (claude -p --output-format json prints total_cost_usd), and the acts' exit and signal in loops/${name}/acts.jsonl for one killed before it printed`];
 }

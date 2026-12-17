@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { addRequest, configWarnings, emptyState, localDay, main, maxBudgetOf, parseTriage, pending, plan, projectedCost, readActs, readRequests, requestEnv, spendLine, stats, statsText, tick, triageFor, validateDef } from "../loop.mjs";
+import { addRequest, configWarnings, emptyState, localDay, main, maxBudgetOf, parseTriage, pending, plan, projectedCost, readActs, readRequests, reap, requestEnv, spendLine, stats, statsText, tick, triageFor, validateDef } from "../loop.mjs";
 import { parseArgs, toItem } from "../loops/github-prs.mjs";
 import { sourcesFor } from "../review-sources.mjs";
 
@@ -254,6 +254,113 @@ test("tick: budget reached holds the items, notify fires once a day, pending lis
   s = readState(root);
   assert.equal(s.items["o/r#1"].status, "done");
   assert.equal(s.items["o/r#2"].hold_kind, "budget", "the other item is still held");
+});
+
+// ------------------------------------------------------------- an act that reports nothing
+
+/**
+ * An act that leaves its mark and prints nothing, as a long `claude -p` did
+ * when it lost its final line: exit `code`, or kill itself with `signal`. Its
+ * command carries `--max-budget-usd {budget}`, so the budget it was given is
+ * known.
+ */
+const SILENT_ACT = ({ code = 0, signal = null, mark = true } = {}) => {
+  const write = mark ? "const fs=require('fs');fs.mkdirSync('out',{recursive:true});fs.writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({gen:process.argv[2]}));" : "";
+  const end = signal ? `process.kill(process.pid,'${signal}')` : `process.exit(${code})`;
+  return { cmd: ["node", "-e", write + end, "{number}", "{generation}", "--max-budget-usd", "{budget}"], timeout: "1m", cost_field: "total_cost_usd" };
+};
+const SILENT_LOOP = (act, over = {}) => ({
+  caps: { ...RAW.caps, concurrent: 1, usd_per_day: 1 },
+  vars: { budget: "5" },
+  lanes: [{ name: "small", match: { repos: ["o/r"] }, vars: { budget: "1" } }],
+  act,
+  ...over,
+});
+
+test("with a budget, an act that ends with an empty log is charged its own --max-budget-usd, and the cap then stops dispatch", async (t) => {
+  const root = loopTree(t, SILENT_LOOP(SILENT_ACT()));
+  const found = [item("o/r#1", { number: 1, repo: "o/r" }), item("o/r#2", { number: 2, repo: "o/r" })];
+  let p = await tickAndSettle(root, found);
+  assert.deepEqual(p.dispatch.map((d) => d.item.id), ["o/r#1"], "one at a time");
+  assert.equal(fs.statSync(path.join(root, readState(root).items["o/r#1"].log)).size, 0, "the log is empty, as the long acts' were");
+  let s = readState(root);
+  assert.equal(s.spend.usd, 1, "charged the lane's budget of $1, not the loop's $5 and not $0");
+  assert.equal(s.spend.estimated, 1);
+  assert.equal(s.spend.unreported, 0, "charged, so not counted as unreported");
+  const rec = s.items["o/r#1"];
+  assert.deepEqual([rec.cost_usd, rec.cost_charged_usd, rec.cost_source], [undefined, 1, "budget"]);
+  const [act] = readActs(root, "example");
+  assert.deepEqual([act.cost_usd, act.cost_charged_usd, act.cost_source], [null, 1, "budget"], "the ledger says it was estimated");
+  const settledEvent = events(root).find((e) => e.event === "done");
+  assert.deepEqual([settledEvent.cost, settledEvent.cost_charged_usd], ["not reported", 1]);
+
+  p = await tick(root, "example", { discover: async () => found });
+  assert.equal(p.dispatch.length, 0, "the day's spend reached the cap");
+  s = readState(root);
+  assert.equal(s.items["o/r#2"].hold_kind, "budget");
+  assert.match(s.items["o/r#2"].reason, /^budget reached: \$1\.00\/\$1\.00/);
+  assert.equal(projectedCost(root, validateDef({ ...RAW, ...SILENT_LOOP(SILENT_ACT()) }, "example").def), 0, "an estimate never feeds the projection: it is not a reported cost");
+});
+
+test("without a budget, or with no --max-budget-usd to charge, an act that reports nothing still counts as not reported", async (t) => {
+  const noCap = loopTree(t, SILENT_LOOP(SILENT_ACT(), { caps: { ...RAW.caps, concurrent: 1 } }));
+  await tickAndSettle(noCap, [item("o/r#1", { number: 1, repo: "o/r" })]);
+  let s = readState(noCap);
+  assert.deepEqual([s.spend.usd, s.spend.unreported, s.spend.estimated ?? 0], [0, 1, 0], "no cap: nothing to fail closed for");
+  assert.equal(readActs(noCap, "example")[0].cost_charged_usd, undefined);
+
+  const act = { ...SILENT_ACT(), cmd: SILENT_ACT().cmd.slice(0, -2) };
+  const noBudget = loopTree(t, SILENT_LOOP(act));
+  await tickAndSettle(noBudget, [item("o/r#1", { number: 1, repo: "o/r" })]);
+  s = readState(noBudget);
+  assert.deepEqual([s.spend.usd, s.spend.unreported, s.spend.estimated ?? 0], [0, 1, 0], "no budget known: today's behaviour");
+});
+
+test("how an act ended is on its record and in the ledger: exit code, or the signal that killed it", async (t) => {
+  const root = loopTree(t, SILENT_LOOP(SILENT_ACT({ code: 3, mark: false }), { caps: { ...RAW.caps, concurrent: 2, attempts: 5 } }));
+  await tickAndSettle(root, [item("o/r#1", { number: 1, repo: "o/r" })]);
+  let [act] = readActs(root, "example");
+  assert.deepEqual([act.outcome, act.exit, act.signal], ["failed", 3, null]);
+  assert.deepEqual([readState(root).items["o/r#1"].exit, readState(root).items["o/r#1"].signal], [3, null]);
+
+  const killed = loopTree(t, SILENT_LOOP(SILENT_ACT({ signal: "SIGTERM" })));
+  await tickAndSettle(killed, [item("o/r#1", { number: 1, repo: "o/r" })]);
+  [act] = readActs(killed, "example");
+  assert.deepEqual([act.outcome, act.exit, act.signal], ["done", null, "SIGTERM"], "the work finished, then the process was killed: visible now");
+  assert.equal(readState(killed).spend.usd, 1, "and still charged its budget");
+});
+
+test("reap charges an orphaned act the budget on its record, says its exit is unknown, and stats keeps the charge apart", (t) => {
+  const root = loopTree(t, SILENT_LOOP(SILENT_ACT()));
+  const d = validateDef({ ...RAW, ...SILENT_LOOP(SILENT_ACT()) }, "example").def;
+  const started = new Date().toISOString();
+  const state = { ...emptyState("example"), items: { "o/r#1": { status: "running", generation: "g1", session: "s1", pid: 11, machine: "m1", started, log: "gone.log", budget_usd: 1 } } };
+  reap(root, d, state, { machine: "m1", isAlive: () => false });
+  const rec = state.items["o/r#1"];
+  assert.deepEqual([rec.exit, rec.signal, rec.cost_charged_usd], [null, null, 1], "the spawner died: how the act ended cannot be known");
+  assert.equal(state.spend.usd, 1);
+  const old = { ...emptyState("example"), items: { "o/r#2": { status: "running", generation: "g1", session: "s2", pid: 12, machine: "m1", started, log: "gone.log" } } };
+  reap(root, d, old, { machine: "m1", isAlive: () => false });
+  assert.equal(old.items["o/r#2"].cost_charged_usd, 5, "a record from before budget_usd falls back to the loop's own --max-budget-usd");
+  const w = stats(root, "example").windows["24h"].spend;
+  assert.deepEqual([w.usd, w.reported, w.unreported, w.charged, w.charged_usd], [null, 0, 0, 2, 6]);
+  assert.match(statsText(stats(root, "example")), /spend not reported, 2 act\(s\) charged \$6\.00 at their budget \(no cost reported\)/);
+});
+
+test("the no-cost warning is in hud loop status, and says the budget charges such acts at their --max-budget-usd", async (t) => {
+  const root = loopTree(t, SILENT_LOOP(SILENT_ACT(), { caps: { ...RAW.caps, concurrent: 1, usd_per_day: 100 } }));
+  for (const n of [1, 2, 3]) await tickAndSettle(root, [item(`o/r#${n}`, { number: n, repo: "o/r" })]);
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (c) => (out.push(String(c)), true);
+  try {
+    await main(["status", "example"], root);
+  } finally {
+    process.stdout.write = write;
+  }
+  const text = out.join("");
+  assert.match(text, /warning: the last 3 acts reported no cost at act\.cost_field "total_cost_usd", so the budget charges each its --max-budget-usd/);
+  assert.match(text, /spend today: \$3\.00 of \$100\.00, 3 act\(s\) charged at their budget \(no cost reported\)/);
 });
 
 // ------------------------------------------------------------- asks and heads
