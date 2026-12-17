@@ -48,17 +48,14 @@
 //
 // Every read is a GET through `gh api`; a failed one throws, and the CLI exits
 // 1 naming the call and GitHub's reason. Nothing here writes to GitHub.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { runGh } from './gh-run.mjs';
 import { fileURLToPath } from 'node:url';
 import { isBotLogin } from './bots.mjs';
 
 export class RestError extends Error {}
 
-function gh(args) {
-  const r = spawnSync('gh', args, { encoding: 'utf8', timeout: 60000 });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? (r.error ? String(r.error.message) : '') };
-}
+const gh = (args) => runGh(args);
 
 const lastLine = (s) => String(s ?? '').trim().split('\n').pop() || '';
 const parse = (t) => { try { return JSON.parse(t); } catch { return undefined; } };

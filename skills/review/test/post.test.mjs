@@ -1050,3 +1050,56 @@ test('request_changes: comment leaves APPROVE and COMMENT alone', () => {
     assert.ok(!('downgraded' in r));
   }
 });
+
+// ---- a downgraded verdict says so in the body, so a COMMENT never reads as an approval
+
+const sentBody = (gh) => JSON.parse(gh.calls.find((c) => c.args.includes('--input')).input).body;
+
+test('gate downgrade: the posted body leads, after the prefix, with a line saying it is not an approval', () => {
+  const gh = gateGh([[]]);
+  sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(gh), 'COMMENT');
+  const body = sentBody(gh);
+  assert.match(body, /^\[bot\] \*\*Posted as a comment, not an approval:\*\* the approval waits on required checks\.\n\n/);
+  assert.match(body, /TL;DR: fine\./, 'the review itself is kept');
+});
+
+test('gate downgrade with a marker: the note leads and the marker is still the last line', () => {
+  const gh = gateGh([[]]);
+  sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1\nbot_marker: "<!-- octo-cat-bot v=1 -->"') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  const body = sentBody(gh);
+  assert.match(body, /^\[bot\] \*\*Posted as a comment, not an approval:\*\*/);
+  assert.equal(body.trimEnd().split('\n').pop(), '<!-- octo-cat-bot v=1 -->');
+});
+
+test('request_changes: comment: the posted body says it is not a change request', () => {
+  const run = staged({ policy: RC('comment'), state: { verdict: 'REQUEST_CHANGES' } });
+  const gh = fakeGh();
+  sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.match(sentBody(gh), /^\[bot\] \*\*Posted as a comment, not a change request\.\*\*\n\n/);
+});
+
+test('no downgrade: the body is untouched (gate passed, or nothing set)', () => {
+  const passed = gateGh([[run_('Example gate')]]);
+  const runA = staged({ policy: GATED() });
+  sendTo(runA, HEAD, { runGh: passed, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(passed), 'APPROVE');
+  assert.doesNotMatch(sentBody(passed), /Posted as a comment/);
+  const plain = fakeGh();
+  sendTo(staged(), HEAD, { runGh: plain, record: () => {} });
+  assert.doesNotMatch(sentBody(plain), /Posted as a comment/);
+});
+
+test('every gh call in the scripts can read a large response (runGh, or an explicit maxBuffer, or a --jq single value)', () => {
+  const dir = path.join(here, '..', 'scripts');
+  const bare = [];
+  for (const f of fs.readdirSync(dir)) {
+    if (f === 'gh-run.mjs') continue;
+    fs.readFileSync(path.join(dir, f), 'utf8').split('\n').forEach((l, i) => {
+      if (!/spawnSync\(\s*['"]gh['"]/.test(l)) return;
+      if (/maxBuffer/.test(l) || /'--jq'|'-q'/.test(l)) return;
+      bare.push(`${f}:${i + 1}`);
+    });
+  }
+  assert.deepEqual(bare, [], 'a gh spawn with Node\'s 1 MiB default: use runGh from gh-run.mjs');
+});

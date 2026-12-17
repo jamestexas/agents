@@ -150,6 +150,7 @@ import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
 import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, settleLines, standingObjections, THREADS_QUERY } from './objections.mjs';
 import { approvalGate, gateConfigured } from './approve-gate.mjs';
+import { runGh } from './gh-run.mjs';
 import { livePr as restLivePr, liveThreads as restLiveThreads, readPull, RestError } from './rest-fallback.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
@@ -453,9 +454,18 @@ function defaultCheck(run) {
   return spawnSync('node', [path.join(here, 'check.mjs'), run], { encoding: 'utf8' }).status === 0;
 }
 
-function gh(args, input) {
-  const r = spawnSync('gh', args, { encoding: 'utf8', input, timeout: 60000 });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
+const gh = (args, input) => runGh(args, { input });
+
+const DOWNGRADE_NOTE = {
+  APPROVE: '**Posted as a comment, not an approval:** the approval waits on required checks.',
+  REQUEST_CHANGES: '**Posted as a comment, not a change request.**',
+};
+
+/** body with note as its first paragraph, after the policy prefix when the body starts with it. */
+function withNote(prefix, body, note) {
+  const text = String(body ?? '');
+  if (prefix && text.startsWith(prefix)) return `${prefix}${note}\n\n${text.slice(prefix.length).replace(/^\s+/, '')}`;
+  return `${note}\n\n${text}`;
 }
 
 /**
@@ -616,7 +626,13 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     try { fs.writeFileSync(path.join(run, 'work', 'post.policy.json'), `${JSON.stringify({ from: 'REQUEST_CHANGES', event, reason: downgraded, warnings }, null, 2)}\n`); } catch { /* the result still carries it */ }
   }
   const extra = { ...(gate ? { gate } : {}), ...(downgraded ? { downgraded } : {}), ...(warnings.length ? { warnings } : {}) };
-  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body: payload.body, comments: payload.comments })));
+  // A downgraded verdict says so where the author reads first, so a COMMENT
+  // never reads as the approval (or change request) its body was written as.
+  // The note is generic on purpose: the reason, with its check names and
+  // errors, stays in the run's files.
+  const note = gate && !gate.approve ? DOWNGRADE_NOTE.APPROVE : downgraded ? DOWNGRADE_NOTE.REQUEST_CHANGES : null;
+  const body = note ? withNote(policy?.prefix ?? '', payload.body, note) : payload.body;
+  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
   if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...extra };
   record(run, out.html_url, out.state);

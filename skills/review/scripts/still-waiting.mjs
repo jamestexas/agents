@@ -16,18 +16,15 @@
 // Exit 1: could not tell (GitHub unreadable, a run that names no PR), with the
 // reason on stderr. Reads only: it records nothing, so it is safe to run
 // against a read-only copy of another machine's tree.
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import { runGh } from './gh-run.mjs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { check } from './posted-at-head.mjs';
 
 export const HANDLED = 3;
 
-function gh(args) {
-  const r = spawnSync('gh', args, { encoding: 'utf8', timeout: 60000 });
-  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '' };
-}
+const gh = (args) => runGh(args);
 
 const readJSON = (p) => {
   try {
