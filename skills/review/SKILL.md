@@ -1204,16 +1204,21 @@ of them set, nothing changes.
   go out as a COMMENT, `send` prints `gate: APPROVE posted as COMMENT:
   <reason>`, and `work/post.gate.json` records it: a gated check missing or
   pending at the deadline, approved already at the head, a blocking check not
-  success, check runs that could not be read, or a head that moved off the
-  staged one during the wait (re-read over REST once the gate has passed:
-  `head moved during gate wait (<old> -> <new>)`). A COMMENT or REQUEST_CHANGES
-  verdict is never gated.
+  success, or a head that moved off the staged one during the wait (re-read
+  over REST once the gate has passed: `head moved during gate wait (<old> ->
+  <new>)`). A COMMENT or REQUEST_CHANGES verdict is never gated.
+
+  A read that fails (the check runs, or the head after the wait) is not a gate
+  that did not clear: `send` holds the post instead. Nothing goes out, the run
+  stays rendered, `send` exits 1 with `gate: held, nothing posted ...`, and
+  `work/post.gate.json` records `event: held, unreadable: true`. Send again
+  once GitHub answers.
 
   A downgraded review says so in its first paragraph, after the policy
-  `prefix`: `**Posted as a comment, not an approval:** the approval waits on
-  required checks.` (or `**Posted as a comment, not a change request.**` under
-  `request_changes: comment`), so a COMMENT never reads as the approval its
-  body was written as. The note is generic; the reason stays in the run's
+  `prefix`: `**Approval waits on required checks** (posted as a comment).` (or
+  `**Changes requested** (posted as a comment).` under `request_changes:
+  comment`), so a COMMENT never reads as the approval its body was written as,
+  and a change request still reads as one. The note is generic; the reason stays in the run's
   files. Every `gh` call goes through `scripts/gh-run.mjs`, whose 64 MiB
   buffer reads a commit with many check runs whole, and which names a spawn
   error (`ENOBUFS`, `ETIMEDOUT`) rather than reporting `exit null`.

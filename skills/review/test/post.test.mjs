@@ -930,12 +930,19 @@ test('gate: a blocking check not success downgrades; one still pending at the de
   assert.equal(sentEvent(gh), 'COMMENT');
 });
 
-test('gate: a check-runs read failure fails closed to COMMENT, reason recorded', () => {
+test('gate: a check-runs read failure holds the post (nothing posted, run stays rendered), reason recorded', () => {
   const gh = gateGh([], { fail: true });
-  const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
-  assert.equal(r.ok, true, JSON.stringify(r.reasons));
-  assert.equal(sentEvent(gh), 'COMMENT');
-  assert.match(r.gate.reason, /could not read check runs.*HTTP 503/);
+  const run = staged({ policy: GATED() });
+  let recorded = false;
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => { recorded = true; }, gate: clock() });
+  assert.equal(r.ok, false);
+  assert.equal(r.held, true);
+  assert.match(r.reasons.join(), /held.*could not read check runs.*HTTP 503/);
+  assert.equal(gh.calls.filter((c) => c.args.includes('--input')).length, 0, 'nothing posted');
+  assert.equal(recorded, false, 'not recorded as posted');
+  const g = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.gate.json'), 'utf8'));
+  assert.equal(g.event, 'held');
+  assert.equal(g.unreadable, true);
 });
 
 test('gate: a COMMENT or REQUEST_CHANGES is never gated, and the gate never turns one into the other', () => {
@@ -964,10 +971,12 @@ test('gate: the head moving during the wait downgrades to COMMENT, reason record
   assert.ok(!reread[0].args.includes('graphql'));
 });
 
-test('gate: an unreadable head after the wait fails closed to COMMENT; an unmoved head approves', () => {
+test('gate: an unreadable head after the wait holds the post; an unmoved head approves', () => {
   const gh = gateGh([[run_('Example gate')]], { headAfter: () => null });
   const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
-  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.equal(r.ok, false);
+  assert.equal(r.held, true);
+  assert.equal(gh.calls.filter((c) => c.args.includes('--input')).length, 0, 'nothing posted');
   assert.match(r.gate.reason, /could not re-read the head after the gate.*HTTP 502/);
   const still = gateGh([[run_('Example gate')]]);
   sendTo(staged({ policy: GATED() }), HEAD, { runGh: still, record: () => {}, gate: clock() });
@@ -1060,7 +1069,7 @@ test('gate downgrade: the posted body leads, after the prefix, with a line sayin
   sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
   assert.equal(sentEvent(gh), 'COMMENT');
   const body = sentBody(gh);
-  assert.match(body, /^\[bot\] \*\*Posted as a comment, not an approval:\*\* the approval waits on required checks\.\n\n/);
+  assert.match(body, /^\[bot\] \*\*Approval waits on required checks\*\* \(posted as a comment\)\.\n\n/);
   assert.match(body, /TL;DR: fine\./, 'the review itself is kept');
 });
 
@@ -1068,7 +1077,7 @@ test('gate downgrade with a marker: the note leads and the marker is still the l
   const gh = gateGh([[]]);
   sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1\nbot_marker: "<!-- octo-cat-bot v=1 -->"') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
   const body = sentBody(gh);
-  assert.match(body, /^\[bot\] \*\*Posted as a comment, not an approval:\*\*/);
+  assert.match(body, /^\[bot\] \*\*Approval waits on required checks\*\* \(posted as a comment\)/);
   assert.equal(body.trimEnd().split('\n').pop(), '<!-- octo-cat-bot v=1 -->');
 });
 
@@ -1076,7 +1085,7 @@ test('request_changes: comment: the posted body says it is not a change request'
   const run = staged({ policy: RC('comment'), state: { verdict: 'REQUEST_CHANGES' } });
   const gh = fakeGh();
   sendTo(run, HEAD, { runGh: gh, record: () => {} });
-  assert.match(sentBody(gh), /^\[bot\] \*\*Posted as a comment, not a change request\.\*\*\n\n/);
+  assert.match(sentBody(gh), /^\[bot\] \*\*Changes requested\*\* \(posted as a comment\)\.\n\n/);
 });
 
 test('no downgrade: the body is untouched (gate passed, or nothing set)', () => {
@@ -1084,10 +1093,10 @@ test('no downgrade: the body is untouched (gate passed, or nothing set)', () => 
   const runA = staged({ policy: GATED() });
   sendTo(runA, HEAD, { runGh: passed, record: () => {}, gate: clock() });
   assert.equal(sentEvent(passed), 'APPROVE');
-  assert.doesNotMatch(sentBody(passed), /Posted as a comment/);
+  assert.doesNotMatch(sentBody(passed), /\(posted as a comment\)/);
   const plain = fakeGh();
   sendTo(staged(), HEAD, { runGh: plain, record: () => {} });
-  assert.doesNotMatch(sentBody(plain), /Posted as a comment/);
+  assert.doesNotMatch(sentBody(plain), /\(posted as a comment\)/);
 });
 
 test('every gh call in the scripts can read a large response (runGh, or an explicit maxBuffer, or a --jq single value)', () => {

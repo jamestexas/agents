@@ -19,7 +19,9 @@
 //
 // Holding an approval back is never silence and never a block: the answer is
 // {approve: false, reason}, and send posts the same body and findings as a
-// COMMENT, recording the reason. A read that fails holds it back the same way.
+// COMMENT, recording the reason. A read that fails is not a gate that did not
+// clear: it answers {approve: false, unreadable: true}, and send holds the post
+// (nothing goes out, the run stays rendered) instead of downgrading it.
 // Check runs are read over REST only (`commits/{sha}/check-runs`, every page),
 // since the GraphQL budget is the one that runs out.
 import { checkRuns, RestError } from './rest-fallback.mjs';
@@ -79,7 +81,7 @@ export function approvalGate(policy, { runGh, repo, head, now = Date.now, sleep 
       runs = checkRuns(runGh, repo, head);
     } catch (e) {
       if (!(e instanceof RestError)) throw e;
-      return answer({ approve: false, reason: `could not read check runs at ${head}: ${e.message}` });
+      return answer({ approve: false, unreadable: true, reason: `could not read check runs at ${head}: ${e.message}` });
     }
     const look = evaluate(policy, runs, head);
     if (look.final) return answer(look.final);

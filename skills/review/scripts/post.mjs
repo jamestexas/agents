@@ -457,8 +457,8 @@ function defaultCheck(run) {
 const gh = (args, input) => runGh(args, { input });
 
 const DOWNGRADE_NOTE = {
-  APPROVE: '**Posted as a comment, not an approval:** the approval waits on required checks.',
-  REQUEST_CHANGES: '**Posted as a comment, not a change request.**',
+  APPROVE: '**Approval waits on required checks** (posted as a comment).',
+  REQUEST_CHANGES: '**Changes requested** (posted as a comment).',
 };
 
 /** body with note as its first paragraph, after the policy prefix when the body starts with it. */
@@ -611,8 +611,15 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
         if (sha !== payload.head) gate = { ...gate, approve: false, reason: `head moved during gate wait (${payload.head} -> ${sha ?? 'unknown'})` };
       } catch (e) {
         if (!(e instanceof RestError)) throw e;
-        gate = { ...gate, approve: false, reason: `could not re-read the head after the gate: ${e.message}` };
+        gate = { ...gate, approve: false, unreadable: true, reason: `could not re-read the head after the gate: ${e.message}` };
       }
+    }
+    // A read that failed says nothing about the checks: hold the post rather
+    // than downgrade it. Nothing goes out, the run stays rendered, and the next
+    // send tries again.
+    if (gate.unreadable) {
+      try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event: 'held' }, null, 2)}\n`); } catch { /* the result still carries it */ }
+      return { ok: false, held: true, reasons: [`held, not posted: ${gate.reason}`], gate };
     }
     if (!gate.approve) event = 'COMMENT';
     try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event }, null, 2)}\n`); } catch { /* the result still carries it */ }
@@ -673,7 +680,8 @@ function main(argv) {
   }
   const r = verb === 'stage' ? stage(run) : send(run, head);
   if (!r.ok) {
-    if (r.gate) console.error(`gate: ${r.gate.approve ? 'passed' : `APPROVE would post as COMMENT: ${r.gate.reason}`}`);
+    if (r.held) console.error(`gate: held, nothing posted; the run stays rendered, send again later: ${r.gate.reason}`);
+    else if (r.gate) console.error(`gate: ${r.gate.approve ? 'passed' : `APPROVE would post as COMMENT: ${r.gate.reason}`}`);
     for (const why of r.reasons) console.error(`refused: ${why}`);
     return 1;
   }
