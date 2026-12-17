@@ -319,11 +319,6 @@ export function followupOf(pr, me, since) {
 function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
   const author = pr.author?.login ?? null;
   const reviews = pr.reviews?.nodes ?? [];
-  // Another person's (not a bot's, not yours, not the author's) approval or
-  // changes-requested at this head: the first one GitHub lists.
-  const by = reviews.find(
-    (r) => r.commit?.oid === pr.headRefOid && ["APPROVED", "CHANGES_REQUESTED"].includes(r.state) && !isBot(r.author) && r.author?.login !== me && r.author?.login !== author,
-  );
   // Still waiting on you: a pending request to you, or to a team you named.
   const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
   const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
@@ -336,6 +331,11 @@ function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
     decided.set(r.author.login, r);
   }
   const standing = [...decided.values()];
+  // The review a hold names: another person's standing decision at this head
+  // (not a bot's, not yours, not the author's), a block before an approval.
+  // From `standing`, not the first review GitHub lists, so a later
+  // changes-requested or a dismissal is what the hold says.
+  const by = standing.find((r) => r.state === "CHANGES_REQUESTED") ?? standing.find((r) => r.state === "APPROVED");
   return {
     isDraft: Boolean(pr.isDraft),
     own: author === me,
