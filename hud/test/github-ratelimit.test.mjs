@@ -208,3 +208,31 @@ test("the loop tells its discover command where the wait file is", async (t) => 
   const p = await tick(root, "example", { dryRun: true, now: new Date(NOW) });
   assert.deepEqual(p.skipped.concat(p.dispatch.map((d) => d.item)).map((x) => x.id), [path.join(root, "loops", "example", "discover-wait.json")]);
 });
+
+// ------------------------------------------------- where the budget is read
+
+test("graphqlQuota asks GraphQL's own rateLimit, not /rate_limit, which can report points GraphQL no longer has", async () => {
+  const { graphqlQuota, RATE_LIMIT_QUERY } = await import("../loops/github-prs.mjs");
+  let asked = null;
+  const q = await graphqlQuota(async (args) => {
+    asked = args;
+    return JSON.stringify({ limit: 5000, remaining: 0, resetAt: "2026-01-01T12:27:38Z" });
+  });
+  assert.deepEqual(asked.slice(0, 2), ["api", "graphql"]);
+  assert.ok(asked.includes(`query=${RATE_LIMIT_QUERY}`));
+  assert.ok(!asked.includes("rate_limit"));
+  assert.deepEqual(q, { remaining: 0, limit: 5000, reset: Date.parse("2026-01-01T12:27:38Z") / 1000 });
+});
+
+test("quotaFromRateLimit: anything but a rateLimit answer is no answer", async () => {
+  const { quotaFromRateLimit } = await import("../loops/github-prs.mjs");
+  assert.equal(quotaFromRateLimit(null), null);
+  assert.equal(quotaFromRateLimit({ limit: 5000 }), null);
+  assert.deepEqual(quotaFromRateLimit({ remaining: 12 }), { remaining: 12, limit: null, reset: null });
+});
+
+test("an exhausted GraphQL budget is the primary limit, waited out to GraphQL's reset", async (t) => {
+  const { checkQuota } = await import("../loops/github-prs.mjs");
+  const reset = Math.floor(Date.parse("2026-01-01T12:27:38Z") / 1000);
+  await assert.rejects(checkQuota(500, async () => ({ remaining: 0, limit: 5000, reset })), /0 of 5000 left until 12:27 UTC/);
+});
