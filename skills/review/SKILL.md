@@ -1160,15 +1160,67 @@ COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
 `discuss_only`, `own`, `failed_checks`, `render`,
-`settles_overrides_changes_requested`; see the header of `scripts/post.mjs`).
+`settles_overrides_changes_requested`, `bot_marker`, and the `approve_gate_*`
+keys below; see the header of `scripts/post.mjs`).
 `send` applies the changes-requested opt-in as the policy says at send time,
 so turning it off refuses a payload staged while it was on.
+
+Two optional keys make posts recognisable and approvals patient. Every value
+comes from the policy; with none of them set, nothing changes.
+
+- `bot_marker`: a string, often an HTML comment, that becomes the last line
+  of every body the skill posts: the review body, each inline comment, a
+  follow-up, and any `--engage` reply piped through `post.mjs mark`. It is
+  added once: a body that already ends with it is left alone, so staging and
+  then sending never doubles it, and `send` marks a payload staged before the
+  key was set.
+- The approval gate, so an approval never lands before the checks that should
+  precede it have posted. `send` runs it just before posting an APPROVE,
+  against the head it has just re-read, reading check runs over REST only
+  (`commits/{sha}/check-runs`, every page):
+  - `approve_gate_check`: a check-run name, or a list of names or globs. Wait
+    until a matching run exists on the head and has completed.
+  - `approve_gate_wait_min`: how long to wait, in minutes (default 10; only
+    read when a gate key is set).
+  - `approve_gate_skip_title`: a template that may hold `{head}`. A gated run
+    whose `output.title` equals it filled in means the approval exists
+    already.
+  - `approve_gate_block_checks`: names or globs. A matching run that completed
+    with any conclusion but success, or is still pending at the deadline,
+    holds the approval back.
+
+  Globs: `*` stays within one `/` segment, a `**` segment matches zero or
+  more segments, anything else is literal, so a bare name is exact. Held back
+  never means silence and never REQUEST_CHANGES: the same body and findings
+  go out as a COMMENT, `send` prints `gate: APPROVE posted as COMMENT:
+  <reason>`, and `work/post.gate.json` records it: a gated check missing or
+  pending at the deadline, approved already at the head, a blocking check not
+  success, or check runs that could not be read. A COMMENT or REQUEST_CHANGES
+  verdict is never gated.
+
+```yaml
+---
+prefix: "[bot] "
+bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
+approve_gate_check: [Example gate]
+approve_gate_wait_min: 10
+approve_gate_skip_title: "Approved at {head}"
+approve_gate_block_checks: ["security/*", "ci/**/e2e"]
+---
+```
+
+With that policy, approving `o/r#123` waits up to ten minutes for a completed
+"Example gate" run on the head, posts a COMMENT instead if that run's title
+reads `Approved at <head>`, and posts a COMMENT if any `security/...` or
+`ci/.../e2e` run failed or is still running.
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one
 per finding of the last run, through `{{THREADS}}` in the questions prompt
 (so the ledger, not this conversation, carries them); Post writes replies
-with `gh api`, never a new review.
+with `gh api`, never a new review, and pipes each reply body through
+`node $SKILL/scripts/post.mjs mark` first so it carries the policy's
+`bot_marker` (unchanged when none is set).
 
 **Re-review:** see the Re-review section. Prior findings are settled
 against `since-last-review.out` and the code at the head, not against

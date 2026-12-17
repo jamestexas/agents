@@ -6,7 +6,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { diffLines, parsePolicy, rollupChecks, send, stage } from '../scripts/post.mjs';
+import { spawnSync } from 'node:child_process';
+import { diffLines, parsePolicy, rollupChecks, send, stage, withMarker } from '../scripts/post.mjs';
+import { matchName } from '../scripts/approve-gate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HEAD = 'abc123';
@@ -53,8 +55,8 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] });
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: true\n---\n').settles_overrides_changes_requested, true);
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: yes\n---\n').settles_overrides_changes_requested, false, 'only true opts in');
   assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
@@ -681,4 +683,262 @@ test('stage: a recheck context read over REST refuses an APPROVE over another pe
   const own = thread({ state: 'unknown', resolved: null, outdated: null }, { author: 'someone' });
   const { run, root } = runDir({ recheck: { source: 'rest', threads: { status: 'ok', resolution: 'unknown', items: [own] } } });
   assert.equal(stage(run, { root, runCheck: ok }).ok, true);
+});
+
+// ---- bot_marker: the policy's marker is the last line of every body posted
+
+const MARKER = '<!-- example-bot: bot=octo-cat v=1 -->';
+const MARKED = POLICY.replace('own: stage', `own: stage\nbot_marker: "${MARKER}"`);
+const endsOnce = (s) => String(s).endsWith(MARKER) && String(s).split(MARKER).length === 2;
+
+function stagedFollowup(policy = MARKED) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-post-fu-'));
+  const run = path.join(base, 'run');
+  fs.mkdirSync(path.join(run, 'work'), { recursive: true });
+  fs.mkdirSync(path.join(run, 'evidence'), { recursive: true });
+  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'COMMENT', mode: 'followup', viewer: 'me', posted: null, since: '2000-01-01T00:00:00Z' }));
+  fs.writeFileSync(path.join(run, 'evidence', 'followup.json'), JSON.stringify({ same_head: true, author: 'someone', viewer: 'me', since: '2000-01-01T00:00:00Z' }));
+  fs.writeFileSync(path.join(run, 'work', 'post.md'), 'Thanks, that settles it.');
+  const root = path.join(base, 'hud');
+  fs.mkdirSync(root);
+  fs.writeFileSync(path.join(root, 'review-policy.md'), policy);
+  const r = stage(run, { root, runCheck: ok });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(r.payload));
+  rootOf.set(run, root);
+  return { run, payload: r.payload };
+}
+
+/** Every body in every write gh was asked to make. */
+const postedBodies = (gh) => gh.calls.filter((c) => c.args.includes('--input')).flatMap((c) => {
+  const p = JSON.parse(c.input);
+  return [p.body, ...(p.comments ?? []).map((x) => x.body)];
+});
+
+test('withMarker: appended once as the last line; unset is the identity', () => {
+  assert.equal(withMarker('', 'body\n'), 'body\n');
+  assert.equal(withMarker(undefined, 'body'), 'body');
+  assert.equal(withMarker(MARKER, 'body\n\n'), `body\n\n${MARKER}`);
+  assert.equal(withMarker(MARKER, withMarker(MARKER, 'body')), `body\n\n${MARKER}`, 'idempotent');
+  assert.equal(withMarker(MARKER, `body\n\n${MARKER}\n`), `body\n\n${MARKER}\n`, 'already ends with it: left as is');
+});
+
+test('parsePolicy: bot_marker is read verbatim, comment-looking text and all', () => {
+  assert.equal(parsePolicy(MARKED).bot_marker, MARKER);
+  assert.equal(parsePolicy(`---\nbot_marker: ${MARKER}\n---\n`).bot_marker, MARKER, 'unquoted too');
+  assert.equal(parsePolicy(POLICY).bot_marker, '');
+});
+
+test('bot_marker: stage then send ends every posted body with the marker exactly once (review, inline comments)', () => {
+  const run = staged({ policy: MARKED, findings: [finding(), finding({ title: 'off the diff', file_line: 'svc/a.go:40' })] });
+  const gh = fakeGh();
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const bodies = postedBodies(gh);
+  assert.equal(bodies.length, 2);
+  for (const b of bodies) assert.ok(endsOnce(b), `marker once at the end of ${JSON.stringify(b)}`);
+  assert.match(bodies[0], /^\[bot\] TL;DR/, 'the prefix still leads');
+});
+
+test('bot_marker: a follow-up comment ends with the marker once', () => {
+  const { run } = stagedFollowup();
+  const gh = fakeGh({ post: { html_url: 'https://example.test/r/2', state: 'COMMENTED' } });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const bodies = postedBodies(gh);
+  assert.equal(bodies.length, 1);
+  assert.ok(endsOnce(bodies[0]));
+});
+
+test('bot_marker: the REST fallback path posts the marker too', () => {
+  const run = staged({ policy: MARKED, state: { verdict: 'COMMENT' }, findings: [finding()] });
+  const gh = limitedGh();
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  const bodies = postedBodies(gh);
+  assert.equal(bodies.length, 2);
+  for (const b of bodies) assert.ok(endsOnce(b));
+});
+
+test('bot_marker: send marks a payload staged before the marker was set (send goes through the helper)', () => {
+  const run = staged({ findings: [finding()] });
+  fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), MARKED);
+  const gh = fakeGh();
+  assert.equal(sendTo(run, HEAD, { runGh: gh, record: () => {} }).ok, true);
+  for (const b of postedBodies(gh)) assert.ok(endsOnce(b));
+});
+
+test('bot_marker unset: the posted review is byte for byte what it was', () => {
+  const run = staged({ findings: [finding()] });
+  const payload = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.payload.json'), 'utf8'));
+  const gh = fakeGh();
+  sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  const sent = gh.calls.find((c) => c.args.includes('--input'));
+  assert.equal(sent.input, JSON.stringify({ commit_id: HEAD, event: payload.event, body: payload.body, comments: payload.comments }));
+});
+
+test('bot_marker: post.mjs mark appends the marker to a reply body posted outside stage/send (prefix untouched)', () => {
+  const { root } = runDir({ policy: MARKED });
+  const r = spawnSync('node', [path.join(here, '..', 'scripts', 'post.mjs'), 'mark'], { input: 'reply text\n', encoding: 'utf8', env: { ...process.env, HUD_ROOT: root } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, `reply text\n\n${MARKER}\n`);
+  const plain = runDir();
+  const u = spawnSync('node', [path.join(here, '..', 'scripts', 'post.mjs'), 'mark'], { input: 'reply text\n', encoding: 'utf8', env: { ...process.env, HUD_ROOT: plain.root } });
+  assert.equal(u.stdout, 'reply text\n', 'no marker: the text unchanged');
+});
+
+test('every GitHub write in the skill\'s scripts is post.mjs send\'s one call', () => {
+  // A new post path that does not go through outgoing() would show up here.
+  const dir = path.join(here, '..', 'scripts');
+  const writes = [];
+  for (const f of fs.readdirSync(dir)) {
+    const text = fs.readFileSync(path.join(dir, f), 'utf8');
+    text.split('\n').forEach((l, i) => {
+      if (/^\s*\/\//.test(l)) return;
+      if (/'--input'|'--method'|'-X'|'POST'|'PATCH'|gh (pr|issue) comment|gh pr review/.test(l)) writes.push(`${f}:${i + 1}`);
+    });
+  }
+  assert.equal(writes.length, 1, writes.join(', '));
+  assert.match(writes[0], /^post\.mjs:/);
+  const src = fs.readFileSync(path.join(dir, 'post.mjs'), 'utf8');
+  const line = src.split('\n')[Number(writes[0].split(':')[1]) - 1];
+  assert.match(line, /outgoing\(/, 'the write sends what outgoing() built');
+});
+
+// ---- approval gate: never approve before the required checks have posted
+
+const GATED = (extra = '') => POLICY.replace('own: stage', `own: stage\napprove_gate_check: Example gate${extra}`);
+const run_ = (name, over = {}) => ({ name, status: 'completed', conclusion: 'success', output: { title: null }, ...over });
+/** gh that answers pr view/graphql like fakeGh, and check-runs from a sequence of polls. */
+const gateGh = (polls, { fail = false, over = {} } = {}) => {
+  const base = fakeGh(over);
+  let i = 0;
+  const fn = (args, input) => {
+    const p = args.find((a) => typeof a === 'string' && a.includes('/check-runs'));
+    if (p) {
+      base.calls.push({ args, input });
+      if (fail) return { status: 1, stdout: '', stderr: 'HTTP 503: unavailable' };
+      const runs = polls[Math.min(i, polls.length - 1)];
+      i += 1;
+      return { status: 0, stdout: JSON.stringify([{ total_count: runs.length, check_runs: runs }]), stderr: '' };
+    }
+    return base(args, input);
+  };
+  fn.calls = base.calls;
+  return fn;
+};
+const clock = () => { let t = 0; return { now: () => t, sleep: (ms) => { t += ms; }, get t() { return t; } }; };
+const sentEvent = (gh) => JSON.parse(gh.calls.find((c) => c.args.includes('--input')).input).event;
+
+test('matchName: * stays in a segment, ** spans segments, a bare name is exact', () => {
+  assert.equal(matchName('Example gate', 'Example gate'), true);
+  assert.equal(matchName('Example gate', 'Example gate 2'), false);
+  assert.equal(matchName('ci/*', 'ci/build'), true);
+  assert.equal(matchName('ci/*', 'ci/build/linux'), false);
+  assert.equal(matchName('ci/**', 'ci/build/linux'), true);
+  assert.equal(matchName('ci/**/test', 'ci/test'), true);
+  assert.equal(matchName('ci/**/test', 'ci/a/b/test'), true);
+  assert.equal(matchName('**', 'a/b'), true);
+  assert.equal(matchName('build (*)', 'build (linux)'), true, 'parens and spaces are literal');
+  assert.equal(matchName('e2e-[x]', 'e2e-x'), false, 'brackets are literal');
+});
+
+test('parsePolicy: gate keys; none set is inert', () => {
+  const p = parsePolicy('---\napprove_gate_check: [Example gate, "ci/**"]\napprove_gate_wait_min: 3\napprove_gate_skip_title: "Approved at {head}"\napprove_gate_block_checks: [lint, "security/*"]\n---\n');
+  assert.deepEqual(p.approve_gate_check, ['Example gate', 'ci/**']);
+  assert.equal(p.approve_gate_wait_min, 3);
+  assert.equal(p.approve_gate_skip_title, 'Approved at {head}');
+  assert.deepEqual(p.approve_gate_block_checks, ['lint', 'security/*']);
+  assert.deepEqual(parsePolicy(GATED()).approve_gate_check, ['Example gate'], 'a bare value is one name');
+  const none = parsePolicy(POLICY);
+  assert.deepEqual([none.approve_gate_check, none.approve_gate_block_checks, none.approve_gate_skip_title, none.approve_gate_wait_min], [[], [], '', 10]);
+  assert.equal(parsePolicy('---\napprove_gate_wait_min: soon\n---\n').approve_gate_wait_min, 10);
+});
+
+test('gate unset: an APPROVE posts with no check-runs read', () => {
+  const gh = gateGh([[]]);
+  const r = sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(r.gate, undefined);
+  assert.equal(gh.calls.filter((c) => c.args.some((a) => String(a).includes('check-runs'))).length, 0);
+  assert.equal(sentEvent(gh), 'APPROVE');
+});
+
+test('gate: waits for the gated check to appear and complete, then approves (no real sleep)', () => {
+  const c = clock();
+  const gh = gateGh([[], [run_('Example gate', { status: 'in_progress', conclusion: null })], [run_('Example gate')]]);
+  const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: { now: c.now, sleep: c.sleep, intervalMs: 1000 } });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(sentEvent(gh), 'APPROVE');
+  assert.equal(r.gate.approve, true);
+  assert.equal(c.t, 2000);
+  const read = gh.calls.find((x) => x.args.some((a) => String(a).includes('check-runs')));
+  assert.ok(read.args.includes('--paginate'), 'paginated');
+  assert.ok(read.args.some((a) => String(a).startsWith(`repos/owner/repo/commits/${HEAD}/check-runs`)), 'REST, at the live head');
+  assert.ok(!read.args.includes('graphql'));
+});
+
+test('gate: missing or pending at the deadline downgrades to COMMENT, body kept, reason recorded', () => {
+  for (const [polls, why] of [[[[]], /Example gate.*missing/], [[[run_('Example gate', { status: 'queued', conclusion: null })]], /Example gate.*pending/]]) {
+    const c = clock();
+    const gh = gateGh(polls);
+    const run = staged({ policy: GATED('\napprove_gate_wait_min: 2'), findings: [finding()] });
+    const r = sendTo(run, HEAD, { runGh: gh, record: () => {}, gate: { now: c.now, sleep: c.sleep, intervalMs: 30_000 } });
+    assert.equal(r.ok, true, JSON.stringify(r.reasons));
+    const sent = JSON.parse(gh.calls.find((x) => x.args.includes('--input')).input);
+    assert.equal(sent.event, 'COMMENT');
+    assert.match(sent.body, /TL;DR: fine\./);
+    assert.equal(sent.comments.length, 1, 'findings kept');
+    assert.equal(r.gate.approve, false);
+    assert.match(r.gate.reason, why);
+    assert.equal(c.t, 120_000, 'waited the policy\'s minutes and no longer');
+    assert.match(fs.readFileSync(path.join(run, 'work', 'post.gate.json'), 'utf8'), why);
+  }
+});
+
+test('gate: the skip title filled with the head means approved already: COMMENT', () => {
+  const gh = gateGh([[run_('Example gate', { output: { title: `Approved at ${HEAD}` } })]]);
+  const r = sendTo(staged({ policy: GATED('\napprove_gate_skip_title: "Approved at {head}"') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.match(r.gate.reason, /already approved at/);
+  const other = gateGh([[run_('Example gate', { output: { title: 'Approved at 0ld' } })]]);
+  sendTo(staged({ policy: GATED('\napprove_gate_skip_title: "Approved at {head}"') }), HEAD, { runGh: other, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(other), 'APPROVE', 'a title for another head does not count');
+});
+
+test('gate: a blocking check not success downgrades; one still pending at the deadline does too; success approves', () => {
+  const policy = GATED('\napprove_gate_block_checks: ["security/*"]\napprove_gate_wait_min: 1');
+  const cases = [
+    [[run_('Example gate'), run_('security/scan', { conclusion: 'failure' })], 'COMMENT', /security\/scan.*failure/],
+    [[run_('Example gate'), run_('security/scan', { status: 'in_progress', conclusion: null })], 'COMMENT', /security\/scan.*pending/],
+    [[run_('Example gate'), run_('security/scan'), run_('security/deep/x', { conclusion: 'failure' })], 'APPROVE', null],
+  ];
+  for (const [runs, event, why] of cases) {
+    const gh = gateGh([runs]);
+    const r = sendTo(staged({ policy }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+    assert.equal(sentEvent(gh), event, JSON.stringify(runs));
+    if (why) assert.match(r.gate.reason, why);
+  }
+  // block checks alone gate too
+  const gh = gateGh([[run_('lint', { conclusion: 'cancelled' })]]);
+  sendTo(staged({ policy: POLICY.replace('own: stage', 'own: stage\napprove_gate_block_checks: [lint]') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(gh), 'COMMENT');
+});
+
+test('gate: a check-runs read failure fails closed to COMMENT, reason recorded', () => {
+  const gh = gateGh([], { fail: true });
+  const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.match(r.gate.reason, /could not read check runs.*HTTP 503/);
+});
+
+test('gate: a COMMENT or REQUEST_CHANGES is never gated, and the gate never turns one into the other', () => {
+  for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
+    const gh = gateGh([[]]);
+    const r = sendTo(staged({ policy: GATED(), state: { verdict } }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+    assert.equal(r.ok, true, JSON.stringify(r.reasons));
+    assert.equal(sentEvent(gh), verdict);
+    assert.equal(gh.calls.filter((c) => c.args.some((a) => String(a).includes('check-runs'))).length, 0);
+  }
 });

@@ -96,7 +96,34 @@
 //                                # it settles their open threads only, and the
 //                                # approval is refused until they re-review or
 //                                # their review is dismissed
+//   bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
+//                                # optional: the last line of every posted
+//                                # body (review, inline comments, follow-ups,
+//                                # and replies piped through `post.mjs mark`),
+//                                # added once; unset, bodies are unchanged
+//   approve_gate_check: [Example gate]
+//                                # optional: names or globs; an APPROVE waits
+//                                # until a matching check run on the head has
+//                                # completed (approve-gate.mjs)
+//   approve_gate_wait_min: 10    # how long send waits for them (minutes)
+//   approve_gate_skip_title: "Approved at {head}"
+//                                # a gated run with this output.title (with
+//                                # {head} filled in) means approved already
+//   approve_gate_block_checks: ["security/*"]
+//                                # a matching run that is not success, or
+//                                # still pending at the deadline, holds the
+//                                # approval back
 //   ---
+//
+// The approval gate never refuses and never blocks: when it holds an APPROVE
+// back (a gated check missing or pending at the deadline, approved already at
+// the head, a blocking check not success, or check runs unreadable), send
+// posts the same body and findings as a COMMENT, prints `gate: ...` and writes
+// the reason to work/post.gate.json. Globs: `*` stays within a `/` segment,
+// `**` spans segments, a bare name is exact. Check runs are read over REST.
+//
+// Every body leaves through outgoing(): stage builds the payload with it and
+// send builds the request with it, so the marker is never skipped or doubled.
 //
 // render, when set, is a shell command stage runs with the payload as JSON
 // on stdin ({run, repo, pr, head, author, event, body, comments,
@@ -118,6 +145,7 @@ import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
 import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, settleLines, standingObjections, THREADS_QUERY } from './objections.mjs';
+import { approvalGate, gateConfigured } from './approve-gate.mjs';
 import { livePr as restLivePr, liveThreads as restLiveThreads, readPull, RestError } from './rest-fallback.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
@@ -127,14 +155,20 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [] };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
+    // bot_marker is taken whole: an HTML-comment marker holds no YAML comment.
+    const bm = line.match(/^bot_marker:\s*(.*?)\s*$/);
+    if (bm) { policy.bot_marker = bm[1].replace(/^(["'])(.*)\1$/, '$2'); continue; }
     const m = line.match(/^(\w+):\s*(.*?)\s*(#.*)?$/);
     if (!m) continue;
     const [, key, raw] = m;
     const unquote = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
+    // A [list] of names, quoted or not; a bare value is one name (a check
+    // name may hold a comma only inside quotes).
+    const names = (v) => (/^\[.*\]$/.test(v.trim()) ? (v.trim().slice(1, -1).match(/"[^"]*"|'[^']*'|[^,]+/g) ?? []) : [v]).map(unquote).filter(Boolean);
     if (key === 'discuss_only') policy.discuss_only = raw.replace(/^\[|\]$/g, '').split(',').map(unquote).filter(Boolean);
     else if (key === 'prefix') policy.prefix = unquote(raw);
     else if (key === 'own') policy.own = unquote(raw);
@@ -142,6 +176,13 @@ export function parsePolicy(text) {
     else if (key === 'render') policy.render = unquote(raw) || null;
     // Only a literal true opts in: anything else keeps the guard.
     else if (key === 'settles_overrides_changes_requested') policy.settles_overrides_changes_requested = unquote(raw).toLowerCase() === 'true';
+    else if (key === 'approve_gate_check') policy.approve_gate_check = names(raw);
+    else if (key === 'approve_gate_block_checks') policy.approve_gate_block_checks = names(raw);
+    else if (key === 'approve_gate_skip_title') policy.approve_gate_skip_title = unquote(raw);
+    else if (key === 'approve_gate_wait_min') {
+      const n = Number(unquote(raw));
+      if (unquote(raw) !== '' && Number.isFinite(n) && n >= 0) policy.approve_gate_wait_min = n;
+    }
   }
   if (!FAILED_CHECKS.includes(policy.failed_checks)) policy.failed_checks = 'cap';
   return policy;
@@ -171,6 +212,31 @@ export function diffLines(patch) {
 
 const FAILED_CHECKS = ['cap', 'cap_if_automerge'];
 const withPrefix = (prefix, s) => (prefix && !s.startsWith(prefix) ? `${prefix}${s}` : s);
+
+/**
+ * The policy's bot_marker as the last line of s, exactly once: a body that
+ * already ends with it is left as it is, so staging and then sending never
+ * doubles it. No marker, s unchanged.
+ */
+export function withMarker(marker, s) {
+  if (!marker) return s;
+  const body = String(s ?? '');
+  if (body.trimEnd().endsWith(marker)) return body;
+  return body.trim() ? `${body.trimEnd()}\n\n${marker}` : marker;
+}
+
+/**
+ * Every body that leaves the skill passes through here: a review's body and
+ * each of its inline comments, marked as the policy says. stage builds the
+ * payload with it and send builds the request it posts with it, so a payload
+ * staged before the marker was set is marked at send. No marker, the review
+ * object itself comes back, byte for byte.
+ */
+export function outgoing(policy, review) {
+  const marker = policy?.bot_marker ?? '';
+  if (!marker) return review;
+  return { ...review, body: withMarker(marker, review.body), ...(Array.isArray(review.comments) ? { comments: review.comments.map((c) => ({ ...c, body: withMarker(marker, c.body) })) } : {}) };
+}
 const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUEST_CHANGES' };
 
 /**
@@ -286,7 +352,7 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       render = { command: policy.render, status: `fell back to the plain body: ${r.timedOut ? 'timed out' : r.status !== 0 ? `exit ${r.status}` : 'empty output'}` };
     }
   }
-  const fullBody = withPrefix(policy.prefix, finalBody);
+  const out = outgoing(policy, { body: withPrefix(policy.prefix, finalBody), comments });
   return {
     ok: true,
     payload: {
@@ -302,7 +368,7 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       since: fresh.since ?? null,
       staged_at: new Date().toISOString(),
       viewer: s.viewer ?? null,
-      body: fullBody, comments,
+      body: out.body, comments: out.comments,
     },
   };
 }
@@ -348,7 +414,7 @@ function stageFollowup(run, s, { root, runCheck }) {
       since: s.since ?? doc.since ?? null,
       staged_at: new Date().toISOString(),
       viewer,
-      body: withPrefix(policy.prefix, body), comments: [],
+      ...outgoing(policy, { body: withPrefix(policy.prefix, body), comments: [] }),
     },
   };
 }
@@ -401,7 +467,7 @@ export function rollupChecks(rollup) {
 }
 
 /** Posts a staged payload if the live PR is still open at head. */
-export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record } = {}) {
+export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record, gate: gateOpts = {} } = {}) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
@@ -502,12 +568,23 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     }
   }
   if (reasons.length) return { ok: false, reasons };
-  const review = { commit_id: payload.head, event: payload.event, body: payload.body, comments: payload.comments };
-  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(review));
+  // The approval gate (approve-gate.mjs), last, so nothing refused above is
+  // waited on: an APPROVE waits for the policy's checks at the live head (the
+  // one just read, which is the staged head) and, if they do not settle it,
+  // goes out as a COMMENT with the same body and findings, the reason
+  // recorded. Never a refusal, never REQUEST_CHANGES.
+  let event = payload.event;
+  let gate;
+  if (event === 'APPROVE' && gateConfigured(policy)) {
+    gate = approvalGate(policy, { runGh, repo: payload.repo, head: now.headRefOid, ...gateOpts });
+    if (!gate.approve) event = 'COMMENT';
+    try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event }, null, 2)}\n`); } catch { /* the result still carries it */ }
+  }
+  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body: payload.body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
-  if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`] };
+  if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...(gate ? { gate } : {}) };
   record(run, out.html_url, out.state);
-  return { ok: true, url: out.html_url, state: out.state };
+  return { ok: true, url: out.html_url, state: out.state, ...(gate ? { gate } : {}) };
 }
 
 const readJSONText = (t) => { try { return JSON.parse(t); } catch { return undefined; } };
@@ -528,13 +605,23 @@ function defaultRecord(run, url, state) {
 }
 
 function main(argv) {
+  if (argv[0] === 'mark') {
+    // A body posted outside stage/send (an --engage reply through `gh api`):
+    // stdin in, the same text with the policy's bot_marker out.
+    const text = fs.readFileSync(0, 'utf8');
+    const policy = parsePolicy(readText(path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md')));
+    const marked = outgoing(policy, { body: text }).body;
+    process.stdout.write(marked === text ? text : `${marked}\n`);
+    return 0;
+  }
   const [run, verb, head] = argv;
   if (!run || !['stage', 'send'].includes(verb)) {
-    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head>');
+    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> | post.mjs mark < body');
     return 2;
   }
   const r = verb === 'stage' ? stage(run) : send(run, head);
   if (!r.ok) {
+    if (r.gate) console.error(`gate: ${r.gate.approve ? 'passed' : `APPROVE would post as COMMENT: ${r.gate.reason}`}`);
     for (const why of r.reasons) console.error(`refused: ${why}`);
     return 1;
   }
@@ -543,12 +630,15 @@ function main(argv) {
     const p = r.payload;
     const over = p.approved_over_failing ? ` (failing checks, auto-merge off: ${p.approved_over_failing.join(', ')})` : '';
     if (p.render) console.log(`render: ${p.render.status}${p.render.restored ? ` (${p.render.restored} dropped item(s) added back)` : ''}`);
+    const policy = parsePolicy(readText(path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md')));
+    if (p.event === 'APPROVE' && gateConfigured(policy)) console.log(`gate: send waits up to ${policy.approve_gate_wait_min} min for ${[...policy.approve_gate_check, ...policy.approve_gate_block_checks].join(', ')} at the head, and posts a COMMENT if they do not clear it`);
     console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}${over}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);
     console.log('---');
     console.log(p.body);
     for (const c of p.comments) console.log(`--- ${c.path}:${c.start_line ? `${c.start_line}-` : ''}${c.line}\n${c.body}`);
     return 0;
   }
+  if (r.gate) console.log(r.gate.approve ? `gate: passed at ${r.gate.head}` : `gate: APPROVE posted as COMMENT: ${r.gate.reason}`);
   console.log(`posted ${r.state}: ${r.url}`);
   return 0;
 }
