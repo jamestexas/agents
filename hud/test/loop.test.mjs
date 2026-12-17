@@ -855,12 +855,34 @@ test("--group tags each item with the named teams its author is in", async () =>
     await (await import("../loops/github-prs.mjs")).main(["--query", "q", "--group", "Org/Owners"], {
       search: async () => ({ viewer: { login: "me" }, search: { nodes: [pr(), pr({ number: 10, url: "https://github.com/o/r/pull/10", author: { login: "sam" } })] } }),
       members: async (g) => (g === "org/owners" ? ["pat"] : []),
+      quota: async () => null,
     });
   } finally {
     process.stdout.write = write;
   }
   const items = JSON.parse(out.join(""));
   assert.deepEqual(items.map((i) => [i.id, i.groups]), [["o/r#9", ["org/owners"]], ["o/r#10", []]]);
+});
+
+test("a pass that would start below the GraphQL reserve fails before any search, naming the reset; 0 turns the check off, and an unknown budget does not stop it", async () => {
+  const prs = await import("../loops/github-prs.mjs");
+  let searched = 0;
+  const deps = (q) => ({ search: async () => (searched++, { viewer: { login: "me" }, search: { nodes: [] } }), members: async () => [], quota: async () => q });
+  const low = { remaining: 120, limit: 5000, reset: Date.parse("2026-06-01T13:00:00Z") / 1000 };
+  await assert.rejects(prs.main(["--query", "q"], deps(low)), /GraphQL budget low: 120 of 5000 left until 13:00 UTC.*--graphql-reserve 500/);
+  assert.equal(searched, 0, "nothing spent");
+  const out = [];
+  const write = process.stdout.write;
+  process.stdout.write = (x) => out.push(x);
+  try {
+    await prs.main(["--query", "q", "--graphql-reserve", "100"], deps(low));
+    await prs.main(["--query", "q", "--graphql-reserve", "0"], deps({ remaining: 0, limit: 5000 }));
+    await prs.main(["--query", "q"], { ...deps(null), quota: async () => { throw new Error("offline"); } });
+  } finally {
+    process.stdout.write = write;
+  }
+  assert.equal(searched, 3);
+  assert.throws(() => prs.parseArgs(["--query", "q", "--graphql-reserve", "-1"]), /whole number/);
 });
 
 test("a search reads every page, not just the first 50, up to a ceiling", async () => {
