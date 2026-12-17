@@ -815,14 +815,22 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
     login (`github`, or `gh api user` when unset) or one of `teams` (matched
     with or without the org), or when you have reviewed it before, since a
     review clears the request. A shared channel carries other teams' PRs
-    too; those are left alone, and so is a PR that can't be read. A direct
+    too; those are left alone, and so is one that is merged, closed or not
+    found (a 404). A read that gets no answer (a rate limit, a timeout, any
+    other error) settles nothing: the act changes nothing, leaves no done
+    mark and exits non-zero, so the ask stays in the backlog and the loop
+    retries it after its backoff, as a failed attempt; after
+    `caps.attempts` of them it is deadlettered, which `notify.outcomes`
+    can announce. A direct
     message to you (an IM channel) is exempt: asking you is the request.
     When nothing in a post is yours there is no queue, no 👀 and no thread,
     and the done mark lists each skipped PR with its reason. A reply
     carrying a link, or a second post of the same PR, is not a request.
   - `reply`: someone else's reply in a watched thread. A fix or a re-request
     queues each open PR again; a question or pushback reaches the operator
-    through `notify`; a thanks, or every PR merged or closed, ends the watch.
+    through `notify`; a thanks, or every PR merged, closed or not found, ends
+    the watch. A PR whose state cannot be read leaves the reply pending, as
+    for a request.
   - `command`: the operator's own line starting with one of the command
     prefixes, in the command channel. It goes to `notify` verbatim, for a
     session to act on.

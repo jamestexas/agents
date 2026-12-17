@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, advanceCursors, detectorArgv, discover, HISTORY_PAGES, historyHits, parseChannelRead, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
+import { act, advanceCursors, detectorArgv, discover, HISTORY_PAGES, historyHits, parseChannelRead, parseHits, prInfoFrom, prStateFrom, refsIn, toItems } from "../loops/slack-watch.mjs";
 import { validateDef } from "../loop.mjs";
 
 const CONFIG = {
@@ -328,15 +328,87 @@ test("act on a request: a direct message to you is exempt, since asking you dire
   assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l[4]), ["o/r#12"]);
 });
 
-test("act on a request: a PR that can't be read is not queued, and the done mark says so", async (t) => {
+test("act on a request: a read that fails leaves the ask pending, with nothing done, for a later tick to retry", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const mark = path.join(r, "watch", "w", "done", "C_ONE-200.0.json");
+  // A rate-limited or failed read (null), and one that throws, beside a PR
+  // that reads fine: nothing is queued, so the retry starts clean.
+  for (const failing of [infoOf({ "o/r#10": { state: "OPEN", requested: ["o/our-team"], reviewed: [] } }), async (ref) => { if (ref === "o/r#15") throw new Error("API rate limit exceeded"); return { state: "OPEN", requested: ["o/our-team"], reviewed: [] }; }]) {
+    const c = calls();
+    c.prInfo = failing;
+    await assert.rejects(actOn(r, cfg, requestItem("C_ONE", "o/r#10 o/r#15"), c), /could not read o\/r#15; the ask stays pending/);
+    assert.equal(c.log.length, 0, "no queue, no reaction, no notify");
+    assert.equal(fs.existsSync(mark), false, "no done mark: the backlog offers it again");
+    assert.equal(fs.existsSync(path.join(r, "watch", "w", "threads", "C_ONE-200.0.json")), false);
+  }
+  // The next tick reads it: queued, and only now done.
+  const c = calls();
+  c.prInfo = infoOf({ "o/r#10": { state: "OPEN", requested: ["o/our-team"], reviewed: [] }, "o/r#15": { state: "OPEN", requested: ["me-gh"], reviewed: [] } });
+  await actOn(r, cfg, requestItem("C_ONE", "o/r#10 o/r#15"), c);
+  assert.deepEqual(c.log.filter((l) => l[0] === "hud").map((l) => l[4]), ["o/r#10", "o/r#15"]);
+  assert.deepEqual(doneOf(r, "C_ONE-200.0").refs, ["o/r#10", "o/r#15"]);
+});
+
+test("act on a request: only a definitive answer settles a PR it will not queue: not found, merged or closed", async (t) => {
   const r = root(t);
   const cfg = path.join(r, "watch.json");
   fs.writeFileSync(cfg, JSON.stringify(CONFIG));
   const c = calls();
-  c.prInfo = infoOf({});
-  await actOn(r, cfg, requestItem("C_ONE", "o/r#15"), c);
+  c.prInfo = infoOf({ "o/r#15": { state: "NOT_FOUND" }, "o/r#16": { state: "CLOSED" }, "o/r#17": { state: "MERGED" } });
+  await actOn(r, cfg, requestItem("C_ONE", "o/r#15 o/r#16 o/r#17"), c);
   assert.equal(c.log.some((l) => l[0] === "hud"), false);
-  assert.deepEqual(doneOf(r, "C_ONE-200.0").skipped, [{ ref: "o/r#15", reason: "could not read the pull request" }]);
+  assert.deepEqual(doneOf(r, "C_ONE-200.0").skipped, [
+    { ref: "o/r#15", reason: "no such pull request" },
+    { ref: "o/r#16", reason: "the pull request is closed" },
+    { ref: "o/r#17", reason: "the pull request is merged" },
+  ]);
+});
+
+test("act on a reply: a state read that fails keeps the watch and leaves the reply pending", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(CONFIG));
+  const threads = path.join(r, "watch", "w", "threads");
+  fs.mkdirSync(threads, { recursive: true });
+  fs.writeFileSync(path.join(threads, "C_ONE-90.0.json"), JSON.stringify({ channel: "C_ONE", ts: "90.0", refs: ["o/r#5"], until: "2026-06-08T00:00:00Z" }));
+  const c = calls();
+  c.prState = async () => null;
+  await assert.rejects(actOn(r, cfg, { kind: "reply", key: "C_ONE-101.0", channel: "C_ONE", ts: "101.0", thread: "90.0", class: "reply-fixed", refs: "o/r#5", text: "pushed" }, c), /could not read o\/r#5; the ask stays pending/);
+  assert.ok(fs.existsSync(path.join(threads, "C_ONE-90.0.json")), "an unread PR is not a closed one: the watch stands");
+  assert.equal(fs.existsSync(path.join(r, "watch", "w", "done", "C_ONE-101.0.json")), false);
+  assert.equal(c.log.length, 0);
+  c.prState = async () => "NOT_FOUND";
+  await actOn(r, cfg, { kind: "reply", key: "C_ONE-101.0", channel: "C_ONE", ts: "101.0", thread: "90.0", class: "reply-fixed", refs: "o/r#5", text: "pushed" }, c);
+  assert.equal(fs.existsSync(path.join(threads, "C_ONE-90.0.json")), false, "a PR that does not exist ends the watch like a closed one");
+});
+
+test("prInfoFrom / prStateFrom: gh's answer read as a pull request, not found (404), or unreadable", () => {
+  const ok = { status: 0, stdout: JSON.stringify({ state: "OPEN", reviewRequests: [{ login: "me-gh" }, { slug: "o/our-team" }], latestReviews: [{ author: { login: "octo-cat" } }] }), stderr: "" };
+  assert.deepEqual(prInfoFrom(ok), { state: "OPEN", requested: ["me-gh", "o/our-team"], reviewed: ["octo-cat"] });
+  const notFound = [
+    "GraphQL: Could not resolve to a PullRequest with the number of 999. (repository.pullRequest)",
+    "GraphQL: Could not resolve to a Repository with the name 'o/gone'. (repository)",
+    "HTTP 404: Not Found (https://api.github.com/graphql)",
+  ];
+  for (const stderr of notFound) {
+    assert.deepEqual(prInfoFrom({ status: 1, stdout: "", stderr }), { state: "NOT_FOUND" }, stderr);
+    assert.equal(prStateFrom({ status: 1, stdout: "", stderr }), "NOT_FOUND", stderr);
+  }
+  const unreadable = [
+    { status: 1, stdout: "", stderr: "GraphQL: API rate limit exceeded for user ID 1." },
+    { status: 1, stdout: "", stderr: "HTTP 403: API rate limit exceeded (https://api.github.com/graphql)" },
+    { status: 1, stdout: "", stderr: "HTTP 502: Bad Gateway" },
+    { status: 1, stdout: "", stderr: "" },
+    { status: 0, stdout: "not json", stderr: "" },
+    { status: 0, stdout: "null", stderr: "" },
+    { status: 0, stdout: "{}", stderr: "" },
+  ];
+  for (const r of unreadable) assert.equal(prInfoFrom(r), null, JSON.stringify(r));
+  for (const r of unreadable.slice(0, 4)) assert.equal(prStateFrom(r), null, JSON.stringify(r));
+  assert.equal(prStateFrom({ status: 0, stdout: "MERGED\n", stderr: "" }), "MERGED");
+  assert.equal(prStateFrom({ status: 0, stdout: "\n", stderr: "" }), null, "an empty answer is not an answer");
 });
 
 // ------------------------------------------------- cursors after a stop
