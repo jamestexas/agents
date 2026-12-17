@@ -95,7 +95,7 @@ export function prFields({ followup = false } = {}) {
       files(first: 100) { nodes { path } }
       commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
       reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
-      reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } } }
+      reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } body comments { totalCount } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 50) { nodes { ${thread} } }${
         followup ? "\n      timelineItems(last: 10, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } } }" : ""
@@ -340,7 +340,7 @@ const myReviews = (reviews, me) =>
 function repliesSince(pr, me, since) {
   const person = (a) => a && !isBot(a) && a.login && a.login !== me;
   return [
-    ...(pr.reviews?.nodes ?? []).map((r) => ({ a: r.author, at: r.submittedAt, kind: "review" })),
+    ...(pr.reviews?.nodes ?? []).filter((r) => !bareReview(r)).map((r) => ({ a: r.author, at: r.submittedAt, kind: "review" })),
     ...(pr.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "comment" })),
     ...(pr.reviewThreads?.nodes ?? []).flatMap((t) => (t.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "thread" }))),
   ]
@@ -348,6 +348,16 @@ function repliesSince(pr, me, since) {
     .map((e) => ({ by: e.a.login, at: e.at, kind: e.kind }))
     .sort((x, y) => x.at.localeCompare(y.at));
 }
+
+/**
+ * A review that says nothing to answer: an approval or comment with an empty
+ * body and no inline comments (a re-approval, say). Not a reply, so it
+ * neither arms a follow-up nor counts as one. A changes-requested review
+ * always counts, body or not: a block is something to answer. A review read
+ * without its body or comment count (an older query) counts, as before.
+ */
+export const bareReview = (r) =>
+  r?.state !== "CHANGES_REQUESTED" && typeof r?.body === "string" && !r.body.trim() && r?.comments?.totalCount === 0;
 
 /** How many of the new items a follow-up item lists; the gather script reads them all. */
 const FOLLOWUP_LIST = 20;

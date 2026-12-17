@@ -499,7 +499,10 @@ turns that into light work:
   after your review, and there is nothing in it to answer. (An approval you
   posted at this head, then the author resolving your older threads, would
   otherwise run a follow-up with nothing new to say.) Resolving with a note
-  adds a thread comment, and that is a reply.
+  adds a thread comment, and that is a reply. A bare review is not a reply
+  either: an approval or comment with an empty body and no inline comments,
+  such as another person re-approving. A changes-requested review always
+  counts, body or not.
 - **Generation.** `<head>:followup:<latest activity>`. A new reply re-arms
   it; reading the same replies again does not, and neither does a further
   resolution. With nothing new the
