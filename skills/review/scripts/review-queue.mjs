@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // review-queue.mjs write|print [--root <HUD_ROOT>] [--project reviews]
 //                  [--loop reviews] [--hud-url http://127.0.0.1:4870]
+//                  [--pr-snapshot <file>] [--pr-snapshot-max-age <minutes>]
 //
 // The review-queue board: one row per pull request that wants the operator
 // today (asked for, queued, running, waiting on the operator's OK, or posted
@@ -17,6 +18,13 @@
 //
 // A review the operator posted by hand counts as posted: the posted check is
 // posted-at-head.mjs's, the one every reader of run state uses.
+//
+// With --pr-snapshot (or REVIEW_PR_SNAPSHOT) naming the reviews loop's
+// loops/<loop>/prs-snapshot.json, a snapshot younger than
+// --pr-snapshot-max-age minutes (REVIEW_PR_SNAPSHOT_MAX_AGE, default 10)
+// answers for the pull requests it holds, and GitHub is asked only about the
+// rest. The file is read as data; nothing is imported from the HUD. Stale,
+// broken or unnamed: every pull request is read live, as before.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -306,11 +314,70 @@ export function fetchLive(ids, { runCmd = run } = {}) {
 const firstLine = (e) => String(e?.message ?? e).split("\n")[0].slice(0, 200);
 
 /**
+ * How old the reviews loop's PR snapshot may be, in minutes, for the board
+ * to stand on it: twice a 5-minute loop's every, so one late pass is still
+ * fresh and a stopped loop's is not.
+ */
+export const SNAPSHOT_MAX_AGE_MIN = 10;
+const SNAPSHOT_SCHEMA = "hud.prs-snapshot/1";
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/**
+ * The PR snapshot the HUD's GitHub discover keeps (loops/<loop>/
+ * prs-snapshot.json), read as plain JSON data: no code is shared with the
+ * HUD. Answers { viewer, prs: Map<id, {state, headRefOid, reviews}> } for
+ * what it can vouch for, or null when the file is missing, unreadable, not a
+ * snapshot, or older than `maxAgeMs` (or from the future) by its own `at`.
+ * A pull request it holds is vouched for when merged or closed, or when its
+ * last-read fields are as of the latest update GitHub reported (updatedAt
+ * and head match); anything else is left for the live read.
+ */
+export function readPrSnapshot(file, { now = new Date(), maxAgeMs = SNAPSHOT_MAX_AGE_MIN * 60_000 } = {}) {
+  let v;
+  try {
+    v = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  const at = Date.parse(v?.at ?? "");
+  if (!isObj(v) || v.schema !== SNAPSHOT_SCHEMA || !Number.isFinite(at) || !isObj(v.prs)) return null;
+  const age = now.getTime() - at;
+  if (age < 0 || age > maxAgeMs) return null;
+  const prs = new Map();
+  for (const [id, c] of Object.entries(isObj(v.closed) ? v.closed : {})) {
+    if (isObj(c) && (c.state === "MERGED" || c.state === "CLOSED")) prs.set(id, { state: c.state, headRefOid: c.head ?? null, reviews: { nodes: [] } });
+  }
+  for (const [id, e] of Object.entries(v.prs)) {
+    const node = isObj(e?.node) ? e.node : null;
+    if (!node || prs.has(id)) continue;
+    if ((e.updatedAt ?? null) !== (node.updatedAt ?? null) || (e.head ?? null) !== (node.headRefOid ?? null)) continue;
+    const reviews = Array.isArray(node.reviews?.nodes) ? node.reviews.nodes : [];
+    prs.set(id, { state: e.state ?? node.state ?? null, headRefOid: node.headRefOid ?? null, reviews: { nodes: reviews.slice(-30) } });
+  }
+  return { viewer: typeof v.viewer === "string" && v.viewer ? v.viewer : null, prs };
+}
+
+/** --pr-snapshot <file> / REVIEW_PR_SNAPSHOT and --pr-snapshot-max-age <minutes> / REVIEW_PR_SNAPSHOT_MAX_AGE. */
+export function snapshotOptions(rest, env = process.env) {
+  const opt = (name) => {
+    const i = rest.indexOf(`--${name}`);
+    return i >= 0 ? rest[i + 1] : undefined;
+  };
+  const snapshot = opt("pr-snapshot") ?? env.REVIEW_PR_SNAPSHOT ?? null;
+  const age = opt("pr-snapshot-max-age") ?? env.REVIEW_PR_SNAPSHOT_MAX_AGE ?? String(SNAPSHOT_MAX_AGE_MIN);
+  if (!/^\d+$/.test(age) || Number(age) <= 0) throw new Error(`--pr-snapshot-max-age takes whole minutes, not ${age}`);
+  return { snapshot: snapshot || null, snapshotMaxAgeMs: Number(age) * 60_000 };
+}
+
+/**
  * Everything build() needs, read from the tree, the loop and GitHub, plus
  * `degraded`: one entry per input that could not be read, which build() turns
  * into a visible note instead of a board that is quietly wrong.
  */
-export function gather({ root, project, loop, runCmd = run }) {
+export function gather({ root, project, loop, runCmd = run, snapshot = null, snapshotMaxAgeMs = SNAPSHOT_MAX_AGE_MIN * 60_000, now = new Date() }) {
+  // The reviews loop's PR snapshot, when one is named and fresh, answers for
+  // the pull requests it holds; GitHub is asked about the rest.
+  const snap = snapshot ? readPrSnapshot(snapshot, { now, maxAgeMs: snapshotMaxAgeMs }) : null;
   const degraded = [];
   const { lines: asks, bad: badAsks } = readJsonl(path.join(root, "projects", project, "asks.jsonl"));
   if (badAsks) degraded.push({ source: "asks", why: `${badAsks} unreadable line${badAsks === 1 ? "" : "s"} in projects/${project}/asks.jsonl` });
@@ -325,17 +392,22 @@ export function gather({ root, project, loop, runCmd = run }) {
   const { lines: requests, bad: badRequests } = readJsonl(path.join(root, "loops", loop, "requests.jsonl"));
   if (badRequests) degraded.push({ source: "requests", why: `${badRequests} unreadable line${badRequests === 1 ? "" : "s"} in loops/${loop}/requests.jsonl` });
   const runs = readRuns(root);
-  let viewer = null;
-  try {
-    viewer = runCmd("gh", ["api", "user", "--jq", ".login"]).trim() || null;
-    if (!viewer) throw new Error("gh api user printed no login");
-  } catch (e) {
-    degraded.push({ source: "gh-viewer", why: firstLine(e) });
+  let viewer = snap?.viewer ?? null;
+  if (!viewer) {
+    try {
+      viewer = runCmd("gh", ["api", "user", "--jq", ".login"]).trim() || null;
+      if (!viewer) throw new Error("gh api user printed no login");
+    } catch (e) {
+      degraded.push({ source: "gh-viewer", why: firstLine(e) });
+    }
   }
   const today = new Date().toISOString().slice(0, 10);
   const ids = new Set([...asks.map((a) => a?.pr).filter(Boolean), ...loopRows.map((r) => r?.id).filter(Boolean), ...requests.map((q) => q?.ref ?? q?.pr).filter(Boolean)]);
   for (const [id, { s }] of runs) if ((s.phase === "rendered" && !s.posted) || s.posted?.at?.startsWith(today)) ids.add(id);
-  const { live, errors } = fetchLive(ids, { runCmd });
+  const known = new Map([...ids].filter((id) => snap?.prs.has(id)).map((id) => [id, snap.prs.get(id)]));
+  const fetched = fetchLive([...ids].filter((id) => !known.has(id)), { runCmd });
+  const live = new Map([...known, ...fetched.live]);
+  const errors = fetched.errors;
   if (errors.length) degraded.push({ source: "gh-live", why: errors.join("; ") });
   return { asks, loopRows, requests, runs, viewer, live, degraded };
 }
@@ -347,13 +419,21 @@ function main(argv) {
     return i >= 0 ? rest[i + 1] : dflt;
   };
   if (cmd !== "write" && cmd !== "print") {
-    console.error("usage: review-queue.mjs write|print [--root <HUD_ROOT>] [--project reviews] [--loop reviews] [--hud-url <url>]");
+    console.error("usage: review-queue.mjs write|print [--root <HUD_ROOT>] [--project reviews] [--loop reviews] [--hud-url <url>] [--pr-snapshot <file>] [--pr-snapshot-max-age <minutes>]");
     return 2;
   }
   const root = opt("root", process.env.HUD_ROOT || path.join(os.homedir(), "hud"));
   const project = opt("project", "reviews");
   const loop = opt("loop", "reviews");
-  const board = build({ ...gather({ root, project, loop }), loop, project, hudUrl: opt("hud-url", "http://127.0.0.1:4870"), now: new Date() });
+  let snap;
+  try {
+    snap = snapshotOptions(rest);
+  } catch (e) {
+    console.error(`review-queue: ${e.message}`);
+    return 2;
+  }
+  const now = new Date();
+  const board = build({ ...gather({ root, project, loop, ...snap, now }), loop, project, hudUrl: opt("hud-url", "http://127.0.0.1:4870"), now });
   if (cmd === "print") {
     process.stdout.write(JSON.stringify(board) + "\n");
     return 0;

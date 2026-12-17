@@ -264,7 +264,8 @@ lists:
   writer may still say `done`), an item discover holds for another reason
   (a team hold, checks running), or a record still saying `running` after
   its process ended. A held result is remembered 14 days after its item
-  leaves discovery, as a done one is.
+  leaves discovery, as a done one is, unless discovery's PR snapshot shows
+  its pull request merged or closed (below).
 - **held**: discover holds it for one of the `--kind`s (default `you` and
   `team`, or `pending_kinds` in `_defaults.json`), in discover's own words. A
   team hold (someone else reviewed at the head; it still waits on a team you
@@ -278,6 +279,20 @@ lists:
 One item held by several loops is one row naming each. Where several trees
 carry one loop's state, the one that ticked last is read. `pending` writes
 nothing, to the tree or to a store.
+
+**Discovery's PR snapshot.** A loop whose discover is `loops/github-prs.mjs`
+has `loops/<name>/prs-snapshot.json` ([below](#the-pr-snapshot)). When it is
+fresh, younger than twice the loop's `every`, `pending` stands on it instead
+of asking GitHub once per row: a pull request it shows merged or closed drops
+out, whatever the row's kind (an awaiting result, a hold, a give-up); an
+awaiting result whose head moved, or that you posted at its head, drops out;
+one open at its head with nothing of yours posted there is checked without
+running `done.awaiting.check`. What the snapshot cannot vouch for (a pull
+request it does not hold, or one it watches but has not re-read since it
+moved) is asked as before. A stale or missing snapshot changes nothing. A
+pass likewise forgets a held item, rendered result or not, whose pull request
+the fresh snapshot shows merged or closed, so `hud loop status` stops listing
+it.
 
 `--audit` walks every review run's `projects/*/prs/PR-*/raw/state.json` in
 this tree and every read-only store. Each run at phase `rendered` (and not
@@ -802,7 +817,7 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
                                       [--ci] [--review-gated <regex>]
                                       [--requested] [--request-source slack|hand]
                                       [--despite-changes-requested] [--followup]
-                                      [--graphql-reserve N]
+                                      [--graphql-reserve N] [--full-every 1h]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -894,6 +909,92 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   shows the same line. Any discover command may use the file: `{ "until":
   ISO time, "reason": "..." }`; one missing, unreadable or past never stops a
   pass.
+
+#### The PR snapshot
+
+A loop's discover keeps what each pass read in `loops/<name>/prs-snapshot.json`,
+beside the wait file (only a discover run by a loop, with only `--query`s,
+keeps one; a `--pr` lookup reads what it names). Between full sweeps a pass
+does not read every page again. It asks GitHub three cheaper things:
+
+1. **A probe**: every pull request the snapshot holds, a hundred to a call,
+   for its `updatedAt`, state, head and checks rollup. A call has no
+   connection but the head commit's, so it costs about a point however many
+   it names.
+2. **Each query updated since the last pass** (less a two-minute overlap),
+   pages of 5, not 20: GraphQL charges a page by the results it asks for.
+   New pull requests come from here, with every field.
+3. **A re-read** of only those the probe saw move (a new `updatedAt`, head
+   or rollup) that the search did not already return, twenty to a call.
+
+With `--ci`, each head's checks come with the search and the re-read; a red
+or running head reused from the snapshot is asked again, fifty heads to a
+call, since its checks can change without its `updatedAt` moving. No check
+is asked one pull request at a time. `--group` members are read on full
+sweeps and reused between them.
+
+A **full sweep** (every page of every query, as before snapshots) runs on its
+own cadence, `--full-every` (default `1h`), and whenever the snapshot is
+missing, unreadable, from other queries or flags, or from the future. It
+catches what an incremental pass cannot see: a pull request that left a
+search without moving (between sweeps it stays an item, from its last read,
+and a skipped one if it moved since), and fields GitHub changes without
+bumping `updatedAt` (a thread resolved, a team's members).
+
+A pull request the probe or a search finds merged or closed leaves the items
+and is remembered under `closed` for 14 days. One that left the search, and
+any the loop holds (`status: "held"` in `loops/<name>/state.json`) that left
+it, is watched: probed each pass until it merges, closes, or is 14 days
+unseen. Items are the same for the same pull-request state: the snapshot
+keeps each pull request as the search returned it and builds items from it
+with the same code.
+
+```json
+{
+  "schema": "hud.prs-snapshot/1",
+  "key": "<the queries and flags it was read with>",
+  "viewer": "octo-cat",
+  "at": "<this pass>", "full_at": "<the last full sweep>", "full_every_ms": 3600000,
+  "members": { "org/team": ["octo-cat"] },
+  "queries": [{ "q": "is:open is:pr review-requested:@me", "weight": 0, "refs": ["o/r#123"] }],
+  "prs": { "o/r#123": { "updatedAt": "...", "state": "OPEN", "head": "<sha>", "rollup": "SUCCESS",
+                        "member": true, "seen_at": "...", "node": { "...": "the search result" } } },
+  "closed": { "o/r#124": { "state": "MERGED", "at": "...", "head": "<sha>" } },
+  "last_pass": { "mode": "incremental", "reread": 3, "reused": 292, "requests": 6, "points": 14, "at": "..." }
+}
+```
+
+`node.updatedAt` older than the entry's `updatedAt` means the pull request is
+watched and moved since it was last read: its state and head are current, its
+reviews are not. `hud loop status <name>` shows the snapshot in one line:
+`discovery snapshot: 2m old; last pass incremental: re-read 3, reused 292, 6
+requests, 14 points; full sweep 41m ago, next due 13:00 UTC`.
+
+**Who reads it.** `hud loop pending` and a pass's forgetting, when it is
+younger than twice the loop's `every` ([What waits on
+you](#what-waits-on-you)). The review skill's queue board
+(`skills/review/scripts/review-queue.mjs`) reads it as plain JSON when its
+job names it, `--pr-snapshot ~/hud/loops/reviews/prs-snapshot.json` (or
+`REVIEW_PR_SNAPSHOT`), and stands on it while it is younger than
+`--pr-snapshot-max-age` minutes (default 10, twice a 5-minute `every`),
+asking GitHub only about the pull requests it does not hold. The review
+skill's post-time recheck does not read it: a post is checked against
+GitHub itself, at the moment of posting.
+
+**What a pass costs.** GraphQL charges a query about one point per hundred
+connection lookups it asks for. A full page of 20 with `--followup` and
+`--ci` measured 22 points (GraphQL's own `rateLimit(dryRun: true)`), most of
+it the review threads' comments (50 threads by 20 comments, twice with
+`--followup` for each thread's opener); about 11 without `--followup`. Each
+review's comment count (`comments { totalCount }`, for the bare re-approval
+rule) adds a lookup per review, up to about 10 points more a page. For about
+300 open pull requests a full sweep is 15 pages, 330 to 480 points, and
+before snapshots every pass was one, plus a request per red or running head
+with `--ci`. An incremental pass is three probe calls (about a point each),
+a page of 5 per query (a quarter of a full page), and the re-reads of what
+moved (one to two points per pull request): typically 10 to 30 points and
+under ten requests. A 5-minute loop goes from 4,000 to 6,000 points an hour
+(more than the 5,000 an account has) to 500 to 800.
 
 ### `loops/slack-watch.mjs`
 

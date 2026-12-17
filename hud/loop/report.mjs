@@ -30,6 +30,7 @@ import {
   strList,
 } from "./config.mjs";
 import { awaitingMark, discoverWaitLine, globFiles, median, readActs, readDiscoverWait, readState, stateFile } from "./state.mjs";
+import { isClosed, isFresh, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
 import { diagLine } from "./timeout-diag.mjs";
 
 // ------------------------------------------------------------------ reading
@@ -149,6 +150,8 @@ export function statusText(root, name, store = null, now = new Date()) {
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}${typeof t.took_ms === "number" ? `, took ${Math.round(t.took_ms / 1000)}s` : ""}` : "never ticked");
   const wait = readDiscoverWait(root, name, now);
   if (wait) out.push(discoverWaitLine(wait, now));
+  const snap = readSnapshot(root, name);
+  if (snap) out.push(snapshotLine(snap, now));
   out.push(...tickNotes(s, def, now, { waiting: Boolean(wait) }));
   const asks = unpostedAsks(root, name);
   if (asks.length) {
@@ -161,7 +164,9 @@ export function statusText(root, name, store = null, now = new Date()) {
   const killed = readActs(root, name).filter((a) => isObject(a.timeout_diag)).slice(-TIMEOUT_DIAG_SHOWN);
   if (killed.length) out.push("", `## killed at timeout (last ${killed.length})`, ...killed.map(diagLine));
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
-  const items = Object.entries(s.items);
+  // A held item whose pull request the snapshot shows merged or closed waits
+  // on nothing; the next pass forgets it.
+  const items = Object.entries(s.items).filter(([id, r]) => !(snap && r.status === "held" && isClosed(snap, id)));
   for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {
     const inLane = items.filter(([, r]) => (r.lane ?? OTHER) === lane);
     if (!inLane.length) continue;
@@ -423,7 +428,15 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   const checks = [];
   for (const [name, { tree, state }] of [...live].sort(([a], [b]) => a.localeCompare(b))) {
     const { def } = loadDef(tree.root, name);
+    // Discovery's snapshot of the loop's pull requests, when it is fresh
+    // (younger than twice the loop's every): what GitHub said minutes ago
+    // answers here instead of a call per row.
+    const snapRead = readSnapshot(tree.root, name);
+    const snap = def && isFresh(snapRead, def.every, now) ? snapRead : null;
     for (const [id, rec] of Object.entries(state.items)) {
+      // A merged or closed pull request leaves nothing to do: its rendered
+      // result, its hold or its give-up drops out.
+      if (snap && isClosed(snap, id)) continue;
       const base = { loop: name, store: tree.store, id, url: rec.url ?? null, title: rec.title ?? null, head: rec.vars?.head ?? null, verdict: null, since: rec.finished ?? null, reason: rec.reason ?? null, hold_kind: rec.hold_kind ?? null, checked: null, unverified: null };
       // The done mark is asked first, whatever the record says. The record
       // is the last pass's (or the last settle's) view: an act that ended
@@ -435,7 +448,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
       if (mark && kinds.includes(mark.hold_kind)) {
         const row = { ...base, kind: "awaiting", hold_kind: mark.hold_kind, reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
         items.push(row);
-        queueCheck(row, mark, rec, tree, def);
+        queueCheck(row, mark, rec, tree, def, snap);
         continue;
       }
       if (rec.status === "deadletter") {
@@ -461,9 +474,20 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   }
   // With done.awaiting.check, the command confirms the row still waits now:
   // exit 0 yes, HANDLED no (it drops), anything else keeps it unverified.
-  function queueCheck(row, mark, rec, tree, def) {
+  function queueCheck(row, mark, rec, tree, def, snap) {
     const awCheck = doneFor(def, recVars(rec, row.id)).awaiting?.check;
+    // The snapshot settles what it can: closed, moved on or posted at this
+    // head drops the row; open at this head with nothing posted is checked.
+    const known = snap ? waitingFromSnapshot(snap, row.id, row.head) : null;
+    if (known && !known.waiting) {
+      row.handled = known.why;
+      return;
+    }
     if (!check || !awCheck) return;
+    if (known?.waiting) {
+      row.checked = true;
+      return;
+    }
     let argv;
     try {
       argv = awCheck.map((a) => fill(a, { ...recVars(rec, row.id), machinery: MACHINERY, root: tree.root, mark: mark.file, run: path.dirname(mark.file) }));

@@ -206,3 +206,84 @@ test("every board built in this file passes the HUD's validateBoard", () => {
   assert.ok(built.length >= 8, `only ${built.length} boards built`);
   for (const [i, board] of built.entries()) assert.deepEqual(validateBoard(board).errors, [], `board ${i}`);
 });
+
+// ---- the reviews loop's PR snapshot, read as data (opt-in: --pr-snapshot / REVIEW_PR_SNAPSHOT)
+
+const SNAP_AT = new Date("2026-03-04T14:58:00Z");
+const snapEntry = (n, head, reviews = [], over = {}) => {
+  const node = { number: n, state: "OPEN", updatedAt: "2026-03-04T10:00:00Z", headRefOid: head, repository: { nameWithOwner: "o/r" }, reviews: { nodes: reviews } };
+  return { updatedAt: node.updatedAt, state: "OPEN", head, member: true, node, ...over };
+};
+function snapTree(snap) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rq-snap-"));
+  fs.mkdirSync(path.join(root, "projects", "reviews"), { recursive: true });
+  fs.writeFileSync(path.join(root, "projects", "reviews", "asks.jsonl"), ["o/r#1", "o/r#2", "o/r#3", "o/r#4"].map((pr) => JSON.stringify({ pr, who: "a", where: "chat" })).join("\n") + "\n");
+  const file = path.join(root, "prs-snapshot.json");
+  fs.writeFileSync(file, typeof snap === "string" ? snap : JSON.stringify(snap));
+  return { root, file };
+}
+const mineAt = (head) => ({ author: { login: "octo-cat" }, state: "APPROVED", submittedAt: "2026-03-04T09:00:00Z", url: "https://github.com/o/r/pull/2#pullrequestreview-1", commit: { oid: head } });
+const SNAP = {
+  schema: "hud.prs-snapshot/1",
+  viewer: "octo-cat",
+  at: SNAP_AT.toISOString(),
+  prs: {
+    "o/r#1": snapEntry(1, H("1")),
+    "o/r#2": snapEntry(2, H("2"), [mineAt(H("2"))]),
+    // Watched, and moved since its node was read: not current, so asked of GitHub.
+    "o/r#4": snapEntry(4, H("4"), [], { updatedAt: "2026-03-04T14:00:00Z", member: false }),
+  },
+  closed: { "o/r#3": { state: "MERGED", head: H("3") } },
+};
+
+test("with a fresh PR snapshot, gather reads PR state from it and asks GitHub only for what it does not hold", () => {
+  const { root, file } = snapTree(SNAP);
+  const asked = [];
+  const runCmd = (cmd, args) => {
+    if (cmd === "hud") return "[]";
+    asked.push(args.join(" "));
+    if (args[1] === "user") return "someone-else\n";
+    return JSON.stringify({ data: { p0: { pullRequest: pr(H("4")) } } });
+  };
+  const g = gather({ root, project: "reviews", loop: "reviews", runCmd, snapshot: file, now: NOW });
+  assert.equal(asked.length, 1, "one live read, for #4 alone; the viewer came from the snapshot");
+  assert.match(asked[0], /number: 4/);
+  assert.doesNotMatch(asked[0], /number: [123]\b/);
+  assert.equal(g.viewer, "octo-cat");
+  assert.equal(g.live.get("o/r#3").state, "MERGED");
+  assert.equal(g.live.get("o/r#2").reviews.nodes[0].url, mineAt(H("2")).url);
+  assert.deepEqual(g.degraded, []);
+
+  // The same PR state read live builds the same board.
+  const liveMap = live([["o/r#1", pr(H("1"))], ["o/r#2", pr(H("2"), [mineAt(H("2"))])], ["o/r#3", pr(H("3"), [], "MERGED")], ["o/r#4", pr(H("4"))]]);
+  const fromSnap = build({ ...g, now: NOW });
+  const fromLive = build({ ...g, live: liveMap, now: NOW });
+  assert.deepEqual(fromSnap, fromLive);
+});
+
+test("a stale, broken or absent PR snapshot changes nothing: every PR is read live, as before", () => {
+  for (const snap of [{ ...SNAP, at: "2026-03-04T14:00:00Z" }, "{broken", { ...SNAP, schema: "other" }]) {
+    const { root, file } = snapTree(snap);
+    const asked = [];
+    const runCmd = (cmd, args) => {
+      if (cmd === "hud") return "[]";
+      asked.push(args.join(" "));
+      if (args[1] === "user") return "me\n";
+      return JSON.stringify({ data: {} });
+    };
+    const g = gather({ root, project: "reviews", loop: "reviews", runCmd, snapshot: file, now: NOW });
+    assert.equal(g.viewer, "me");
+    assert.match(asked.find((a) => a.startsWith("api graphql")), /number: 1\b.*number: 2\b.*number: 3\b.*number: 4\b/s);
+  }
+  const g = gather({ root: snapTree(SNAP).root, project: "reviews", loop: "reviews", runCmd: (cmd, args) => (cmd === "hud" ? "[]" : args[1] === "user" ? "me\n" : "{}"), now: NOW });
+  assert.equal(g.viewer, "me", "no snapshot named: nothing changes");
+});
+
+test("the CLI takes the snapshot from --pr-snapshot or REVIEW_PR_SNAPSHOT, and a max age in minutes", async () => {
+  const { snapshotOptions, SNAPSHOT_MAX_AGE_MIN } = await import("../scripts/review-queue.mjs");
+  assert.equal(SNAPSHOT_MAX_AGE_MIN, 10);
+  assert.deepEqual(snapshotOptions([], {}), { snapshot: null, snapshotMaxAgeMs: 10 * 60_000 });
+  assert.deepEqual(snapshotOptions(["--pr-snapshot", "/x.json", "--pr-snapshot-max-age", "15"], {}), { snapshot: "/x.json", snapshotMaxAgeMs: 15 * 60_000 });
+  assert.deepEqual(snapshotOptions([], { REVIEW_PR_SNAPSHOT: "/y.json", REVIEW_PR_SNAPSHOT_MAX_AGE: "20" }), { snapshot: "/y.json", snapshotMaxAgeMs: 20 * 60_000 });
+  assert.throws(() => snapshotOptions(["--pr-snapshot-max-age", "soon"], {}), /minutes/);
+});
