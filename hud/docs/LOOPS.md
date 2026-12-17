@@ -646,6 +646,11 @@ Beside the definition, in the tree, so they sync with it:
 - `loops/<name>/acts.jsonl`: the act ledger, one line per settled act or
   triage skip, for `hud loop stats` and the budget's projection (see
   [Stats](#stats)).
+- `loops/<name>/discover-wait.json`: written and removed by discover (path in
+  `HUD_LOOP_WAIT_FILE`), read by the loop: `{ until, reason }` when the
+  upstream asked it to wait (a GitHub rate limit). Until then a pass skips
+  discover and requests and fails with that reason; `status` shows it, and
+  does not call the old last pass a stopped loop.
 
 An act's output goes to `.generated/loops/<name>/`, which is not content.
 
@@ -751,6 +756,27 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   before any search, `GitHub GraphQL budget low: R of L left until HH:MM UTC`,
   so the loop never spends the last of it. Asking costs nothing
   (`gh api rate_limit`); if it cannot ask, the pass goes ahead.
+- **Rate-limit refusals** are named and waited out. Every call runs
+  `gh api --include`, so the response headers (`x-ratelimit-resource`,
+  `-remaining`, `-reset`, `retry-after`) come back on a failure too; gh
+  itself prints only one line ("API rate limit already exceeded for user ID
+  n."), which cannot tell the two limits apart. A refusal is the
+  **primary** limit when the resource has 0 left (waited out to its reset),
+  and a **secondary** (short-term) one when GitHub sends `retry-after`, a 429,
+  says "secondary rate limit", or refuses while points remain. A refused
+  GraphQL call that came with no headers is settled by `gh api rate_limit`:
+  points left is secondary, none is primary. The pass fails with one line
+  naming it, `GitHub refused gh api graphql: secondary limit (graphql 4038 of
+  5000 left); waiting 60s, until 12:01 UTC: gh: ...`, and records the wait in
+  `loops/<name>/discover-wait.json` (the loop passes the path as
+  `HUD_LOOP_WAIT_FILE`). The wait is `retry-after` or the reset when GitHub
+  gives one, else 60s, doubling on each repeat up to 15m; a pass that gets
+  through removes the file, so the next refusal starts at 60s again. Until
+  then each pass skips discover and requests, asks GitHub nothing, and fails
+  with `discover waits until HH:MM UTC (Nm): <reason>`; `hud loop status`
+  shows the same line. Any discover command may use the file: `{ "until":
+  ISO time, "reason": "..." }`; one missing, unreadable or past never stops a
+  pass.
 
 ### `loops/slack-watch.mjs`
 

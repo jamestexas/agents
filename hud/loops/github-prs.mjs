@@ -69,6 +69,7 @@
 
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
@@ -568,29 +569,163 @@ export function merge(results, opts) {
   return [...byId.values()];
 }
 
+// ------------------------------------------------------------ rate limits
+//
+// Every call runs `gh api --include`, so the response's status line and
+// headers come back with its body, on a failure too: gh prints them to
+// stdout and only one line ("gh: API rate limit already exceeded for user
+// ID n.") to stderr. That one line cannot tell GitHub's hourly (primary)
+// limit from its short-term (secondary) one; the headers can.
+
+/** gh's error line, said once: gh already starts its own with "gh: ". */
+export function ghMessage(stderr, fallback = "") {
+  const line = String(stderr ?? "").trim().split("\n").pop()?.trim() || String(fallback ?? "");
+  return `gh: ${line.replace(/^gh:\s*/, "")}`;
+}
+
+/**
+ * One response as `gh api --include` prints it: { status, headers, body },
+ * header names lowercased. Output without a status line is all body. Pure.
+ */
+export function splitInclude(stdout) {
+  const text = String(stdout ?? "");
+  const m = /^HTTP\/[\d.]+ (\d{3})[^\n]*\n/.exec(text);
+  if (!m) return { status: null, headers: {}, body: text };
+  const rest = text.slice(m[0].length);
+  const end = rest.search(/\r?\n\r?\n/);
+  const head = end < 0 ? rest : rest.slice(0, end);
+  const headers = {};
+  for (const line of head.split(/\r?\n/)) {
+    const i = line.indexOf(":");
+    if (i > 0) headers[line.slice(0, i).trim().toLowerCase()] = line.slice(i + 1).trim();
+  }
+  return { status: Number(m[1]), headers, body: end < 0 ? "" : rest.slice(end).replace(/^\r?\n\r?\n/, "") };
+}
+
+/** Each page of `gh api --include --paginate`'s output, in order. */
+export const splitPages = (stdout) => String(stdout ?? "").split(/\n(?=HTTP\/[\d.]+ \d{3} )/).map(splitInclude);
+
+/** A failed gh call, with what GitHub answered: { args, status, headers, body, stderr }. */
+export class GhError extends Error {
+  constructor(response, fallback = "") {
+    super(ghMessage(response.stderr, fallback));
+    this.response = response;
+  }
+}
+
+/** `gh api --include <rest>`: the last page's { status, headers, body }, or every page with `pages`. */
+function ghApi(args, { pages = false, maxBuffer = 32 * 1024 * 1024 } = {}) {
+  return new Promise((resolve, reject) => {
+    execFile("gh", [args[0], "--include", ...args.slice(1)], { maxBuffer, timeout: 120_000 }, (err, stdout, stderr) => {
+      const all = splitPages(stdout);
+      if (err) return reject(new GhError({ args, ...all.at(-1), stderr: String(stderr ?? "") }, err.message));
+      resolve(pages ? all : all.at(-1));
+    });
+  });
+}
+
+const num = (v) => (v === undefined || v === null || v === "" || !Number.isFinite(Number(v)) ? null : Number(v));
+
+/**
+ * Which rate limit refused a call, or null when it was no rate limit. Pure.
+ * `kind` is "primary" (the resource's hourly budget, remaining 0: wait for
+ * its reset), "secondary" (a short-term limit: retry-after, a 429, GitHub
+ * saying so, or a refusal while points remain), or null when gh gave no
+ * headers to tell. `until` (epoch ms) is retry-after or the primary reset,
+ * else null for the caller to choose.
+ */
+export function rateLimitOf(response, now = Date.now()) {
+  const h = response?.headers ?? {};
+  const text = `${response?.stderr ?? ""}\n${response?.body ?? ""}`;
+  const status = response?.status ?? null;
+  const remaining = num(h["x-ratelimit-remaining"]);
+  const retryAfter = num(h["retry-after"]);
+  const said = /rate limit|RATE_LIMITED/i.test(text);
+  if (!said && status !== 429 && !(status === 403 && (remaining === 0 || retryAfter !== null))) return null;
+  const secondary = /secondary rate limit|abuse/i.test(text) || retryAfter !== null || status === 429 || (remaining !== null && remaining > 0);
+  const kind = secondary ? "secondary" : remaining === 0 ? "primary" : null;
+  const reset = num(h["x-ratelimit-reset"]);
+  const until = retryAfter !== null ? now + retryAfter * 1000 : kind === "primary" && reset !== null ? reset * 1000 : null;
+  return { kind, resource: h["x-ratelimit-resource"] ?? null, remaining, limit: num(h["x-ratelimit-limit"]), reset, retry_after: retryAfter, until, message: ghMessage(response?.stderr) };
+}
+
+/** The first wait on a secondary limit GitHub gave no time for, in seconds; each repeat doubles it. */
+export const SECONDARY_WAIT_S = 60;
+/** The longest such wait. */
+export const MAX_WAIT_S = 15 * 60;
+
+/**
+ * Names the limit behind a refused GraphQL call that came with no headers:
+ * `gh api rate_limit` (which costs none of the budget) says whether GraphQL
+ * points remain. Some do: a short-term limit. None: the hourly one, until
+ * its reset. An answer it cannot get leaves the limit unnamed.
+ */
+async function nameLimit(e, quota, now) {
+  const l = rateLimitOf(e.response, now);
+  if (!l || l.kind || e.response?.args?.[1] !== "graphql") return l;
+  let q = null;
+  try {
+    q = await quota();
+  } catch {
+    return l;
+  }
+  if (!q || !Number.isFinite(q.remaining)) return l;
+  Object.assign(l, { resource: "graphql", remaining: q.remaining, limit: q.limit ?? null, reset: q.reset ?? null, kind: q.remaining > 0 ? "secondary" : "primary" });
+  if (l.kind === "primary" && Number.isFinite(q.reset)) l.until = q.reset * 1000;
+  return l;
+}
+
+/** Until when to wait out a limit: GitHub's time when it gave one, else 60s doubling on each repeat, up to 15m. */
+function waitFor(limit, prev, now) {
+  if (limit.until !== null && limit.until > now) return { until: limit.until, wait_s: null };
+  const before = Number(prev?.wait_s ?? 0);
+  const wait_s = Number.isFinite(before) && before > 0 ? Math.min(before * 2, MAX_WAIT_S) : SECONDARY_WAIT_S;
+  return { until: now + wait_s * 1000, wait_s };
+}
+
+const hhmm = (ms) => new Date(ms).toISOString().slice(11, 16);
+
+/** The refusal in one line: which call, which limit, how much was left, until when. */
+function describeLimit(limit, args, wait, now) {
+  const endpoint = (args ?? []).filter((a) => !String(a).startsWith("-"))[1] ?? "?";
+  const left = limit.remaining !== null ? `${limit.remaining} of ${limit.limit ?? "?"} left` : null;
+  const secs = Math.round((wait.until - now) / 1000);
+  const what =
+    limit.kind === "primary"
+      ? `primary ${limit.resource === "graphql" ? "GraphQL" : limit.resource ?? "?"} limit${left ? `: ${left}` : ""}; waiting until ${hhmm(wait.until)} UTC`
+      : `${limit.kind === "secondary" ? "secondary limit" : "rate limit gh did not name"}${left ? ` (${limit.resource ?? "?"} ${left})` : ""}; waiting ${secs}s, until ${hhmm(wait.until)} UTC`;
+  return `GitHub refused gh api ${endpoint}: ${what}: ${limit.message}`;
+}
+
+function readWait(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+function writeWait(file, rec) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(rec, null, 2) + "\n");
+  fs.renameSync(tmp, file);
+}
+
 /** One GraphQL call, retried twice on GitHub's own 502/503/504, a few seconds apart. */
 async function graphql(args, tries = 3) {
   for (let i = 1; ; i++) {
     try {
       return await graphqlOnce(args);
     } catch (e) {
-      if (i >= tries || !/HTTP 50[234]/.test(e.message)) throw e;
+      if (i >= tries || !([502, 503, 504].includes(e.response?.status) || /HTTP 50[234]/.test(e.message))) throw e;
       await new Promise((r) => setTimeout(r, 3000 * i));
     }
   }
 }
 
-function graphqlOnce(args) {
-  return new Promise((resolve, reject) => {
-    execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
-      try {
-        resolve(JSON.parse(stdout).data);
-      } catch (e) {
-        reject(e);
-      }
-    });
-  });
+async function graphqlOnce(args) {
+  return JSON.parse((await ghApi(args)).body).data;
 }
 
 /**
@@ -618,19 +753,10 @@ function gh({ q, pr }, { followup = false } = {}) {
     const [, owner, name, number] = PR_REF.exec(pr);
     args = ["api", "graphql", "-f", `query=${oneQuery({ followup })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
   } else return searchAll(q, { followup });
-  return new Promise((resolve, reject) => {
-    execFile("gh", args, { maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(`gh: ${String(stderr).trim().split("\n").pop() || err.message}`));
-      try {
-        const data = JSON.parse(stdout).data;
-        if (!pr) return resolve(data);
-        const one = data?.repository?.pullRequest;
-        // A closed or merged pull request is not a candidate, the same as a search for open ones.
-        resolve({ viewer: data?.viewer, search: { nodes: one && one.state !== "MERGED" && one.state !== "CLOSED" ? [one] : [] } });
-      } catch (e) {
-        reject(e);
-      }
-    });
+  return graphqlOnce(args).then((data) => {
+    const one = data?.repository?.pullRequest;
+    // A closed or merged pull request is not a candidate, the same as a search for open ones.
+    return { viewer: data?.viewer, search: { nodes: one && one.state !== "MERGED" && one.state !== "CLOSED" ? [one] : [] } };
   });
 }
 
@@ -656,25 +782,48 @@ export async function holdForCi(items, opts, checks = headChecks) {
 }
 
 /** A GitHub team's members' logins, through `gh`. */
-function teamMembers(group) {
+async function teamMembers(group) {
   const [org, slug] = group.split("/");
-  return new Promise((resolve, reject) => {
-    execFile("gh", ["api", "--paginate", `orgs/${org}/teams/${slug}/members`, "--jq", ".[].login"], { maxBuffer: 8 * 1024 * 1024, timeout: 120_000 }, (err, stdout, stderr) => {
-      if (err) return reject(new Error(`gh: members of ${group}: ${String(stderr).trim().split("\n").pop() || err.message}`));
-      resolve(String(stdout).split("\n").filter(Boolean));
-    });
-  });
+  let pages;
+  try {
+    pages = await ghApi(["api", "--paginate", `orgs/${org}/teams/${slug}/members`, "--jq", ".[].login"], { pages: true, maxBuffer: 8 * 1024 * 1024 });
+  } catch (e) {
+    if (e instanceof GhError) e.message = `gh: members of ${group}: ${e.message.replace(/^gh:\s*/, "")}`;
+    throw e;
+  }
+  return pages.flatMap((p) => p.body.split("\n").map((l) => l.trim()).filter(Boolean));
 }
 
-export async function main(argv, { search = gh, members = teamMembers, checks = headChecks, quota = graphqlQuota } = {}) {
+/**
+ * One pass. A rate-limit refusal from GitHub is named (primary or secondary,
+ * which resource, until when) and, when the loop gave a wait file
+ * (HUD_LOOP_WAIT_FILE), recorded there as { until, reason, kind, wait_s }:
+ * the loop skips discover until then rather than asking again every pass.
+ * A pass that gets through removes the file, so the next refusal starts
+ * from the shortest wait again.
+ */
+export async function main(argv, { search = gh, members = teamMembers, checks = headChecks, quota = graphqlQuota, waitFile = process.env.HUD_LOOP_WAIT_FILE || null, now = () => Date.now() } = {}) {
   const { queries, opts } = parseArgs(argv);
-  await checkQuota(opts.graphqlReserve, quota);
-  // Each --group resolved once per pass, so an item can say which groups its author is in.
-  opts.members = {};
-  for (const g of opts.groups) opts.members[g] = await members(g);
-  const results = [];
-  for (const query of queries) results.push({ data: await search(query, { followup: opts.followup }), weight: query.weight });
-  process.stdout.write(JSON.stringify(await holdForCi(merge(results, opts), opts, checks)) + "\n");
+  let items;
+  try {
+    await checkQuota(opts.graphqlReserve, quota);
+    // Each --group resolved once per pass, so an item can say which groups its author is in.
+    opts.members = {};
+    for (const g of opts.groups) opts.members[g] = await members(g);
+    const results = [];
+    for (const query of queries) results.push({ data: await search(query, { followup: opts.followup }), weight: query.weight });
+    items = await holdForCi(merge(results, opts), opts, checks);
+  } catch (e) {
+    const at = now();
+    const limit = e instanceof GhError ? await nameLimit(e, quota, at) : null;
+    if (!limit) throw e;
+    const wait = waitFor(limit, waitFile ? readWait(waitFile) : null, at);
+    const reason = describeLimit(limit, e.response.args, wait, at);
+    if (waitFile) writeWait(waitFile, { until: new Date(wait.until).toISOString(), reason, kind: limit.kind, resource: limit.resource, wait_s: wait.wait_s, at: new Date(at).toISOString() });
+    throw new Error(reason);
+  }
+  if (waitFile) fs.rmSync(waitFile, { force: true });
+  process.stdout.write(JSON.stringify(items) + "\n");
   return 0;
 }
 

@@ -29,7 +29,7 @@ import {
   pendingKinds,
   strList,
 } from "./config.mjs";
-import { awaitingMark, globFiles, median, readActs, readState, stateFile } from "./state.mjs";
+import { awaitingMark, discoverWaitLine, globFiles, median, readActs, readDiscoverWait, readState, stateFile } from "./state.mjs";
 
 // ------------------------------------------------------------------ reading
 
@@ -91,7 +91,7 @@ function rowsOf(tree, name) {
  */
 const STALE_PASS_MIN = 30;
 
-export function tickNotes(s, def, now = new Date()) {
+export function tickNotes(s, def, now = new Date(), { waiting = false } = {}) {
   const out = [];
   const ago = (iso) => Math.round((now.getTime() - Date.parse(iso)) / MIN);
   const running = Object.values(s.items ?? {}).filter((r) => r.status === "running").length;
@@ -101,7 +101,8 @@ export function tickNotes(s, def, now = new Date()) {
   else if (inProgress) out.push(`a pass started ${inProgress} (${ago(inProgress)}m ago) never finished: the loop may have stopped (hud job status ${def?.name ?? s.name})`);
   if (running) out.push(`${running} act${running === 1 ? "" : "s"} running; a pass never waits on them`);
   const t = s.last_tick;
-  if (def && t?.at && !inProgress) {
+  // A standing discover wait explains an old last pass: passes skip until it ends.
+  if (def && t?.at && !inProgress && !waiting) {
     const late = now.getTime() - Date.parse(t.at) - def.every - (t.took_ms ?? 0);
     if (late > Math.max(def.every, 5 * MIN)) out.push(`the last pass is ${ago(t.at)}m old, past its every of ${def.every / MIN}m, and none is under way: is the loop's job running? (hud job status ${def.name})`);
   }
@@ -142,7 +143,9 @@ export function statusText(root, name, store = null, now = new Date()) {
   if (sp) out.push(sp);
   const t = s.last_tick;
   out.push(t ? `last tick ${t.at}: found ${t.found}, dispatched ${t.dispatched}${t.in_hours ? "" : " (outside hours)"}${typeof t.took_ms === "number" ? `, took ${Math.round(t.took_ms / 1000)}s` : ""}` : "never ticked");
-  out.push(...tickNotes(s, def, now));
+  const wait = readDiscoverWait(root, name, now);
+  if (wait) out.push(discoverWaitLine(wait, now));
+  out.push(...tickNotes(s, def, now, { waiting: Boolean(wait) }));
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
   const items = Object.entries(s.items);
   for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {

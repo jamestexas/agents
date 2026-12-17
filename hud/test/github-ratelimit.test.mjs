@@ -1,0 +1,210 @@
+// A GitHub rate-limit refusal is named (which limit, until when) and waited
+// out: the discoverer records until-when, and the loop's passes skip discover
+// until then instead of asking GitHub again every tick.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+import { GhError, MAX_WAIT_S, SECONDARY_WAIT_S, ghMessage, main, rateLimitOf, splitInclude, splitPages } from "../loops/github-prs.mjs";
+import { tick } from "../loop/tick.mjs";
+import { statusText } from "../loop/report.mjs";
+
+const NOW = Date.parse("2026-06-01T12:00:00Z");
+const RESET = Date.parse("2026-06-01T12:40:00Z") / 1000;
+
+const tmp = (t) => {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), "hud-ratelimit-"));
+  t.after(() => fs.rmSync(d, { recursive: true, force: true }));
+  return d;
+};
+
+/** What the loop's events showed: gh printed one line and no headers. */
+const bare = (text = "API rate limit already exceeded for user ID 12345.") => new GhError({ args: ["api", "graphql"], status: null, headers: {}, body: "", stderr: `gh: ${text}` });
+
+const quiet = async (fn) => {
+  const write = process.stdout.write;
+  process.stdout.write = () => true;
+  try {
+    return await fn();
+  } finally {
+    process.stdout.write = write;
+  }
+};
+
+// ------------------------------------------------------------ reading gh -i
+
+test("splitInclude reads gh --include's status line and headers, lowercased, and the body", () => {
+  const out = "HTTP/2.0 403 Forbidden\nContent-Type: application/json\r\nRetry-After: 60\r\nX-Ratelimit-Remaining: 4038\r\nX-Ratelimit-Resource: graphql\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit.\"}";
+  const r = splitInclude(out);
+  assert.equal(r.status, 403);
+  assert.equal(r.headers["retry-after"], "60");
+  assert.equal(r.headers["x-ratelimit-resource"], "graphql");
+  assert.equal(r.body, "{\"message\":\"You have exceeded a secondary rate limit.\"}");
+  assert.deepEqual(splitInclude("{\"data\":{}}"), { status: null, headers: {}, body: "{\"data\":{}}" }, "output without headers is all body");
+});
+
+test("splitPages reads --paginate --include: each page's headers, then its --jq lines", () => {
+  // The shape gh 2.x prints: status line ends \n, headers \r\n, a blank line between pages.
+  const page = (n, lines) => `HTTP/2.0 200 OK\nLink: <https://api.github.com/x?page=${n}>; rel="next"\r\nX-Ratelimit-Resource: core\r\nX-Ratelimit-Remaining: ${4900 - n}\r\n\r\n${lines.join("\n")}\n`;
+  const pages = splitPages(`${page(1, ["octo-cat", "sam"])}\n${page(2, ["pat"])}`);
+  assert.equal(pages.length, 2);
+  assert.deepEqual(pages.flatMap((p) => p.body.split("\n").filter(Boolean)), ["octo-cat", "sam", "pat"]);
+  assert.equal(pages.at(-1).headers["x-ratelimit-remaining"], "4898");
+});
+
+test("ghMessage says gh: once, never gh: gh:", () => {
+  assert.equal(ghMessage("gh: API rate limit exceeded for user ID 1.\n"), "gh: API rate limit exceeded for user ID 1.");
+  assert.equal(ghMessage("warning\ngh: Not Found (HTTP 404)"), "gh: Not Found (HTTP 404)");
+  assert.equal(ghMessage("", "spawn gh ENOENT"), "gh: spawn gh ENOENT");
+});
+
+// -------------------------------------------------------------- naming it
+
+test("rateLimitOf: remaining 0 in the headers is the primary limit of that resource, until its reset", () => {
+  const l = rateLimitOf({ status: 200, headers: { "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "0", "x-ratelimit-limit": "5000", "x-ratelimit-reset": String(RESET) }, body: "{\"errors\":[{\"type\":\"RATE_LIMITED\",\"message\":\"API rate limit exceeded for user ID 1.\"}]}", stderr: "gh: API rate limit exceeded for user ID 1." }, NOW);
+  assert.equal(l.kind, "primary");
+  assert.equal(l.resource, "graphql");
+  assert.equal(l.until, RESET * 1000);
+});
+
+test("rateLimitOf: retry-after, a 429, or 'secondary rate limit' is the secondary limit; retry-after sets until", () => {
+  const ra = rateLimitOf({ status: 403, headers: { "retry-after": "90", "x-ratelimit-remaining": "4038", "x-ratelimit-resource": "graphql" }, body: "", stderr: "gh: HTTP 403" }, NOW);
+  assert.equal(ra.kind, "secondary");
+  assert.equal(ra.until, NOW + 90_000);
+  assert.equal(rateLimitOf({ status: 429, headers: {}, body: "", stderr: "gh: HTTP 429" }, NOW).kind, "secondary");
+  const text = rateLimitOf({ status: 403, headers: {}, body: "{\"message\":\"You have exceeded a secondary rate limit.\"}", stderr: "gh: You have exceeded a secondary rate limit. (HTTP 403)" }, NOW);
+  assert.equal(text.kind, "secondary");
+  assert.equal(text.until, null, "no header: the caller picks the wait");
+});
+
+test("rateLimitOf: 'already exceeded' with points left in the headers is a short-term limit, not the hourly one", () => {
+  const l = rateLimitOf({ status: 200, headers: { "x-ratelimit-resource": "graphql", "x-ratelimit-remaining": "4038", "x-ratelimit-limit": "5000" }, body: "", stderr: "gh: API rate limit already exceeded for user ID 1." }, NOW);
+  assert.equal(l.kind, "secondary");
+  assert.equal(l.remaining, 4038);
+});
+
+test("rateLimitOf: no headers and only gh's one line is a rate limit not yet named; anything else is none", () => {
+  assert.equal(rateLimitOf(bare().response, NOW).kind, null);
+  assert.equal(rateLimitOf({ status: 404, headers: {}, body: "", stderr: "gh: Not Found (HTTP 404)" }, NOW), null);
+  assert.equal(rateLimitOf({ status: 502, headers: { "x-ratelimit-remaining": "0" }, body: "", stderr: "gh: HTTP 502" }, NOW), null, "remaining 0 alone on another failure is not the refusal");
+});
+
+// ------------------------------------------------------- the discoverer waits
+
+test("a bare 'already exceeded' with GraphQL points left (asked of /rate_limit) is named secondary, and the wait is recorded", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  const deps = { search: async () => { throw bare(); }, members: async () => [], quota: async () => ({ remaining: 4038, limit: 5000, reset: RESET }), waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q"], deps), (e) => {
+    assert.match(e.message, /secondary/);
+    assert.match(e.message, /graphql 4038 of 5000 left/);
+    assert.match(e.message, /waiting 60s, until 12:01 UTC/);
+    assert.match(e.message, /API rate limit already exceeded/);
+    assert.doesNotMatch(e.message, /gh: gh:/);
+    assert.doesNotMatch(e.message, /\n/, "one line");
+    return true;
+  });
+  const w = JSON.parse(fs.readFileSync(file, "utf8"));
+  assert.equal(w.until, new Date(NOW + SECONDARY_WAIT_S * 1000).toISOString());
+  assert.equal(w.wait_s, 60);
+  assert.equal(w.kind, "secondary");
+  assert.match(w.reason, /secondary/);
+});
+
+test("a repeat doubles the secondary wait, up to the ceiling; a pass that gets through clears it", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  let fail = true;
+  const deps = () => ({ search: async () => { if (fail) throw bare(); return { viewer: { login: "me" }, search: { nodes: [] } }; }, members: async () => [], quota: async () => ({ remaining: 4038, limit: 5000, reset: RESET }), waitFile: file, now: () => NOW });
+  const waits = [];
+  for (let i = 0; i < 6; i++) {
+    await assert.rejects(main(["--query", "q"], deps()));
+    waits.push(JSON.parse(fs.readFileSync(file, "utf8")).wait_s);
+  }
+  assert.deepEqual(waits, [60, 120, 240, 480, 900, 900]);
+  assert.equal(MAX_WAIT_S, 900);
+  fail = false;
+  await quiet(() => main(["--query", "q"], deps()));
+  assert.ok(!fs.existsSync(file), "cleared");
+  fail = true;
+  await assert.rejects(main(["--query", "q"], deps()));
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).wait_s, 60, "back to the start");
+});
+
+test("a bare refusal when /rate_limit shows GraphQL at 0 is the primary limit, waited out to its reset", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  // The reserve check sees the same 0, so turn it off to reach the search.
+  const deps = { search: async () => { throw bare("API rate limit exceeded for user ID 12345."); }, members: async () => [], quota: async () => ({ remaining: 0, limit: 5000, reset: RESET }), waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q", "--graphql-reserve", "0"], deps), /primary GraphQL limit: 0 of 5000 left; waiting until 12:40 UTC/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).until, new Date(RESET * 1000).toISOString());
+});
+
+test("retry-after from gh's headers is used as given, and a team-members refusal is named the same way", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  const refused = new GhError({ args: ["api", "orgs/o/teams/t/members"], status: 403, headers: { "retry-after": "120", "x-ratelimit-resource": "core", "x-ratelimit-remaining": "4755", "x-ratelimit-limit": "5000" }, body: "", stderr: "gh: You have exceeded a secondary rate limit. (HTTP 403)" });
+  const deps = { search: async () => ({ viewer: { login: "me" }, search: { nodes: [] } }), members: async () => { throw refused; }, quota: async () => null, waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q", "--group", "o/t"], deps), /secondary limit \(core 4755 of 5000 left\); waiting 120s, until 12:02 UTC/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).until, new Date(NOW + 120_000).toISOString());
+});
+
+test("a failure that is no rate limit records no wait and passes gh's message through", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  const deps = { search: async () => { throw new GhError({ args: [], status: 404, headers: {}, body: "", stderr: "gh: Not Found (HTTP 404)" }); }, members: async () => [], quota: async () => null, waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q"], deps), { message: "gh: Not Found (HTTP 404)" });
+  assert.ok(!fs.existsSync(file));
+});
+
+// ------------------------------------------------------------- the loop waits
+
+const RAW = {
+  schema: "hud.loop/1",
+  title: "example",
+  every: "5m",
+  caps: { per_day: 3, concurrent: 2, attempts: 2 },
+  lanes: [],
+  discover: ["true"],
+  act: { cmd: ["node", "-e", "0", "{id}"], timeout: "5m" },
+  done: { file: "out/{number}.json", equals: { gen: "{generation}" } },
+};
+
+function loopTree(t, over = {}) {
+  const root = tmp(t);
+  fs.mkdirSync(path.join(root, "loops", "example"), { recursive: true });
+  fs.writeFileSync(path.join(root, "loops/example.json"), JSON.stringify({ ...RAW, ...over }));
+  return root;
+}
+
+const waitAt = (root, until, reason = "GitHub refused gh api graphql: secondary limit (graphql 4038 of 5000 left)") =>
+  fs.writeFileSync(path.join(root, "loops/example/discover-wait.json"), JSON.stringify({ until: new Date(until).toISOString(), reason, kind: "secondary", wait_s: 60 }));
+
+test("while a discover wait stands, a pass skips discover and says why in one line; status shows it", async (t) => {
+  const root = loopTree(t);
+  const now = new Date(NOW);
+  waitAt(root, NOW + 10 * 60_000);
+  let asked = 0;
+  await assert.rejects(tick(root, "example", { now, discover: async () => (asked++, []) }), /^Error: discover waits until 12:10 UTC \(10m\): GitHub refused gh api graphql: secondary limit/);
+  assert.equal(asked, 0, "GitHub was not asked");
+  assert.match(statusText(root, "example", null, now), /discover waits until 12:10 UTC \(10m\): GitHub refused gh api graphql: secondary limit/);
+  // Once it has passed, the next pass discovers again, and status drops it.
+  const later = new Date(NOW + 11 * 60_000);
+  await tick(root, "example", { now: later, discover: async () => (asked++, []) });
+  assert.equal(asked, 1);
+  assert.doesNotMatch(statusText(root, "example", null, later), /discover waits/);
+});
+
+test("an unreadable wait file never stops a pass", async (t) => {
+  const root = loopTree(t);
+  fs.writeFileSync(path.join(root, "loops/example/discover-wait.json"), "{not json");
+  let asked = 0;
+  await tick(root, "example", { now: new Date(NOW), discover: async () => (asked++, []) });
+  assert.equal(asked, 1);
+  fs.writeFileSync(path.join(root, "loops/example/discover-wait.json"), JSON.stringify({ until: "soon" }));
+  await tick(root, "example", { now: new Date(NOW), discover: async () => (asked++, []) });
+  assert.equal(asked, 2);
+});
+
+test("the loop tells its discover command where the wait file is", async (t) => {
+  const root = loopTree(t, { discover: ["node", "-e", "console.log(JSON.stringify([{id: process.env.HUD_LOOP_WAIT_FILE, generation: 'g'}]))"] });
+  const p = await tick(root, "example", { dryRun: true, now: new Date(NOW) });
+  assert.deepEqual(p.skipped.concat(p.dispatch.map((d) => d.item)).map((x) => x.id), [path.join(root, "loops", "example", "discover-wait.json")]);
+});
