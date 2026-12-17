@@ -95,4 +95,8 @@ answer in its thread). The line is posted publicly and the `@` mentions
 them, so write it to them. If you cannot say why one is settled, the verdict
 is not APPROVE: an open objection is a blocker the PR still carries, as an
 open Blocking thread is above. `post.mjs` refuses an approval that leaves a
-login unsettled, and naming them elsewhere in the body does not count.
+login unsettled, and naming them elsewhere in the body does not count. A
+Settles line goes over a changes-requested only when the policy's
+frontmatter sets `settles_overrides_changes_requested: true`; without it an
+approval over one is refused whatever the body says, so the verdict is
+COMMENT (or REQUEST_CHANGES) and the body asks them to re-review.

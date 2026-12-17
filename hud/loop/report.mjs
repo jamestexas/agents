@@ -31,6 +31,7 @@ import {
 } from "./config.mjs";
 import { awaitingMark, discoverWaitLine, globFiles, median, readActs, readDiscoverWait, readState, stateFile } from "./state.mjs";
 import { isClosed, isFresh, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
+import { diagLine } from "./timeout-diag.mjs";
 
 // ------------------------------------------------------------------ reading
 
@@ -129,6 +130,9 @@ export function spendLine(state, def, now = new Date()) {
   return usd === null ? `spend today: not reported${cap !== null ? ` (budget $${cap.toFixed(2)})` : ""}${extra}${held}` : `spend today: $${usd.toFixed(2)}${of}${extra}${held}`;
 }
 
+/** How many timeout-killed acts `status` shows, newest last. */
+const TIMEOUT_DIAG_SHOWN = 3;
+
 export function statusText(root, name, store = null, now = new Date()) {
   const { def, errors } = loadDef(root, name);
   const s = readState(root, name);
@@ -155,6 +159,10 @@ export function statusText(root, name, store = null, now = new Date()) {
     out.push("", `## asks with no post from us: ${asks.length} (${dangling} dangling ack${dangling === 1 ? "" : "s"})`);
     for (const a of asks) out.push(`- ${a.channel} ${a.ts}  ${a.unposted.map((u) => `${u.ref}${u.status ? ` (${u.status})` : ""}`).join(", ")}${a.ack ? `  [our :${a.ack}: still on it]` : ""}${a.permalink ? `  ${a.permalink}` : ""}`);
   }
+  // Acts the timeout killed, with what each was doing then: a hang of a
+  // new kind shows here the first time, not as one more empty log.
+  const killed = readActs(root, name).filter((a) => isObject(a.timeout_diag)).slice(-TIMEOUT_DIAG_SHOWN);
+  if (killed.length) out.push("", `## killed at timeout (last ${killed.length})`, ...killed.map(diagLine));
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
   // A held item whose pull request the snapshot shows merged or closed waits
   // on nothing; the next pass forgets it.

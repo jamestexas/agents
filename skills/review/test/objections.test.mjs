@@ -27,9 +27,40 @@ test('standingObjections: latest positioned review per person; COMMENTED and PEN
 
 test('settledIn and refusals: one line per login settles all of it; one refusal per login', () => {
   const o = [{ login: 'a-b', kind: 'changes_requested' }, { login: 'a-b', kind: 'thread' }, { login: 'c', kind: 'thread' }];
-  const r = settledIn('* Settles @a-b: done in abc', o);
+  const r = settledIn('* Settles @a-b: done in abc', o, { settlesChangesRequested: true });
   assert.equal(r.settled.length, 2);
   assert.deepEqual(refusals(r.unsettled), ['c\'s 1 open thread(s) stands; settle it in post.md with `Settles @c: <why>`, or post COMMENT/REQUEST_CHANGES']);
+});
+
+test('settledIn: by default a Settles line does not go over another person\'s changes-requested; it still settles their threads', () => {
+  const o = [{ login: 'octo-cat', kind: 'changes_requested', at_head: true }, { login: 'octo-cat', kind: 'thread' }, { login: 'octo-dog', kind: 'thread' }];
+  const body = 'Settles @octo-cat: fixed in abc\nSettles @octo-dog: answered';
+  const r = settledIn(body, o);
+  assert.deepEqual(r.settled.map((x) => [x.login, x.kind]), [['octo-cat', 'thread'], ['octo-dog', 'thread']]);
+  assert.deepEqual(r.unsettled.map((x) => [x.login, x.kind]), [['octo-cat', 'changes_requested']]);
+  const [why, ...rest] = refusals(r.unsettled);
+  assert.equal(rest.length, 0, 'one refusal per login');
+  assert.match(why, /^octo-cat's changes-requested stands, and a Settles line does not approve over another person's changes-requested/);
+  assert.match(why, /post COMMENT or REQUEST_CHANGES/);
+  assert.match(why, /ask octo-cat to re-review or dismiss their review/);
+  assert.match(why, /settles_overrides_changes_requested: true/);
+  // opted in, the same line settles everything, as before
+  assert.equal(settledIn(body, o, { settlesChangesRequested: true }).unsettled.length, 0);
+});
+
+test('refusals: an unsettled changes-requested with no Settles line says a line alone will not do under the default policy', () => {
+  const o = [{ login: 'octo-cat', kind: 'changes_requested' }];
+  const [held] = refusals(settledIn('TL;DR: fine.', o).unsettled);
+  assert.match(held, /^octo-cat's changes-requested stands; settle it in post\.md with `Settles @octo-cat: <why>`, or post COMMENT\/REQUEST_CHANGES/);
+  assert.match(held, /settles_overrides_changes_requested: true/);
+  assert.match(held, /ask octo-cat to re-review or dismiss their review/);
+  const [optedIn] = refusals(settledIn('TL;DR: fine.', o, { settlesChangesRequested: true }).unsettled);
+  assert.equal(optedIn, 'octo-cat\'s changes-requested stands; settle it in post.md with `Settles @octo-cat: <why>`, or post COMMENT/REQUEST_CHANGES');
+});
+
+test('refusals: a changes-requested at an older head says it still stands', () => {
+  const [why] = refusals(settledIn('Settles @octo-cat: fixed', [{ login: 'octo-cat', kind: 'changes_requested', at_head: false }]).unsettled);
+  assert.match(why, /at an older head/);
 });
 
 test('fromLiveThreads: a missing connection or a second page is an error, not an empty list', () => {
