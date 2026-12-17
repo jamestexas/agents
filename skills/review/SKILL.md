@@ -1098,7 +1098,20 @@ fixed it, the answer in its thread). That line is posted publicly and the
 `@` mentions them, so word it for them. If an objection is not settled,
 the verdict is not APPROVE: post COMMENT or REQUEST_CHANGES and name it as
 an open blocker. `stage` and `send` refuse an approval that leaves a login
-unsettled; naming them elsewhere in the body does not count. To word a finding's inline comment yourself, put it in
+unsettled; naming them elsewhere in the body does not count.
+
+A Settles line settles another person's open threads. It does not, by
+itself, go over their **changes-requested** review: approving over someone's
+block is a choice the operator makes once, in the policy, with
+`settles_overrides_changes_requested: true` in the frontmatter (default
+false). Without it, `stage` and `send` refuse that approval even with the
+line, naming the person and the ways on: post COMMENT or REQUEST_CHANGES,
+ask them to re-review or dismiss their review, or set the key. "Standing"
+is unchanged: their latest review that took a position is CHANGES_REQUESTED,
+at any head, since GitHub keeps it across pushes until they review again or
+it is dismissed. The rule guards an APPROVE only; COMMENT and
+REQUEST_CHANGES are never refused by it, and a follow-up (always a COMMENT)
+is not held to it. To word a finding's inline comment yourself, put it in
 `<run>/work/post.comments.json` keyed by the finding's title; otherwise its
 tag, title and blast are used.
 
@@ -1118,7 +1131,9 @@ opened a thread since the snapshot and the body does not name them, or the
 verdict is APPROVE and another person's standing objection (a latest
 changes-requested at any head, or an open thread they started; read from the
 recheck's context when there is one) has no `Settles @<login>: <why>` line in
-the body, one refusal per login, or the review threads could not be read. It caps APPROVE at
+the body, or is a changes-requested and the policy does not set
+`settles_overrides_changes_requested: true`, one refusal per login, or the
+review threads could not be read. It caps APPROVE at
 COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
 while auto-merge is on or unknown), prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
@@ -1144,7 +1159,10 @@ read, or whose resolution it cannot read, refuse an approval, never a
 COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
 policy rules live in the policy file's frontmatter (`prefix`,
-`discuss_only`, `own`, `failed_checks`, `render`; see the header of `scripts/post.mjs`).
+`discuss_only`, `own`, `failed_checks`, `render`,
+`settles_overrides_changes_requested`; see the header of `scripts/post.mjs`).
+`send` applies the changes-requested opt-in as the policy says at send time,
+so turning it off refuses a payload staged while it was on.
 
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one

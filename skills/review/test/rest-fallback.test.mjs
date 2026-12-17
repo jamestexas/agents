@@ -100,10 +100,13 @@ function restGh(routes, { fail = new Set() } = {}) {
 
 const graphqlContext = (o) => prContext({ repo: 'o/r', number: 123, similar: 0 }, { fetch: fakeGithub(graphqlState(o)), token: 'x' });
 const origContext = { generated_at: SNAP, reviews: { status: 'empty', items: [] }, threads: { status: 'empty', items: [] } };
+// Under a policy that lets a Settles line go over a changes-requested
+// (settles_overrides_changes_requested: true), so these isolate the
+// REST/GraphQL parity and the thread_unknown rule from that opt-in.
 const decide = (ctx, body, head = HEAD) => {
   const c = fromContext(ctx);
   const objections = standingObjections({ reviews: c.reviews, threads: c.threads, viewer: VIEWER, author: c.author, head });
-  return { threadsKnown: c.threadsKnown, refusals: refusals(settledIn(body, objections).unsettled) };
+  return { threadsKnown: c.threadsKnown, refusals: refusals(settledIn(body, objections, { settlesChangesRequested: true }).unsettled) };
 };
 
 // ---- parity -----------------------------------------------------------------

@@ -351,7 +351,10 @@ export function check(dir) {
   }
   results.push(gate('names', np));
 
-  const op = verdict === 'APPROVE' && post ? refusals(settledIn(post, doc.objections).unsettled) : [];
+  // A follow-up posts only as a COMMENT (post.mjs FOLLOWUP_CAP), and the
+  // policy's changes-requested opt-in guards approvals alone: here a Settles
+  // line settles a changes-requested as it always has.
+  const op = verdict === 'APPROVE' && post ? refusals(settledIn(post, doc.objections, { settlesChangesRequested: true }).unsettled) : [];
   results.push(gate('objections', op));
   return { ok: results.every(Boolean), lines, verdict };
 }

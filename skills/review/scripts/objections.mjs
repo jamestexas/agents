@@ -29,6 +29,14 @@
 // public and mentions them; that is the point: the person whose objection is
 // set aside hears why.
 //
+// Except another person's changes-requested. A Settles line settles their
+// open threads, but goes over their CHANGES_REQUESTED review only when the
+// review policy opts in (`settles_overrides_changes_requested: true`; the
+// default is false): an approval over someone's block is a decision the
+// operator makes once, in the policy, not one a line in a body makes. Without
+// it the approval is refused; the ways on are a COMMENT or REQUEST_CHANGES,
+// asking them to re-review or dismiss their review, or the policy key.
+//
 //   objections.mjs evidence <context.json>   print the objections.json
 //                                            evidence/pr/ keeps (exit 127
 //                                            when there is no PR context)
@@ -74,13 +82,24 @@ const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 /** The settle line for a login, as a regex over a whole body. */
 export const settleLine = (login) => new RegExp(`^\\s*[-*]?\\s*Settles\\s+@${escapeRe(login)}(?![\\w-])\\s*:\\s*\\S`, 'im');
 
-/** Splits objections into those the body settles and those it does not; a thread_unknown is never settled. */
-export function settledIn(body, objections = []) {
+/**
+ * Splits objections into those the body settles and those it does not; a
+ * thread_unknown is never settled. A changes_requested is settled only when
+ * settlesChangesRequested (the policy's settles_overrides_changes_requested)
+ * is true; otherwise it stays unsettled with `held: true`, so refusals() can
+ * say that a Settles line alone does not go over it.
+ */
+export function settledIn(body, objections = [], { settlesChangesRequested = false } = {}) {
   const text = String(body ?? '');
   const settled = []; const unsettled = [];
-  for (const o of objections) (o.kind !== 'thread_unknown' && settleLine(o.login).test(text) ? settled : unsettled).push(o);
+  for (const o of objections) {
+    if (o.kind === 'changes_requested' && !settlesChangesRequested) { unsettled.push({ ...o, held: true, line: settleLine(o.login).test(text) }); continue; }
+    (o.kind !== 'thread_unknown' && settleLine(o.login).test(text) ? settled : unsettled).push(o);
+  }
   return { settled, unsettled };
 }
+
+const OPT_IN_KEY = 'settles_overrides_changes_requested: true';
 
 /** The body's settle lines for these logins, verbatim, in order. */
 export function settleLines(body, logins) {
@@ -93,16 +112,28 @@ export function refusals(unsettled) {
   const by = new Map();
   for (const o of unsettled) {
     const k = o.login;
-    const e = by.get(k) ?? { cr: false, threads: 0, unknown: 0 };
-    if (o.kind === 'changes_requested') e.cr = true; else if (o.kind === 'thread_unknown') e.unknown += 1; else e.threads += 1;
+    const e = by.get(k) ?? { cr: false, held: false, line: false, older: false, threads: 0, unknown: 0 };
+    if (o.kind === 'changes_requested') {
+      e.cr = true;
+      if (o.held) e.held = true;
+      if (o.line) e.line = true;
+      if (o.at_head === false) e.older = true;
+    } else if (o.kind === 'thread_unknown') e.unknown += 1; else e.threads += 1;
     by.set(k, e);
   }
   return [...by].flatMap(([who, e]) => {
     const unknown = e.unknown ? [`${who} started ${e.unknown} review thread(s) whose resolved state could not be read (GraphQL unavailable; REST does not carry it), so they may still stand and no Settles line can settle them; recheck after the GraphQL rate limit resets, or post COMMENT`] : [];
     if (!e.cr && !e.threads) return unknown;
+    // Placed last, so the refusal still opens the way it always has.
+    const older = e.older ? ` (${who}'s changes-requested is at an older head: GitHub keeps it standing across pushes until they review again or it is dismissed)` : '';
+    const ways = `post COMMENT or REQUEST_CHANGES, ask ${who} to re-review or dismiss their review, or set \`${OPT_IN_KEY}\` in the review policy`;
+    // The body has the line, and only the policy stands in the way: say so
+    // plainly; their threads, if any, that line already settles.
+    if (e.held && e.line) return [`${who}'s changes-requested stands, and a Settles line does not approve over another person's changes-requested unless the review policy opts in; ${ways}${older}`, ...unknown];
     const what = [e.cr ? 'changes-requested' : null, e.threads ? `${e.threads} open thread(s)` : null].filter(Boolean).join(' and ');
     const verb = !e.cr && e.threads === 1 ? 'stands' : e.cr && !e.threads ? 'stands' : 'stand';
-    return [`${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES`, ...unknown];
+    const held = e.held ? `; a Settles line alone does not go over a changes-requested: ${ways}` : '';
+    return [`${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES${held}${older}`, ...unknown];
   });
 }
 
