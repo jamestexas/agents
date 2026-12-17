@@ -92,6 +92,7 @@ A loop is content, so it lives in the tree beside everything else:
 | `act.cwd`, `act.env` | where it runs and extra environment; `~/` is expanded | the tree |
 | `act.timeout` | how long before the act is stopped and counted as failed | `60m` |
 | `act.cost_field` | the field the act reports its cost in, in the last JSON object it prints (`total_cost_usd`; dots reach into objects). Each settle puts it on the event as `cost_usd` and adds it to the day's `spend`; an act that reports nothing is "not reported", never 0, and with `caps.usd_per_day` is charged its `--max-budget-usd` ([JOBS.md](JOBS.md#spend)) | none |
+| `act.on_dispatch` | optional: a command (argv, no shell) run once for each act the loop starts, right after it starts, filled with that act's vars (`{id}`, `{session}`, `{lane}`, the item's fields) plus `{machinery}` and `{root}`. Only a dispatch reaches it: an item held, skipped, settling or over a cap never does. Fire and forget; a failure is an `error` event. The review loop uses it for the start reaction on a Slack ask, see [Closing out a review asked for in Slack](#closing-out-a-review-asked-for-in-slack) | none |
 | `act.triage` | optional: `{ cmd?, small_lines?, small_mode?, timeout? }`, deciding before each dispatch whether the act runs `fast`, `full` or not at all (`skip`). See [Triage](#triage) | off |
 | `done.file` | the file a successful act leaves behind; `*` matches within one path segment | required |
 | `done.equals` | fields that file's JSON must have; a list accepts any of its values (a mark that moves on after the act, as `["rendered", "posted"]`, stays done) | none |
@@ -574,6 +575,7 @@ gives them its `budget`, since every lane an item matches contributes its
 hud loop request reviews owner/repo#123 --slack-channel C0000000000 --slack-ts 1765300000.000100
 hud loop sources owner/repo#123             # where it was asked, and whether it closed out
 hud loop sources owner/repo#123 --closed    # you reacted by hand: clear a missed close-out
+hud loop sources owner/repo#123 --start     # the review started: start reaction on each asking message
 hud loop sources --backfill --dry-run       # what slack-watch's done marks would attach
 hud loop sources --backfill --write         # attach them
 ```
@@ -586,10 +588,31 @@ the same message twice is not. Because the ledger belongs to the PR and not
 to a run, a review run again at a new head keeps every message that asked
 for it.
 
+The start reaction (👀) goes on when the review starts, not when it is
+asked for. The review loop's `act.on_dispatch` runs `--start` for each act
+it dispatches:
+
+```json
+"act": { "cmd": [...], "on_dispatch": ["node", "{machinery}/loop.mjs", "sources", "{id}", "--start"] }
+```
+
+`--start` reacts `reactions.start` from `_closeout.json` (default `eyes`)
+on every asking message not already showing it, and writes an `ack` line
+per message, landed or not (a failed one claims nothing and is tried on the
+next dispatch). A PR nobody asked for in Slack reacts nothing, and a message
+that already got its final reaction is not claimed again (a follow-up, or a
+re-review after a fix, starts no new claim on it). An ask that
+is held, skipped, deadlettered before it starts, or merged while the loop
+was stopped never shows a claim. A second message asking for a PR whose
+review is already running has missed that dispatch, so slack-watch gives it
+the start reaction when it records the source. Without `on_dispatch` no
+start reaction is added at all: slack-watch no longer reacts when it
+queues.
+
 When `review_post` posts a review, after every check it already makes, it
 closes the review out. Each Slack source gets one reaction, `approve` for an
 approving review and `comment` for any other. The reaction is the same
-headless, one-tool call slack-watch uses for its 👀 (slack-react.mjs). Then
+headless, one-tool call the start reaction uses (slack-react.mjs). Then
 a `closeout` line is written (what reacted, what failed, `closed_at`), and the
 tool result names the review and each asking message. A reaction that fails
 is recorded and reported, and the post stands. A PR with no source closes as
@@ -599,12 +622,17 @@ The emoji are the workspace's, so they are config, in
 `loops/_closeout.json`:
 
 ```json
-{ "reactions": { "approve": "<emoji>", "comment": "<emoji>" },
+{ "reactions": { "approve": "<emoji>", "comment": "<emoji>",
+                 "start": "eyes", "settled": "heavy_minus_sign" },
+  "remove_tool": "<the Slack MCP tool that removes a reaction>",
   "model": "haiku", "slack_url": "https://<workspace>.slack.com" }
 ```
 
 `slack_url` only builds a permalink for a source recorded without one. With
-no emoji configured, the reaction is recorded as failed, never guessed.
+no `approve` or `comment` emoji configured, that reaction is recorded as
+failed, never guessed. `start` (default `eyes`) and `settled` (default
+`heavy_minus_sign`) have defaults: neither says anything about the review's
+verdict.
 
 A message that asked for several PRs is closed out as one. Its final
 reaction waits until every PR it asked for is settled: posted, merged or
@@ -616,6 +644,46 @@ a message once, under `asks` in `--json`, with its PRs and the ones still
 open. The check runs when a review is posted, so if the last unsettled PR
 merges after the last post, no post comes to finish the message: it stays
 under `asks` with that PR named, and needs a reaction by hand.
+
+### An ask that ends with no post from us
+
+An ask showing our start reaction can end without a review from us: the PR
+merged or closed while the review ran, or after it rendered a verdict that
+was never posted (an approval on a PR already approved, say), or the review
+loop deadlettered or skipped it. Close-out never runs for those, so
+slack-watch closes them out instead. Each discover pass, at most every
+`settle_every_min` (default 15) and only while some message shows our start
+reaction with no final one, it asks of each such message whether every PR
+it asked for is settled:
+
+- posted: a close-out recorded since the start reaction
+- in review: the review loop (the watch config's `loop`) holds it running,
+  queued or settling; it waits, and gh is not asked
+- deadletter or skipped in the review loop: settled, no post
+- otherwise gh is asked: merged, closed or not found is settled with no post;
+  open (a rendered verdict still waits on you) or no answer waits
+
+A message settles when nothing waits and at least one PR got no post. It
+becomes a `settle` item, and its act removes our start reaction and adds
+`reactions.settled`, or, for a message for several PRs where some were
+posted, close-out's final reaction (`approve` when each post approved and
+every other PR merged, `comment` otherwise). This also finishes the message
+close-out leaves under `asks` when its last PR merges after the last post.
+A `settled` line goes to the ledger either way. A message that never got our
+start reaction gets nothing.
+
+Removing a reaction needs a Slack MCP tool that calls `reactions.remove`.
+The Slack connector this was built against has `slack_add_reaction` and no
+remove tool, so none is assumed: name one in `remove_tool`. Without it the
+start reaction stays beside the settled one, and the `settled` line says so
+(`removed: false`, `remove_reason`).
+
+`hud loop status <watch loop>` lists the asks with no post from us: every
+request the watch queued whose PRs have no close-out and whose message has
+no final reaction yet, each PR with the status a loop holds for it, and
+`[our :eyes: still on it]` while our start reaction stands. The heading
+counts the dangling acks: asks showing our start reaction while no loop is
+reviewing any of their PRs.
 
 `hud loop pending` shows each row's sources (`sources` in `--json`, each
 with its permalink). A PR closed out at the head its row is about drops off.
@@ -819,8 +887,10 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
     request`, naming the message as its source (so posting the review closes
     it out there, see
     [Closing out a review asked for in Slack](#closing-out-a-review-asked-for-in-slack)),
-    the message gets 👀 (`reactions.start`), and its thread is watched for
-    `thread_days` (default 7). A PR is yours when it requests your GitHub
+    and its thread is watched for `thread_days` (default 7). The message gets
+    no reaction yet: the review loop adds the start reaction when it
+    dispatches the review (see
+    [Closing out a review asked for in Slack](#closing-out-a-review-asked-for-in-slack)). A PR is yours when it requests your GitHub
     login (`github`, or `gh api user` when unset) or one of `teams` (matched
     with or without the org), or when you have reviewed it before, since a
     review clears the request. A shared channel carries other teams' PRs
@@ -832,7 +902,7 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
     `caps.attempts` of them it is deadlettered, which `notify.outcomes`
     can announce. A direct
     message to you (an IM channel) is exempt: asking you is the request.
-    When nothing in a post is yours there is no queue, no 👀 and no thread,
+    When nothing in a post is yours there is no queue and no thread,
     and the done mark lists each skipped PR with its reason. A reply
     carrying a link, or a second post of the same PR, is not a request.
   - `reply`: someone else's reply in a watched thread. A fix or a re-request
@@ -843,6 +913,10 @@ prints `[]` and nothing else, so an idle watch reaches no session and no chat.
   - `command`: the operator's own line starting with one of the command
     prefixes, in the command channel. It goes to `notify` verbatim, for a
     session to act on.
+  - `settle`: an ask showing our start reaction that ended with no post from
+    us (found by discover, see
+    [An ask that ends with no post from us](#an-ask-that-ends-with-no-post-from-us)):
+    the start reaction comes off and the settled one goes on.
 
 The config file is local and personal (ids and channels live there, never in
 this repo). An example loop definition, with the config at
@@ -884,7 +958,7 @@ and the config:
   "detector": { "model": "haiku", "budget_usd": "0.10" },
   "senders": { "apps": "people", "vip": ["<user id>"], "groups": ["<user group id>"] },
   "max_refs": 20,
-  "reactions": { "start": "eyes" },
+  "settle_every_min": 15,
   "notify": ["<a command that reaches you>", "{text}"]
 }
 ```
@@ -948,7 +1022,8 @@ author or email. Group and team lookups are commands (no model), cached.
 State lives under `$HUD_ROOT/watch/<name>/`: `cursors.json` (discover's),
 `threads/<channel>-<ts>.json` (one per watched thread, written by the act
 that started it, so concurrent acts never share a file), `done/<key>.json`
-(the done marks; a request's names its channel, ts and the PRs it queued) and
+(the done marks; a request's names its channel, ts and the PRs it queued),
+`settle.json` (when discover last asked whether claimed asks settled) and
 `backlog.json`. The cursor moves past every hit a good pass reports, so an ask
 the loop could not take that tick (`concurrent`, a cap, a hold) would never be
 found again. `backlog.json` keeps every item found and not yet acted on, and

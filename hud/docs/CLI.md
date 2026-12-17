@@ -617,6 +617,9 @@ a session a person supervises:
   for the PR gets a reaction (approve, or comment for any other event), and
   the result names the review and each asking message. A failed reaction is
   reported and recorded, never fails the post; close-out sends no message.
+  (The start reaction went on when the review loop dispatched the review, and
+  an ask that ends with no post is closed out by slack-watch; see
+  [Closing out a review asked for in Slack](LOOPS.md#closing-out-a-review-asked-for-in-slack).)
 - `review_request {pr, loop?, source?}` asks a review loop to review the PR
   now, the same as `hud loop request`: through the loop's own checks, not a
   run started beside it. `source` (`{kind: "slack", channel, ts,

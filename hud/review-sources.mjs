@@ -12,6 +12,11 @@
 //   {"type":"closeout","ref":"owner/repo#123","head":"<sha>","event":
 //    "APPROVED","review_url":"<url>","reacted":[...],"failed":[...],
 //    "closed_at":"<iso>"}
+//   {"type":"ack","ref":"owner/repo#123","channel","ts","emoji":"eyes",
+//    "ok":true,"at":"<iso>"}       the start reaction, added at dispatch
+//   {"type":"settled","ref","refs":[...],"channel","ts","kind":"settled",
+//    "emoji","reason","removed":false,"remove_reason"?,"reacted":true,
+//    "failed"?,"at":"<iso>"}       an ask closed out with no post from us
 //
 // Keyed by the PR, not by a run, for two reasons. A request lands before any
 // run exists, and a run's state.json is rebuilt from its event log by
@@ -23,19 +28,24 @@
 // Close-out config is $HUD_ROOT/loops/_closeout.json, workspace-specific and
 // never in code:
 //
-//   { "reactions": { "approve": "<emoji>", "comment": "<emoji>" },
-//     "progress": "<emoji>", "model": "haiku",
+//   { "reactions": { "approve": "<emoji>", "comment": "<emoji>",
+//                    "start"?: "eyes", "settled"?: "heavy_minus_sign" },
+//     "progress": "<emoji>", "model": "haiku", "remove_tool"?: "<mcp tool>",
 //     "slack_url": "https://<workspace>.slack.com" }
 //
 // slack_url only builds a permalink for a source recorded without one.
 // progress (optional) marks a message that asked for several PRs once the
 // first is posted; its final reaction waits for all of them.
+// start (default eyes) goes on when the reviews loop dispatches the review
+// (ackStart); settled (default heavy_minus_sign) on an ask that ended with no
+// post from us (settleAsk), after removing start through remove_tool when
+// one is named.
 // Nothing here posts a message, chooses a verdict or decides to post: close-out
 // runs after a review was posted, and only reacts.
 import fs from "node:fs";
 import path from "node:path";
 import { readJSON } from "./readjson.mjs";
-import { reactArgv, reactOutcome, reactRefusal } from "./slack-react.mjs";
+import { reactArgv, reactOutcome, reactRefusal, unreactArgv } from "./slack-react.mjs";
 
 export const SOURCES_FILE = "_sources.jsonl";
 export const CLOSEOUT_CONFIG = "_closeout.json";
@@ -173,9 +183,11 @@ export function refsOfSource(roots, source) {
 }
 
 /** Whether a reaction at this stage was already added to this message. */
-function reactedAt(roots, source, stage) {
+export function reactedAt(roots, source, stage) {
   for (const root of [].concat(roots)) {
     for (const r of readLedger(root)) {
+      // A settle that reacted is the message's final reaction.
+      if (stage === "final" && r.type === "settled" && r.reacted === true && r.channel === source.channel && r.ts === source.ts) return true;
       if (r.type !== "closeout") continue;
       // A reaction recorded before stages existed was a single PR's final one.
       if ((r.reacted ?? []).some((x) => x.channel === source.channel && x.ts === source.ts && (x.stage ?? "final") === stage)) return true;
@@ -283,6 +295,215 @@ export function closeoutText(c) {
   for (const x of c.waiting ?? []) out.push(`  waiting on ${x.open.join(", ")} before the final reaction on ${x.permalink ?? `${x.channel} ${x.ts}`}`);
   for (const x of c.failed) out.push(`  reaction FAILED on ${x.permalink ?? `${x.channel} ${x.ts}`}: ${x.reason} (the review is posted; react by hand)`);
   return out.join("\n");
+}
+
+// ------------------------------------------------------------------ the claim
+
+/** The start reaction when _closeout.json names none. */
+export const DEFAULT_START = "eyes";
+/** The neutral reaction on an ask that ended with no post from us, when _closeout.json names none. */
+export const DEFAULT_SETTLED = "heavy_minus_sign";
+
+const emojiOr = (v, fallback) => (typeof v === "string" && v ? v : fallback);
+const modelOf = (config) => (typeof config.model === "string" ? config.model : undefined);
+const sameMsg = (a, b) => a.channel === b.channel && a.ts === b.ts;
+
+/**
+ * The start reaction that still stands on a message: its newest `ack` line
+ * that landed, unless a final reaction (a close-out's, or a settle that
+ * reacted) was recorded for the message at or after it. Null otherwise.
+ */
+export function openAck(roots, source) {
+  let ack = null;
+  const lines = [].concat(roots).flatMap((root) => readLedger(root));
+  for (const r of lines) if (r.type === "ack" && r.ok === true && sameMsg(r, source) && (!ack || String(r.at) > String(ack.at))) ack = r;
+  if (!ack) return null;
+  for (const r of lines) {
+    if (r.type === "settled" && r.reacted === true && sameMsg(r, source) && String(r.at) >= String(ack.at)) return null;
+    if (r.type === "closeout" && String(r.closed_at) >= String(ack.at) && (r.reacted ?? []).some((x) => sameMsg(x, source) && (x.stage ?? "final") === "final")) return null;
+  }
+  return ack;
+}
+
+/** Settles tried for this standing start reaction, reacted or not. */
+export function settleAttempts(roots, ack) {
+  let n = 0;
+  for (const root of [].concat(roots)) for (const r of readLedger(root)) if (r.type === "settled" && sameMsg(r, ack) && String(r.at) >= String(ack.at)) n++;
+  return n;
+}
+
+/**
+ * Every message still showing our start reaction with no final one after
+ * it: { channel, ts, emoji, at, refs }, oldest first. Read from the ledger
+ * alone, no network.
+ */
+export function danglingAcks(roots) {
+  const seen = new Map();
+  for (const root of [].concat(roots)) for (const r of readLedger(root)) if (r.type === "ack" && r.ok === true) seen.set(`${r.channel}:${r.ts}`, { kind: "slack", channel: r.channel, ts: r.ts });
+  const out = [];
+  for (const s of seen.values()) {
+    const ack = openAck(roots, s);
+    if (ack) out.push({ channel: s.channel, ts: s.ts, emoji: ack.emoji, at: ack.at, refs: refsOfSource(roots, s) });
+  }
+  return out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+}
+
+/**
+ * Starts the claim on a PR asked for in Slack: the start reaction
+ * (`reactions.start` in _closeout.json, default eyes) on every asking message
+ * not already showing it, and an `ack` line per message, landed or not. The
+ * reviews loop calls this when it dispatches the review (its act.on_dispatch
+ * runs `hud loop sources <ref> --start`), so an ask that is held, skipped or
+ * never started shows no claim. A PR with no source reacts nothing, and a
+ * message that already got its final reaction is not claimed again.
+ *
+ *   run(argv) -> { status, out } (or a promise of it)
+ */
+export async function ackStart({ root, roots = [root], ref, run, now = new Date(), config = closeoutConfig(root) }) {
+  const r = normRef(ref);
+  if (!r) throw new Error(`not a pull request ref: ${JSON.stringify(ref)}`);
+  const emoji = emojiOr(config.reactions?.start, DEFAULT_START);
+  const out = [];
+  for (const s of sourcesFor(roots, r)) {
+    // Already claimed, or already closed out (a follow-up or a re-review
+    // of a PR whose ask got its final reaction claims nothing again).
+    if (s.kind !== "slack" || openAck(roots, s) || reactedAt(roots, s, "final")) continue;
+    let res;
+    try {
+      res = reactOutcome(await run(reactArgv({ channel: s.channel, ts: s.ts, emoji, model: modelOf(config) })));
+    } catch (e) {
+      res = { ok: false, detail: e.message };
+    }
+    const rec = { type: "ack", ref: r, kind: "slack", channel: s.channel, ts: s.ts, emoji, ok: res.ok, ...(res.ok ? {} : { detail: res.detail }), at: now.toISOString() };
+    append(root, rec);
+    out.push(rec);
+  }
+  return out;
+}
+
+const IN_FLIGHT = ["running", "queued", "settling"];
+const ENDED = { MERGED: "merged", CLOSED: "closed", NOT_FOUND: "not found" };
+
+/**
+ * Whether an ask still showing our start reaction has settled, and how, per
+ * PR it asked for:
+ *
+ *   posted       a close-out recorded since the start reaction
+ *   in review    the reviews loop holds it running (or about to): no gh read
+ *   deadletter / skipped   the reviews loop gave it up: settled, no post
+ *   merged / closed / not found   the PR ended before we posted
+ *   open / unread   still ours to post, or gh gave no answer: waits
+ *
+ * Settled when nothing waits and at least one PR got no post from us (a
+ * message whose PRs were all posted is close-out's). `kind` is the reaction
+ * a settle adds: `settled` when nothing was posted, else close-out's final
+ * rule (approve when each post approved and every other PR merged, comment
+ * otherwise).
+ *
+ *   statusOf(ref) -> the reviews loop's item status, or null
+ *   prState(ref)  -> OPEN | MERGED | CLOSED | NOT_FOUND | null
+ */
+export async function askOutcome(roots, source, { statusOf = () => null, prState = async () => null } = {}) {
+  const ack = openAck(roots, source);
+  if (!ack) return { settled: false, kind: null, refs: [] };
+  const refs = [];
+  let waiting = false;
+  for (const q of refsOfSource(roots, { kind: "slack", channel: source.channel, ts: source.ts })) {
+    const posted = closeoutFor(roots, q);
+    if (posted && String(posted.closed_at) >= String(ack.at)) {
+      refs.push({ ref: q, how: "posted", event: posted.event ?? null });
+      continue;
+    }
+    let st = null;
+    try {
+      st = statusOf(q) ?? null;
+    } catch {
+      st = null;
+    }
+    if (IN_FLIGHT.includes(st)) {
+      waiting = true;
+      refs.push({ ref: q, how: "in review" });
+      continue;
+    }
+    if (st === "deadletter" || st === "skipped") {
+      refs.push({ ref: q, how: st });
+      continue;
+    }
+    let pr = null;
+    try {
+      pr = await prState(q);
+    } catch {
+      pr = null;
+    }
+    if (ENDED[pr]) refs.push({ ref: q, how: ENDED[pr] });
+    else {
+      waiting = true;
+      refs.push({ ref: q, how: pr === "OPEN" ? "open" : "unread" });
+    }
+  }
+  const unposted = refs.filter((x) => x.how !== "posted");
+  const settled = !waiting && unposted.length > 0;
+  if (!settled) return { settled, kind: null, refs, ack };
+  const posted = refs.filter((x) => x.how === "posted");
+  const kind = !posted.length ? "settled" : posted.every((x) => reactionFor(x.event) === "approve") && unposted.every((x) => x.how === "merged") ? "approve" : "comment";
+  return { settled, kind, refs, ack };
+}
+
+/**
+ * Closes out an ask that ended with no post from us, so it stops looking
+ * claimed: removes our start reaction (only with `remove_tool` in
+ * _closeout.json, naming the Slack MCP tool that removes a reaction; the
+ * connector exposes none by default, so without it the start reaction stays
+ * and the record says so), then adds one reaction, `reactions.settled`
+ * (default heavy_minus_sign) for kind `settled`, else `reactions.<kind>`.
+ * Writes a `settled` line either way. A message with no standing start
+ * reaction gets nothing: returns null.
+ */
+export async function settleAsk({ root, roots = [root], source, kind = "settled", reason = null, run, now = new Date(), config = closeoutConfig(root) }) {
+  const ack = openAck(roots, source);
+  if (!ack) return null;
+  const refs = refsOfSource(roots, { kind: "slack", channel: source.channel, ts: source.ts });
+  const tool = typeof config.remove_tool === "string" && config.remove_tool ? config.remove_tool : null;
+  const once = async (argvOf) => {
+    try {
+      return reactOutcome(await run(argvOf()));
+    } catch (e) {
+      return { ok: false, detail: e.message };
+    }
+  };
+  let removed = false;
+  let removeReason = null;
+  if (tool) {
+    const res = await once(() => unreactArgv({ channel: source.channel, ts: source.ts, emoji: ack.emoji, tool, model: modelOf(config) }));
+    removed = res.ok;
+    if (!res.ok) removeReason = res.detail;
+  } else removeReason = `no remove_tool in loops/${CLOSEOUT_CONFIG}: the :${ack.emoji}: stays beside the settled reaction`;
+  const emoji = kind === "settled" ? emojiOr(config.reactions?.settled, DEFAULT_SETTLED) : emojiOr(config.reactions?.[kind], null);
+  let reacted = false;
+  let failed = null;
+  if (!emoji) failed = `no reactions.${kind} in loops/${CLOSEOUT_CONFIG}`;
+  else {
+    const res = await once(() => reactArgv({ channel: source.channel, ts: source.ts, emoji, model: modelOf(config) }));
+    reacted = res.ok;
+    if (!res.ok) failed = res.detail;
+  }
+  const rec = {
+    type: "settled",
+    ref: refs[0] ?? ack.ref,
+    refs,
+    channel: source.channel,
+    ts: source.ts,
+    kind,
+    emoji,
+    reason,
+    removed,
+    ...(removeReason ? { remove_reason: removeReason } : {}),
+    reacted,
+    ...(failed ? { failed } : {}),
+    at: now.toISOString(),
+  };
+  append(root, rec);
+  return rec;
 }
 
 /** Whether the HUD holds a review run of owner/repo#N (projects or archive). */

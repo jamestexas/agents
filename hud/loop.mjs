@@ -144,8 +144,10 @@ export {
   stats,
   STATS_SCHEMA,
   statsText,
+  statusText,
   tickNotes,
   treesFor,
+  unpostedAsks,
   UNREPORTED_RUN,
 } from "./loop/report.mjs";
 export {
