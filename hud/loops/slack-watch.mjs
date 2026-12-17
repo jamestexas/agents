@@ -28,7 +28,10 @@
 //         reply    a reply by someone else in a watched thread: a fix or a
 //                  re-request queues each open PR again; a question reaches
 //                  the operator through notify; a thanks, or every PR merged
-//                  or closed, ends the watch
+//                  or closed (or not found), ends the watch
+//                  A request or reply naming a PR gh could not read (rate
+//                  limited, timed out, any error) changes nothing and leaves
+//                  no done mark: it stays pending, and a later tick retries it
 //         command  the operator's own prefixed line in the command channel,
 //                  handed to notify verbatim (a session decides what to do)
 //       and leaves done/<key>.json, the loop's done mark.
@@ -472,29 +475,58 @@ export function backlogMerge(root, name, fresh, { now = new Date(), days = 7, wa
   return keep;
 }
 
+/**
+ * gh's error for a pull request or repository that is not there (or not
+ * visible to the token, which no retry changes): GraphQL's "Could not
+ * resolve to a ..." or an HTTP 404. A rate limit, a timeout or any other
+ * error is not this: it says nothing about the pull request.
+ */
+const NOT_FOUND = /Could not resolve to a (PullRequest|Repository)\b|HTTP 404\b/;
+
+/**
+ * A pull request's state from `gh pr view --json state --jq .state`: OPEN,
+ * MERGED, CLOSED, NOT_FOUND (it is not there), or null when gh did not
+ * answer (rate limited, timed out, any other error).
+ */
+export function prStateFrom(r) {
+  if (r.status !== 0) return NOT_FOUND.test(r.stderr ?? "") ? "NOT_FOUND" : null;
+  return String(r.stdout ?? "").trim() || null;
+}
+
 const defaultPrState = async (ref) => {
   const m = ref.match(/^(.+)#(\d+)$/);
-  if (!m) return null;
-  const r = await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state", "--jq", ".state"]);
-  return r.status === 0 ? r.stdout.trim() : null;
+  // Not a pull request reference: no read would ever find it.
+  if (!m) return "NOT_FOUND";
+  return prStateFrom(await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state", "--jq", ".state"]));
 };
 
-const defaultPrInfo = async (ref) => {
-  const m = ref.match(/^(.+)#(\d+)$/);
-  if (!m) return null;
-  const r = await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state,reviewRequests,latestReviews"]);
-  if (r.status !== 0) return null;
+/**
+ * What an ask needs of a pull request, from `gh pr view --json
+ * state,reviewRequests,latestReviews`: its state and who it requests and
+ * who reviewed it; `{ state: "NOT_FOUND" }` when it is not there; or null
+ * when gh did not answer, or answered with something that is not one.
+ */
+export function prInfoFrom(r) {
+  if (r.status !== 0) return NOT_FOUND.test(r.stderr ?? "") ? { state: "NOT_FOUND" } : null;
+  let v;
   try {
-    const v = JSON.parse(r.stdout);
-    return {
-      state: v.state,
-      // A team comes back as org/slug or a bare slug; a person as a login.
-      requested: (v.reviewRequests ?? []).map((q) => q.login ?? q.slug ?? q.name).filter(Boolean),
-      reviewed: (v.latestReviews ?? []).map((q) => q.author?.login).filter(Boolean),
-    };
+    v = JSON.parse(r.stdout);
   } catch {
     return null;
   }
+  if (!v || typeof v.state !== "string") return null;
+  return {
+    state: v.state,
+    // A team comes back as org/slug or a bare slug; a person as a login.
+    requested: (v.reviewRequests ?? []).map((q) => q.login ?? q.slug ?? q.name).filter(Boolean),
+    reviewed: (v.latestReviews ?? []).map((q) => q.author?.login).filter(Boolean),
+  };
+}
+
+const defaultPrInfo = async (ref) => {
+  const m = ref.match(/^(.+)#(\d+)$/);
+  if (!m) return { state: "NOT_FOUND" };
+  return prInfoFrom(await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state,reviewRequests,latestReviews"]));
 };
 
 const defaultGithubLogin = async () => {
@@ -539,9 +571,26 @@ export async function act({
   // the item's copy is only a fallback.
   const watched = item.kind === "reply" ? readJSON(threadFile(item.channel, item.thread)) : null;
   const refs = watched?.refs ?? String(item.refs ?? "").split(/\s+/).filter((r) => r && r !== "-");
+  // A read that gets no answer (rate limited, timed out, any error) leaves
+  // the item pending: the act throws before it changes anything or leaves
+  // its done mark, so the loop retries it on a later tick and the backlog
+  // keeps offering it. Only an answer settles a PR: open, merged, closed,
+  // or not found.
+  const unread = (list) => new Error(`could not read ${list.join(" ")}; the ask stays pending and is retried on a later tick`);
   const open = async () => {
     const out = [];
-    for (const r of refs) if ((await prState(r)) === "OPEN") out.push(r);
+    const failed = [];
+    for (const r of refs) {
+      let state = null;
+      try {
+        state = await prState(r);
+      } catch {
+        state = null;
+      }
+      if (!state) failed.push(r);
+      else if (state === "OPEN") out.push(r);
+    }
+    if (failed.length) throw unread(failed);
     return out;
   };
   // Each queued PR records the message that asked for it, so posting the
@@ -579,15 +628,28 @@ export async function act({
   } else if (item.kind === "request") {
     // Queue only what is the operator's: a channel shared with other teams
     // carries their PRs too. A direct message (an IM channel) asking the
-    // operator is the request, whoever the PR requests. A PR that can't be
-    // read is not queued: the operator's budget is worth more than a guess.
+    // operator is the request, whoever the PR requests. Every PR is read
+    // before anything is queued: one that gets no answer leaves the whole
+    // ask pending, so the retry starts clean.
     const direct = String(item.channel).startsWith("D");
+    const infos = [];
+    const failed = [];
+    for (const r of refs) {
+      let info = null;
+      try {
+        info = await prInfo(r);
+      } catch {
+        info = null;
+      }
+      if (info?.state) infos.push([r, info]);
+      else failed.push(r);
+    }
+    if (failed.length) throw unread(failed);
     const login = cfg.github ?? (direct ? null : await githubLogin());
     const take = [];
     skipped = [];
-    for (const r of refs) {
-      const info = await prInfo(r);
-      if (!info) skipped.push({ ref: r, reason: "could not read the pull request" });
+    for (const [r, info] of infos) {
+      if (info.state === "NOT_FOUND") skipped.push({ ref: r, reason: "no such pull request" });
       else if (info.state !== "OPEN") skipped.push({ ref: r, reason: `the pull request is ${String(info.state).toLowerCase()}` });
       else if (!direct && !forOperator(info, { login, teams: cfg.teams })) skipped.push({ ref: r, reason: "not requested from you or your teams" });
       else take.push(r);

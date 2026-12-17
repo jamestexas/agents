@@ -21,10 +21,12 @@
 //
 // With --followup, that answer can be drafted: a head you already reviewed
 // whose author (or anyone but a bot or you) replied since, re-requested your
-// review, or resolved a thread you opened, is an item again, with
+// review, is an item again, with
 // `mode: "followup"` and the generation `<head>:followup:<latest activity>`.
 // The act reads the replies, not the code (the review skill's followup
-// mode). With nothing new since your review it stays skipped.
+// mode). With nothing new since your review it stays skipped: a thread of
+// yours resolved since, with no new comment, is not new (GitHub records no
+// comment and no time for it, and there is nothing to answer).
 //
 // Skipped, with the reason, rather than left out, so the loop can say why:
 // drafts; your own pull requests; one you already reviewed at its head; with
@@ -295,13 +297,13 @@ const FOLLOWUP_LIST = 20;
  *   - a re-request of your review (the timeline's request event, or, when
  *     the timeline was not read, a pending request to you, which GitHub
  *     clears when you review);
- *   - a thread you opened that someone else resolved. GitHub does not say
- *     when a thread was resolved, so any such thread counts; it is named in
- *     the generation, so a further resolution re-arms the follow-up and the
- *     same ones do not.
- * `at` is the latest timestamp among them (`since` when only resolutions
- * are new). A resolution by the pull request's author, rather than by you
- * who opened it, is flagged.
+ * `at` is the latest timestamp among them. A thread you opened that someone
+ * else resolved is listed in `resolved`, and flagged when the pull
+ * request's author resolved it rather than you, but it never arms a
+ * follow-up alone: GitHub records a resolution only as `isResolved` and
+ * `resolvedBy` on the thread (no comment, no timeline event, no time), so
+ * it cannot be placed after your review, and it says nothing to answer.
+ * Resolving with a note adds a thread comment, which is a reply.
  */
 export function followupOf(pr, me, since) {
   if (!since) return null;
@@ -316,8 +318,8 @@ export function followupOf(pr, me, since) {
   const resolved = (pr.reviewThreads?.nodes ?? [])
     .filter((t) => t.isResolved && t.opener?.nodes?.[0]?.author?.login === me && t.resolvedBy?.login && t.resolvedBy.login !== me)
     .map((t) => ({ path: t.path ?? null, line: t.line ?? null, by: t.resolvedBy.login, by_author: t.resolvedBy.login === author }));
-  if (!replies.length && !rerequested && !resolved.length) return null;
-  const at = [...replies.map((r) => r.at), ...(rerequested ? [rerequested] : [])].sort().at(-1) ?? since;
+  if (!replies.length && !rerequested) return null;
+  const at = [...replies.map((r) => r.at), ...(rerequested ? [rerequested] : [])].sort().at(-1);
   const flags = resolved
     .filter((r) => r.by_author)
     .map((r) => `your thread at ${r.path ?? "?"}${r.line ? `:${r.line}` : ""} was resolved by the author ${r.by}, not by you`);
@@ -523,8 +525,9 @@ export function toItem(pr, me, weight, opts) {
   // reading the same ones again does not; its mode tells the act which pass.
   const followup = opts.followup && mineAtHead && !pr.isDraft && author !== me ? followupOf(pr, me, lastMine) : null;
   if (followup) {
-    const resolvedKey = followup.resolved.length ? `:resolved:${followup.resolved.map((r) => `${r.path ?? "?"}@${r.line ?? "?"}`).sort().join(",")}` : "";
-    item.generation = `${pr.headRefOid}:followup:${followup.at}${resolvedKey}`;
+    // Not the resolved threads: a resolution after a follow-up ran would
+    // re-arm it with nothing new to say.
+    item.generation = `${pr.headRefOid}:followup:${followup.at}`;
     item.mode = "followup";
     item.followup_since = followup.since;
     item.followup = {

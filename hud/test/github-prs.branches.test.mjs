@@ -71,10 +71,11 @@ test("toItem: a stale block counts several replies as replies", () => {
   assert.match(it.attention, /, 2 replies since$/);
 });
 
-test("toItem: a follow-up's generation names a resolved thread with no path or line as ?@?", () => {
+test("toItem: a resolved thread alone, with no new comment, is no follow-up", () => {
   const thread = { isResolved: true, resolvedBy: { login: "sam" }, opener: { nodes: [{ author: { login: "me" } }] }, comments: { nodes: [] } };
   const it = toItem(pr({ reviews: { nodes: [review("me", "COMMENTED", "2026-06-02T00:00:00Z")] }, reviewThreads: { nodes: [thread] } }), "me", 0, { ...opts, followup: true });
-  assert.equal(it.generation, "h1:followup:2026-06-02T00:00:00Z:resolved:?@?");
+  assert.equal(it.generation, "h1");
+  assert.equal(it.skip, "you reviewed this head");
 });
 
 // ------------------------------------------------------------------- RULES
@@ -109,13 +110,14 @@ test("followupOf: a thread with no comments adds no reply", () => {
 
 test("followupOf: a resolution by the author of a thread with no path or line is flagged with ?", () => {
   const thread = { isResolved: true, resolvedBy: { login: "pat" }, opener: { nodes: [{ author: { login: "me" } }] } };
-  const f = followupOf({ author: { login: "pat" }, reviewThreads: { nodes: [thread] } }, "me", "2026-06-02T00:00:00Z");
+  const f = followupOf({ author: { login: "pat" }, comments: { nodes: [comment("pat", "2026-06-03T00:00:00Z")] }, reviewThreads: { nodes: [thread] } }, "me", "2026-06-02T00:00:00Z");
   assert.deepEqual(f.flags, ["your thread at ? was resolved by the author pat, not by you"]);
 });
 
 test("followupOf: a resolved thread without a path or line records them as null", () => {
   const thread = { isResolved: true, resolvedBy: { login: "sam" }, opener: { nodes: [{ author: { login: "me" } }] } };
-  const f = followupOf({ reviewThreads: { nodes: [thread] } }, "me", "2026-06-02T00:00:00Z");
+  assert.equal(followupOf({ reviewThreads: { nodes: [thread] } }, "me", "2026-06-02T00:00:00Z"), null, "a resolution alone is nothing new");
+  const f = followupOf({ comments: { nodes: [comment("sam", "2026-06-03T00:00:00Z")] }, reviewThreads: { nodes: [thread] } }, "me", "2026-06-02T00:00:00Z");
   assert.deepEqual(f.resolved, [{ path: null, line: null, by: "sam", by_author: false }]);
 });
 
