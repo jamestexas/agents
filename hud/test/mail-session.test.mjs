@@ -230,7 +230,7 @@ function hud(root, args, env = {}, input) {
   return spawnSync("bash", [HUD_CLI, ...args], {
     encoding: "utf8",
     input,
-    env: { ...process.env, HUD_ROOT: root, HUD_PORT: "1", ...env },
+    env: { ...process.env, HUD_ROOT: root, HUD_PORT: "1", HUD_MAIL: "", CLAUDE_CODE_ENTRYPOINT: "cli", ...env },
   });
 }
 

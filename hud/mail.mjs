@@ -687,8 +687,21 @@ function hookSession(flagSession) {
   return sessionName(input?.session_id);
 }
 
+/**
+ * Whether the mail hooks stay silent in this process: HUD_MAIL=off (the
+ * loop sets it on everything it starts), or a headless Claude Code session
+ * (`claude -p` and the SDK report an sdk-* entrypoint; interactive ones say
+ * cli, or name their app). A headless session told to arm a watch would
+ * wait on it forever, never finishing its work.
+ */
+export function hooksOff(env = process.env) {
+  if (String(env.HUD_MAIL ?? "").toLowerCase() === "off") return true;
+  return /^sdk/i.test(String(env.CLAUDE_CODE_ENTRYPOINT ?? ""));
+}
+
 async function hookMain(args) {
   const { flags } = takeFlags(args.slice(1), ["event", "session"]);
+  if (hooksOff()) return;
   const ctx = await context();
   if (!ctx.host) return;
   if (flags.event === undefined) {
@@ -781,6 +794,12 @@ async function watchMain(ctx, args) {
   if (rest.length) throw new Error(`unexpected ${JSON.stringify(rest[0])}`);
   if (!flags.session) throw new Error("--session <name> is required: a watch wakes one session");
   const session = checkSession(flags.session);
+  // A loop's act or any headless session: nobody would ever read what the
+  // watch prints, and waiting on it would keep the session from finishing.
+  if (hooksOff()) {
+    process.stdout.write(`mail watch is off in this session (HUD_MAIL=off or a headless claude): not arming ${session}; carry on with your task\n`);
+    return;
+  }
   const interval = flags.interval === undefined ? DEFAULT_WATCH_S : Number(flags.interval);
   if (!Number.isFinite(interval) || interval <= 0) throw new Error("--interval must be a positive number of seconds");
   const cap = flags.cap === undefined ? WAKE_CAP : Number(flags.cap);

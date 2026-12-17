@@ -55,6 +55,15 @@ import {
 } from "./state.mjs";
 
 /** Whether a file path is the prefix path or inside it, by whole segments. */
+/**
+ * The environment of everything the loop starts (discover, acts, triage,
+ * notify, on_dispatch): the HUD root, and HUD_MAIL=off. An act is often a
+ * headless `claude -p` session, which runs the user's Claude hooks too; the
+ * mail hooks would have it arm `hud mail watch` and wait on mail that never
+ * comes, so the act never finishes. HUD_MAIL=off makes those hooks do nothing.
+ */
+export const childEnv = (root, extra = {}) => ({ ...process.env, HUD_ROOT: root, HUD_MAIL: "off", ...extra });
+
 const under = (file, prefix) => {
   const base = prefix.replace(/\/+$/, "");
   return file === base || file.startsWith(base + "/");
@@ -417,7 +426,7 @@ export function parseItems(stdout) {
 function runDiscover(root, def, argv = def.discover, extra = {}, env = {}) {
   const [cmd, ...args] = argv.map((a) => fill(a, { machinery: MACHINERY, root, ...extra }));
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root, HUD_LOOP_WAIT_FILE: discoverWaitFile(root, def.name), ...env }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd: root, env: childEnv(root, { HUD_LOOP_WAIT_FILE: discoverWaitFile(root, def.name), ...env }), maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
       try {
         resolve(parseItems(stdout));
@@ -685,7 +694,7 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   const argv = def.act.cmd.map((a) => fill(a, vars));
   // The generation goes to the act too, so a mark it writes can name the
   // generation it was for (the review skill's follow-up does).
-  const env = { ...process.env, HUD_ROOT: root, HUD_LOOP_GENERATION: String(item.generation), ...(mode ? { HUD_REVIEW_MODE: mode } : {}) };
+  const env = childEnv(root, { HUD_LOOP_GENERATION: String(item.generation), ...(mode ? { HUD_REVIEW_MODE: mode } : {}) });
   for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
   const dir = logDir(root, def.name);
   fs.mkdirSync(dir, { recursive: true });
@@ -839,7 +848,7 @@ export async function triageFor(root, def, item, { runTriage = execTriage } = {}
   } catch (e) {
     return { mode: "full", why: `triage failed: ${e.message}`, by: "fallback" };
   }
-  const r = await runTriage(argv, triageInput(item), { cwd: expandHome(def.act.cwd) || root, env: { ...process.env, HUD_ROOT: root }, timeout: t.timeout });
+  const r = await runTriage(argv, triageInput(item), { cwd: expandHome(def.act.cwd) || root, env: childEnv(root), timeout: t.timeout });
   const parsed = r.code === 0 ? parseTriage(r.stdout) : null;
   if (!parsed) {
     const why = r.code === 0 ? "printed no {mode, why} line" : String(r.stderr ?? "").trim().split("\n").pop() || `exited ${r.code}`;
@@ -1071,7 +1080,7 @@ function runNotify(root, name, def, n) {
     return;
   }
   const [cmd, ...args] = argv;
-  execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, timeout: MIN }, (err, _out, stderr) => {
+  execFile(cmd, args, { cwd: root, env: childEnv(root), timeout: MIN }, (err, _out, stderr) => {
     if (err) appendEvent(root, name, { event: "error", reason: `notify ${n.id}: ${String(stderr).trim().split("\n").pop() || err.message}` });
   });
 }
@@ -1096,7 +1105,7 @@ function runOnDispatch(root, name, def, id, rec) {
     return;
   }
   const [cmd, ...args] = argv;
-  execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, timeout: 2 * MIN }, (err, _out, stderr) => {
+  execFile(cmd, args, { cwd: root, env: childEnv(root), timeout: 2 * MIN }, (err, _out, stderr) => {
     if (err) appendEvent(root, name, { event: "error", reason: `on_dispatch ${id}: ${String(stderr).trim().split("\n").pop() || err.message}` });
   });
 }

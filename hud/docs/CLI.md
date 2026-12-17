@@ -870,6 +870,13 @@ it adds only `SessionStart`. An existing entry running
 `hud mail --hook --event` counts as installed, so a second run changes nothing.
 A file that is not valid JSON is left alone and reported.
 
+User-level hooks run in every Claude session, headless ones included. The mail
+hooks, and `hud mail watch` itself, stay silent when `HUD_MAIL=off` is set or
+the session is headless (`claude -p` or the SDK, whose
+`CLAUDE_CODE_ENTRYPOINT` starts with `sdk`). A loop sets `HUD_MAIL=off` on
+everything it starts. Without that, an act would be told to arm a watch,
+wait on mail nobody sends, and never finish.
+
 Bare `hud mail` archives a sent message once its reply is back, and prints the
 reply as it does so, so run it after the session has seen the reply, or read
 the reply there.
