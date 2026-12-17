@@ -152,7 +152,8 @@ function cliTree(t) {
   fs.mkdirSync(aCopy, { recursive: true });
   fs.mkdirSync(path.join(claude, "sessions"));
   fs.writeFileSync(path.join(claude, "sessions", "42.json"), JSON.stringify({ pid: 42, sessionId: "sid-orch", name: "orch" }));
-  return { b, aCopy, env: { ...process.env, HUD_ROOT: b, HUD_PORT: "1", HUD_REMOTE_CACHE: cache, CLAUDE_CONFIG_DIR: claude } };
+  // An interactive session's environment, whatever runs the suite (a loop act sets HUD_MAIL=off).
+  return { b, aCopy, env: { ...process.env, HUD_ROOT: b, HUD_PORT: "1", HUD_REMOTE_CACHE: cache, CLAUDE_CONFIG_DIR: claude, HUD_MAIL: "", CLAUDE_CODE_ENTRYPOINT: "cli" } };
 }
 
 test("hud mail --hook --event start arms a named session from the hook's stdin, and is silent otherwise", (t) => {
@@ -195,4 +196,39 @@ test("hud mail watch needs --session", (t) => {
   const r = spawnSync("bash", [HUD_CLI, "mail", "watch"], { encoding: "utf8", env });
   assert.equal(r.status, 1);
   assert.match(r.stderr, /--session <name> is required/);
+});
+
+// ------------------------------------------- headless and loop sessions
+
+test("hooksOff: HUD_MAIL=off or a headless entrypoint silences the hooks; an interactive session is not", async () => {
+  const { hooksOff } = await import("../mail.mjs");
+  assert.equal(hooksOff({ HUD_MAIL: "off" }), true);
+  assert.equal(hooksOff({ HUD_MAIL: "OFF", CLAUDE_CODE_ENTRYPOINT: "cli" }), true);
+  assert.equal(hooksOff({ CLAUDE_CODE_ENTRYPOINT: "sdk-cli" }), true);
+  assert.equal(hooksOff({ CLAUDE_CODE_ENTRYPOINT: "cli" }), false);
+  assert.equal(hooksOff({ CLAUDE_CODE_ENTRYPOINT: "claude-desktop" }), false);
+  assert.equal(hooksOff({}), false);
+});
+
+test("in a loop's act (HUD_MAIL=off) every mail hook prints nothing, and mail watch returns at once without arming", (t) => {
+  const { b, aCopy, env } = cliTree(t);
+  const off = { ...env, HUD_MAIL: "off" };
+  mail({ root: aCopy, host: "a" }, "b/orch", "Wake up");
+  const input = JSON.stringify({ session_id: "sid-orch" });
+  for (const event of ["start", "prompt", "stop"]) {
+    const r = spawnSync("bash", [HUD_CLI, "mail", "--hook", "--event", event], { encoding: "utf8", input, env: off });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "", `${event} prints nothing`);
+  }
+  const watch = spawnSync("bash", [HUD_CLI, "mail", "watch", "--session", "orch", "--interval", "0.1"], { encoding: "utf8", env: off, timeout: 5_000 });
+  assert.equal(watch.status, 0, watch.stderr);
+  assert.match(watch.stdout, /mail watch is off in this session/);
+  assert.equal(fs.existsSync(path.join(b, ".generated", "mail", "watch", "orch.pid")), false, "nothing armed");
+});
+
+test("a headless claude (sdk entrypoint) gets no watch instruction from the start hook", (t) => {
+  const { env } = cliTree(t);
+  const r = spawnSync("bash", [HUD_CLI, "mail", "--hook", "--event", "start"], { encoding: "utf8", input: JSON.stringify({ session_id: "sid-orch" }), env: { ...env, CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, "");
 });

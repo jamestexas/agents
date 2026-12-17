@@ -585,3 +585,10 @@ test("a real triage command reads the item on stdin and its one JSON line decide
   assert.deepEqual([parseTriage(wrapped).mode, parseTriage(wrapped).why], ["skip", "docs only"]);
   assert.equal(parseTriage('{"mode":"deep"}'), null, "not a mode");
 });
+
+test("every act the loop starts runs with HUD_MAIL=off, so the user's mail hooks leave a headless act alone", async (t) => {
+  const act = { cmd: ["node", "-e", "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/env.txt', String(process.env.HUD_MAIL))", "{id}"], timeout: "5m" };
+  const root = loopTree(t, { act });
+  await tickAndSettle(root, [item("o/r#1", { number: 1 })]);
+  assert.equal(fs.readFileSync(path.join(root, "out/env.txt"), "utf8"), "off");
+});
