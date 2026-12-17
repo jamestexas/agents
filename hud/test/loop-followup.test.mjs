@@ -80,25 +80,43 @@ test("a re-request of your review is a trigger, from the timeline or a pending r
   assert.equal(other.skip, "you reviewed this head");
 });
 
-test("a thread you opened that the author resolved is a trigger, and flagged", () => {
-  const thread = (by) => ({
-    isResolved: true,
-    resolvedBy: { login: by },
-    path: "svc/a/x.go",
-    line: 12,
-    opener: { nodes: [{ author: { login: "me", __typename: "User" } }] },
-    comments: { nodes: [reply("me", "2026-06-02T00:00:00Z")] },
-  });
-  const it = toItem(pr({ reviewThreads: { nodes: [thread("octo-author")] } }), "me", 0, FOLLOW);
-  assert.equal(it.mode, "followup");
-  assert.equal(it.generation, `${HEAD}:followup:${MINE_AT}:resolved:svc/a/x.go@12`, "the resolved threads are named, so a further one re-arms");
-  assert.deepEqual(it.followup.resolved, [{ path: "svc/a/x.go", line: 12, by: "octo-author", by_author: true }]);
-  assert.deepEqual(it.followup.flags, ["your thread at svc/a/x.go:12 was resolved by the author octo-author, not by you"]);
-  assert.match(it.attention, /1 resolved by the author/);
-  const byPeer = toItem(pr({ reviewThreads: { nodes: [thread("octo-peer")] } }), "me", 0, FOLLOW);
-  assert.equal(byPeer.mode, "followup");
-  assert.deepEqual(byPeer.followup.flags, [], "resolved by another reviewer: a trigger, not the author's call");
-  assert.equal(toItem(pr({ reviewThreads: { nodes: [thread("me")] } }), "me", 0, FOLLOW).skip, "you reviewed this head", "you resolved it yourself");
+// A resolved thread, as GitHub reports it: isResolved, resolvedBy and a
+// resolutionReason on the thread, and nothing else. Resolving adds no
+// comment, has no timeline event type and carries no time, so the thread's
+// comments are the ones it had before (yours, from an earlier review).
+const resolvedThread = (by) => ({
+  isResolved: true,
+  resolvedBy: { login: by },
+  resolutionReason: null,
+  path: "svc/a/x.go",
+  line: 12,
+  opener: { nodes: [{ author: { login: "me", __typename: "User" } }] },
+  comments: { nodes: [reply("me", "2026-06-01T06:00:00Z")] },
+});
+
+test("your approval at this head, then the author resolves your earlier thread: no follow-up", () => {
+  const reviews = { nodes: [review("me", "COMMENTED", "h0", "2026-06-01T06:00:00Z"), review("me", "APPROVED", HEAD, MINE_AT)] };
+  const it = toItem(pr({ reviews, reviewThreads: { nodes: [resolvedThread("octo-author")] } }), "me", 0, FOLLOW);
+  assert.equal(it.skip, "you reviewed this head", "a resolution says nothing new: there is nothing to answer");
+  assert.equal(it.mode, undefined);
+  assert.equal(it.generation, HEAD);
+  assert.equal(toItem(pr({ reviewThreads: { nodes: [resolvedThread("octo-peer")] } }), "me", 0, FOLLOW).skip, "you reviewed this head", "nor by another reviewer");
+  assert.equal(toItem(pr({ reviewThreads: { nodes: [resolvedThread("me")] } }), "me", 0, FOLLOW).skip, "you reviewed this head", "nor by you");
+});
+
+test("a reply or a review from another person after yours still arms a follow-up; resolved threads ride along", () => {
+  const reviews = { nodes: [review("me", "APPROVED", HEAD, MINE_AT), review("octo-peer", "COMMENTED", HEAD, "2026-06-03T00:00:00Z")] };
+  const byReview = toItem(pr({ reviews, reviewThreads: { nodes: [resolvedThread("octo-author")] } }), "me", 0, FOLLOW);
+  assert.equal(byReview.mode, "followup", "another person's review after yours is new content");
+  assert.equal(byReview.generation, `${HEAD}:followup:2026-06-03T00:00:00Z`, "the generation names activity, not resolutions, so a later resolution does not re-arm");
+  assert.deepEqual(byReview.followup.resolved, [{ path: "svc/a/x.go", line: 12, by: "octo-author", by_author: true }]);
+  assert.deepEqual(byReview.followup.flags, ["your thread at svc/a/x.go:12 was resolved by the author octo-author, not by you"]);
+  assert.match(byReview.attention, /1 reply, 1 of your threads resolved by others since your last review at this head; .* \(1 resolved by the author\)/);
+  // The author resolves with a note: the note is a thread comment after your review.
+  const withNote = { ...resolvedThread("octo-author"), comments: { nodes: [reply("me", "2026-06-01T06:00:00Z"), reply("octo-author", "2026-06-03T00:00:00Z")] } };
+  assert.equal(toItem(pr({ reviewThreads: { nodes: [withNote] } }), "me", 0, FOLLOW).mode, "followup");
+  const bot = toItem(pr({ reviews: { nodes: [review("me", "APPROVED", HEAD, MINE_AT), { ...review("ci-helper[bot]", "COMMENTED", HEAD, "2026-06-03T00:00:00Z"), author: { login: "ci-helper[bot]", __typename: "Bot" } }] }, reviewThreads: { nodes: [resolvedThread("octo-author")] } }), "me", 0, FOLLOW);
+  assert.equal(bot.skip, "you reviewed this head", "a bot's review is not new content");
 });
 
 test("a new reply moves the follow-up generation; the same replies keep it", () => {

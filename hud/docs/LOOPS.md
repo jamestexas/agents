@@ -191,7 +191,7 @@ item not dispatched:
 | `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
 | `<login> approved at this head; still waiting on you` | the pull-request command, an item nobody asked for: another person approved the current head while a review request to you stands. An ask (Slack or `hud loop request`) is not held for this; it is dispatched with `[asked: <login>'s approval at this head does not hold an ask]` |
 | `<login> requested changes at this head; …` | the pull-request command, an asked-for item: another person blocked the current head. A push re-arms the ask, or request again with `--despite-changes-requested` |
-| `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a re-request or a thread of yours resolved by someone else makes it a follow-up item instead |
+| `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a review or a re-request makes it a follow-up item instead; a thread of yours resolved with no new comment does not |
 | anything else | discover's own `skip` reason |
 
 Before dispatching, a pass checks each item's done mark on disk, so work
@@ -491,13 +491,17 @@ turns that into light work:
 
 - **Trigger.** The head is the one your latest review is at, and since that
   review another person (not a bot, not you) replied in a review thread or
-  the conversation, or reviewed; or your review was re-requested; or a
-  thread you opened was resolved by someone other than you. GitHub does not
-  say when a thread was resolved, so any such thread counts, and the
-  generation names the resolved threads.
-- **Generation.** `<head>:followup:<latest activity>` (plus
-  `:resolved:<path@line,...>` when threads were resolved). A new reply
-  re-arms it; reading the same replies again does not. With nothing new the
+  the conversation, or reviewed; or your review was re-requested. A thread
+  you opened that someone resolved is not a trigger on its own: GitHub
+  records a resolution only as `isResolved` and `resolvedBy` on the thread,
+  with no comment, no timeline event and no time, so it cannot be placed
+  after your review, and there is nothing in it to answer. (An approval you
+  posted at this head, then the author resolving your older threads, would
+  otherwise run a follow-up with nothing new to say.) Resolving with a note
+  adds a thread comment, and that is a reply.
+- **Generation.** `<head>:followup:<latest activity>`. A new reply re-arms
+  it; reading the same replies again does not, and neither does a further
+  resolution. With nothing new the
   item stays `skipped — you reviewed this head`, and a push makes it an
   ordinary review again.
 - **Mode.** The item carries `mode: "followup"`, so its act runs with `{mode}`
@@ -508,7 +512,8 @@ turns that into light work:
   recommends a full review when the replies change what the code means.
 - **Item fields.** `followup` holds `since` (your review), `at`, up to 20
   `replies` (`by`, `at`, `kind`), `rerequested_at`, the `resolved` threads
-  (`path`, `line`, `by`, `by_author`) and `flags`, one per thread the
+  (`path`, `line`, `by`, `by_author`; listed when something else armed the
+  follow-up) and `flags`, one per thread the
   author resolved instead of you. `followup_since` is the same time, as a
   string a template can use.
 - **Done mark.** A follow-up leaves its own mark, so the loop needs a done
