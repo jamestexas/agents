@@ -275,6 +275,19 @@ lists:
   unless an explicit `--kind` leaves them out (`--kind budget`,
   `--kind triage` list them alone). A triage skip names the request that
   reviews the item anyway.
+- **fallback**: the review skill recorded a fallback that changed what was
+  posted, or whether anything was (`changed_outcome: true` in
+  [`fallbacks.jsonl`](#fallbacks), other than the intended
+  `request_changes_downgrade`): a gate that held the post or downgraded an
+  APPROVE, a render that fell back to the plain body. One row per pull request
+  and head, with the kind and the reason, listed unless an explicit `--kind`
+  leaves `fallback` out. It drops once it is answered: a review of the
+  operator's at that head submitted after the fallback (a fresh snapshot's
+  reviews, a review run recorded `posted` at that head, or a close-out at that
+  head), or the fresh snapshot showing the pull request merged, closed or
+  moved to another head. A post from before the fallback, such as the
+  downgraded COMMENT itself, does not answer it. Unanswered, it is listed for
+  14 days.
 
 One item held by several loops is one row naming each. Where several trees
 carry one loop's state, the one that ticked last is read. `pending` writes
@@ -774,12 +787,56 @@ Beside the definition, in the tree, so they sync with it:
   upstream asked it to wait (a GitHub rate limit). Until then a pass skips
   discover and requests and fails with that reason; `status` shows it, and
   does not call the old last pass a stopped loop.
+- `fallbacks.jsonl`, at the root of the tree: the fallback ledger
+  ([Fallbacks](#fallbacks)).
 
 An act's output goes to `.generated/loops/<name>/`, which is not content.
 
 The event log is the integration point. Anything that should hear about the
 loop (a terminal, a chat session, a notifier) follows that file; it does not
 need to know how the loop works.
+
+### Fallbacks
+
+Every fallback a loop or the review skill takes appends one line to
+`<root>/fallbacks.jsonl`, so a fallback is never silent and how often each
+kind happens can be counted:
+
+```json
+{ "at": "2026-12-01T11:00:00.000Z", "source": "loop:reviews", "kind": "snapshot_full_sweep",
+  "pr": null, "head": null, "from": "incremental", "to": "full sweep",
+  "reason": "snapshot unreadable (loops/reviews/prs-snapshot.json is not a hud.prs-snapshot/1 document)",
+  "changed_outcome": false }
+```
+
+`source` is `loop:<name>` or `review`; `pr` is `owner/repo#N` when known;
+`reason` is the real error text; `changed_outcome` is true when what got
+posted, or whether anything got posted, differs from the path without the
+fallback. A write that fails is dropped with one line on stderr and never
+breaks the caller. The loops write (`loop/fallbacks.mjs`):
+
+| kind | when | changed_outcome |
+|---|---|---|
+| `snapshot_full_sweep` | an incremental pass was due, and a full sweep ran because the PR snapshot was missing, unreadable, from other queries or flags, or from the future. The scheduled `--full-every` sweep is not a fallback | false |
+| `graphql_budget_lowest` | the reserve check stood on a GraphQL reading lower than the one just taken (a kept one still in force, or an earlier one this pass), or on a kept one when none could be taken | false |
+| `discovery_skipped_reserve` | a pass skipped to leave the `--graphql-reserve` | false |
+| `reserve_check_skipped` | no GraphQL reading could be taken at all, so the pass went ahead without the reserve check | false |
+| `triage_fallback` | `act.triage` failed, timed out or printed no mode, so the act runs in full mode | false |
+
+The review skill writes its own (`gate_downgrade`, `gate_held`,
+`request_changes_downgrade`, `render_fallback`, `rest_recheck`; see its
+SKILL.md) with its own appender: the two sides share the file format, never
+code. A discover records only when its wait file is a loop's
+(`<root>/loops/<name>/discover-wait.json`), so a hand run writes nothing.
+
+`hud loop status <name>` counts today's (the local day its spend line uses):
+this loop's `loop:<name>` records and the `review` records whose pull request
+is one of the loop's items, by kind, with the last one,
+`fallbacks today: 3 (gate_held 1, snapshot_full_sweep 2), last: gate_held
+could not read check runs at <sha>: ... HTTP 503 ... at <iso>`; nothing when
+there were none. The outcome-changing review records are rows in `hud loop
+pending` until answered ([What waits on you](#what-waits-on-you)); the rest
+are only counted.
 
 ## On a card
 
@@ -939,7 +996,9 @@ missing, unreadable, from other queries or flags, or from the future. It
 catches what an incremental pass cannot see: a pull request that left a
 search without moving (between sweeps it stays an item, from its last read,
 and a skipped one if it moved since), and fields GitHub changes without
-bumping `updatedAt` (a thread resolved, a team's members).
+bumping `updatedAt` (a thread resolved, a team's members). A full sweep the
+snapshot forced, rather than the cadence, is a `snapshot_full_sweep` line in
+[`fallbacks.jsonl`](#fallbacks), with which of those it was.
 
 A pull request the probe or a search finds merged or closed leaves the items
 and is remembered under `closed` for 14 days. One that left the search, and

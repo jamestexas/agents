@@ -539,6 +539,19 @@ test("triage skip dispatches nothing, settles the item for this head with its wh
   assert.deepEqual(p.dispatch.map((d) => [d.item.id, d.mode]), [["o/r#1", "full"]], "a new head is triaged again");
 });
 
+test("a triage that fails runs the act in full and records triage_fallback in the tree's fallbacks.jsonl", async (t) => {
+  const root = loopTree(t, { act: { ...MODE_ACT(0.1), triage: TRIAGE() } });
+  const runTriage = stub({ code: 1, stdout: "", stderr: "triage: HTTP 529 overloaded\n" });
+  const p = await tickAndSettle(root, [item("o/r#1", { number: 1, vars: { head: "h1" } })], { runTriage });
+  assert.deepEqual(p.dispatch.map((d) => d.mode), ["full"]);
+  const recs = fs.readFileSync(path.join(root, "fallbacks.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.deepEqual(recs.map((r) => [r.source, r.kind, r.pr, r.from, r.to, r.changed_outcome]), [["loop:example", "triage_fallback", "o/r#1", "triage", "full mode", false]]);
+  assert.match(recs[0].reason, /HTTP 529 overloaded/);
+  // a triage that answers writes nothing more
+  await tickAndSettle(root, [item("o/r#2", { number: 2 })], { runTriage: stub(said("fast")) });
+  assert.equal(fs.readFileSync(path.join(root, "fallbacks.jsonl"), "utf8").trim().split("\n").length, 1);
+});
+
 test("a small Slack ask takes small_mode without running the triage command; a hand request does not", async (t) => {
   const root = loopTree(t, { act: { ...MODE_ACT(0.1), triage: TRIAGE() }, request: ["echo", "{ref}"] });
   const never = async () => {

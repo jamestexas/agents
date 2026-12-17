@@ -30,7 +30,8 @@ import {
   strList,
 } from "./config.mjs";
 import { awaitingMark, discoverWaitLine, globFiles, median, readActs, readDiscoverWait, readState, stateFile } from "./state.mjs";
-import { isClosed, isFresh, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
+import { isClosed, isFresh, prState, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
+import { fallbackStatusLine, outcomeFallbacks } from "./fallbacks.mjs";
 import { diagLine } from "./timeout-diag.mjs";
 
 // ------------------------------------------------------------------ reading
@@ -152,6 +153,10 @@ export function statusText(root, name, store = null, now = new Date()) {
   if (wait) out.push(discoverWaitLine(wait, now));
   const snap = readSnapshot(root, name);
   if (snap) out.push(snapshotLine(snap, now));
+  // Fallbacks taken today (fallbacks.jsonl): this loop's own, and the review
+  // skill's on this loop's items. Nothing when there were none.
+  const fb = fallbackStatusLine(root, name, Object.keys(s.items), { now, tz: def?.hours?.tz ?? null });
+  if (fb) out.push(fb);
   out.push(...tickNotes(s, def, now, { waiting: Boolean(wait) }));
   const asks = unpostedAsks(root, name);
   if (asks.length) {
@@ -398,6 +403,11 @@ function execCheck(argv, { cwd, env }) {
  *   held        held for one of `kinds` by discover's own hold; a team hold
  *               is labelled with who reviewed and which team it waits on
  *   deadletter  the act gave up; nothing retries it until it changes
+ *   fallback    the review skill recorded a fallback that changed what was
+ *               posted (fallbacks.jsonl: a gate downgrade or hold, a render
+ *               that fell back), not yet answered: no post at that head
+ *               since, the pull request not merged or closed (see
+ *               fallbackAnswered)
  *
  * `kinds` defaults to _defaults.json's pending_kinds, else PENDING_KINDS
  * (you and team). The guarantee, which `audit` checks: every rendered,
@@ -426,6 +436,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   }
   const items = [];
   const checks = [];
+  const freshSnaps = [];
   for (const [name, { tree, state }] of [...live].sort(([a], [b]) => a.localeCompare(b))) {
     const { def } = loadDef(tree.root, name);
     // Discovery's snapshot of the loop's pull requests, when it is fresh
@@ -433,6 +444,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
     // answers here instead of a call per row.
     const snapRead = readSnapshot(tree.root, name);
     const snap = def && isFresh(snapRead, def.every, now) ? snapRead : null;
+    if (snap) freshSnaps.push(snap);
     for (const [id, rec] of Object.entries(state.items)) {
       // A merged or closed pull request leaves nothing to do: its rendered
       // result, its hold or its give-up drops out.
@@ -548,6 +560,16 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
     const [, repo, n] = /^(.+)#(\d+)$/.exec(m.ref);
     kept.push({ loop: null, loops: [], store: null, id: m.ref, url: `https://github.com/${repo}/pull/${n}`, title: null, head: m.head ?? null, verdict: null, since: m.at, reason: null, checked: null, unverified: null, kind: "closeout", sources: sourcesOf(m.ref), closed_at: null, closeout_missed: missOf(m) });
   }
+  // Fallbacks that changed what was posted: never silent. One row per pull
+  // request and head until it is answered; listed unless an explicit --kind
+  // leaves `fallback` out.
+  if (showLimit("fallback")) {
+    for (const f of outcomeFallbacks(roots, { now })) {
+      if (fallbackAnswered(f, { roots, snaps: freshSnaps })) continue;
+      const [, repo, n] = /^(.+)#(\d+)$/.exec(f.pr);
+      kept.push({ loop: null, loops: [], store: null, id: f.pr, url: `https://github.com/${repo}/pull/${n}`, title: null, head: f.head ?? null, verdict: null, since: f.at, reason: `${f.kind}: ${f.reason ?? "no reason recorded"}`, label: f.reason ?? null, checked: null, unverified: null, kind: "fallback", fallback: { kind: f.kind, from: f.from ?? null, to: f.to ?? null, reason: f.reason ?? null, at: f.at, count: f.count }, sources: sourcesOf(f.pr), closed_at: null });
+    }
+  }
   const byVerdict = {};
   for (const r of kept) if (r.verdict) byVerdict[r.verdict] = (byVerdict[r.verdict] ?? 0) + 1;
   const byKind = {};
@@ -565,6 +587,40 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
     }
   }
   return { schema: PENDING_SCHEMA, at: now.toISOString(), kinds, items: kept, asks: [...asks.values()], summary: { total: kept.length, by_kind: byKind, by_verdict: byVerdict, closed } };
+}
+
+/**
+ * Whether an outcome-changing fallback (fallbacks.jsonl) no longer waits on
+ * the operator, judged the way pending judges a result: from a fresh
+ * discovery snapshot (merged or closed, its head moved on, or the viewer's
+ * review at that head submitted after the fallback), a review run of the
+ * pull request recorded posted at that head after it, or a close-out at that
+ * head after it. A post from before the fallback (the downgraded COMMENT
+ * itself) does not answer it. Reads only.
+ */
+export function fallbackAnswered(f, { roots, snaps = [] }) {
+  const after = (iso) => typeof iso === "string" && iso > f.at;
+  for (const snap of snaps) {
+    const p = prState(snap, f.pr);
+    if (!p) continue;
+    if (p.state === "MERGED" || p.state === "CLOSED") return true;
+    if (f.head && p.head && p.head !== f.head) return true;
+    if (p.viewer && p.reviews.some((r) => r?.author?.login === p.viewer && r?.commit?.oid === f.head && r?.state && r.state !== "PENDING" && after(r.submittedAt))) return true;
+  }
+  const k = f.pr.toLowerCase();
+  for (const root of roots) {
+    for (const file of globFiles(root, REVIEW_RUNS)) {
+      let data;
+      try {
+        data = JSON.parse(fs.readFileSync(file, "utf8"));
+      } catch {
+        continue;
+      }
+      if (isObject(data) && `${data.repo}#${data.pr}`.toLowerCase() === k && data.head === f.head && isObject(data.posted) && after(data.posted.at)) return true;
+    }
+  }
+  const c = closeoutFor(roots, f.pr);
+  return Boolean(c && c.head && c.head === f.head && after(String(c.closed_at)));
 }
 
 // ------------------------------------------------------------------ audit
@@ -725,7 +781,7 @@ export function pendingText(doc) {
   const short = (h) => (h ? String(h).slice(0, 8) : null);
   const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
   for (const r of doc.items) {
-    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.kind === "triage" ? `skipped by triage${r.head ? ` at ${short(r.head)}` : ""}` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
+    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.kind === "triage" ? `skipped by triage${r.head ? ` at ${short(r.head)}` : ""}` : r.kind === "fallback" ? `fallback ${r.fallback?.kind ?? "?"}${r.head ? ` at ${short(r.head)}` : ""}${r.fallback?.count > 1 ? ` (${r.fallback.count} times)` : ""}` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
     const why = r.kind === "awaiting" ? null : r.kind === "triage" ? `${r.reason ?? ""}${r.loop ? ` (\`hud loop request ${r.loop} ${r.id}\` reviews it anyway)` : ""}` : r.label ?? r.reason;
     out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${why ? `  ${why}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
     if (r.closeout_missed) out.push(`      close-out did not run: ${r.closeout_missed.reason} (react by hand, then \`hud loop sources ${r.id} --closed\`)`);
