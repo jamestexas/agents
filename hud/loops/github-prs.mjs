@@ -74,6 +74,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, readSnapshotFile } from "../loop/snapshot.mjs";
+
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 /** How much of a pull request's description an item carries. */
 const BODY_EXCERPT = 600;
@@ -84,23 +86,34 @@ const BODY_EXCERPT = 600;
  * the last few review requests say when they were made: what a follow-up
  * needs, asked only by a loop that runs follow-ups.
  */
-export function prFields({ followup = false } = {}) {
+export function prFields({ followup = false, ci = false } = {}) {
   const thread = followup
     ? "isResolved resolvedBy { login } path line opener: comments(first: 1) { nodes { author { login __typename } } } comments(last: 20) { nodes { author { login __typename } createdAt } }"
     : "comments(last: 20) { nodes { author { login __typename } createdAt } }";
+  // With --ci, every check on the head comes with the search: a connection
+  // of one commit's checks adds a fraction of a point to a page, where asking
+  // per pull request cost a request each.
+  const rollup = ci ? `statusCheckRollup { state ${CONTEXTS} }` : "statusCheckRollup { state }";
   return `
-      url number title body state isDraft createdAt updatedAt additions deletions headRefOid headRefName
+      id url number title body state isDraft createdAt updatedAt additions deletions headRefOid headRefName
       author { login __typename }
       repository { nameWithOwner }
       files(first: 100) { nodes { path } }
-      commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      commits(last: 1) { nodes { commit { committedDate ${rollup} } } }
       reviewRequests(first: 50) { nodes { requestedReviewer { ... on User { login } ... on Team { combinedSlug } } } }
-      reviews(last: 50) { nodes { author { login __typename } state submittedAt commit { oid } body comments { totalCount } } }
+      reviews(last: 50) { nodes { author { login __typename } state submittedAt url commit { oid } body comments { totalCount } } }
       comments(last: 50) { nodes { author { login __typename } createdAt } }
       reviewThreads(last: 50) { nodes { ${thread} } }${
         followup ? "\n      timelineItems(last: 10, itemTypes: [REVIEW_REQUESTED_EVENT]) { nodes { ... on ReviewRequestedEvent { createdAt requestedReviewer { ... on User { login } } } } }" : ""
       }`;
 }
+
+/** Every check on a head: the statusCheckRollup's contexts, as ciHold reads them. */
+const CONTEXTS = `contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name status conclusion }
+      ... on StatusContext { context state }
+    } }`;
 
 /**
  * Results per page. Each result carries its files, reviews, comments and
@@ -108,10 +121,18 @@ export function prFields({ followup = false } = {}) {
  * search; 20 answers in a few seconds.
  */
 const PAGE = 20;
+/**
+ * Results per page of an incremental search (updated since the last pass).
+ * GraphQL charges a page by the results it asks for, not the ones it gets,
+ * and a five-minute window rarely holds more than a few: a smaller page
+ * costs a quarter as much, and a busy window just reads another page.
+ */
+const SINCE_PAGE = 5;
 
-const searchQuery = (o) => `query($q: String!, $after: String) {
+const searchQuery = (o, first = PAGE) => `query($q: String!, $after: String) {
   viewer { login }
-  search(query: $q, type: ISSUE, first: ${PAGE}, after: $after) {
+  rateLimit { cost }
+  search(query: $q, type: ISSUE, first: ${first}, after: $after) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest { ${prFields(o)} } }
   }
@@ -130,11 +151,7 @@ const PR_REF = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/;
 /** Every check on a pull request's head, asked for only when its rollup is not green. */
 const CHECKS = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) { commits(last: 1) { nodes { commit {
-    statusCheckRollup { contexts(first: 100) { nodes {
-      __typename
-      ... on CheckRun { name status conclusion }
-      ... on StatusContext { context state }
-    } } }
+    statusCheckRollup { ${CONTEXTS} }
   } } } } }
 }`;
 
@@ -291,6 +308,7 @@ export function parseArgs(argv, env = process.env) {
     despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
     followup: false,
     graphqlReserve: GRAPHQL_RESERVE,
+    fullEveryMs: FULL_EVERY_MS,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -320,6 +338,11 @@ export function parseArgs(argv, env = process.env) {
       const n = Number(argv[++i]);
       if (!Number.isInteger(n) || n < 0) throw new Error("--graphql-reserve takes a whole number of points, 0 to turn the check off");
       opts.graphqlReserve = n;
+    } else if (a === "--full-every") {
+      const v = argv[++i];
+      const m = /^(\d+)(s|m|h)$/.exec(v ?? "");
+      if (!m || Number(m[1]) <= 0) throw new Error(`--full-every takes a duration such as 30m or 2h, not ${v}`);
+      opts.fullEveryMs = Number(m[1]) * { s: 1000, m: 60_000, h: 3_600_000 }[m[2]];
     }
     else throw new Error(`unknown argument ${a}`);
   }
@@ -804,16 +827,25 @@ async function graphqlOnce(args) {
   return JSON.parse((await ghApi(args)).body).data;
 }
 
+/** Counts a call and the points GraphQL charged for it (its `rateLimit { cost }`). */
+function charge(account, data) {
+  if (!account) return;
+  account.requests = (account.requests ?? 0) + 1;
+  const cost = data?.rateLimit?.cost;
+  if (Number.isFinite(cost)) account.points = (account.points ?? 0) + cost;
+}
+
 /**
  * Every page of a search, up to MAX_RESULTS: a search answers a page at a time,
  * and an older pull request that sorts past the first page is still waiting.
  */
-export async function searchAll(q, { followup = false, page = (after) => graphql(["api", "graphql", "-f", `query=${searchQuery({ followup })}`, "-f", `q=${q}`, ...(after ? ["-f", `after=${after}`] : [])]) } = {}) {
+export async function searchAll(q, { followup = false, ci = false, first = PAGE, account = null, page = (after) => graphql(["api", "graphql", "-f", `query=${searchQuery({ followup, ci }, first)}`, "-f", `q=${q}`, ...(after ? ["-f", `after=${after}`] : [])]) } = {}) {
   let viewer = null;
   const nodes = [];
   let after = null;
   do {
     const data = await page(after);
+    charge(account, data);
     viewer = data?.viewer ?? viewer;
     nodes.push(...(data?.search?.nodes ?? []));
     const info = data?.search?.pageInfo;
@@ -822,13 +854,17 @@ export async function searchAll(q, { followup = false, page = (after) => graphql
   return { viewer, search: { nodes } };
 }
 
-/** One search, or one named pull request, as { viewer, search: { nodes } }. */
-function gh({ q, pr }, { followup = false } = {}) {
+/**
+ * One search, or one named pull request, as { viewer, search: { nodes } }.
+ * With `since` (an ISO time), only pull requests updated since then, a
+ * smaller page at a time.
+ */
+function gh({ q, pr }, { followup = false, ci = false, since = null, account = null } = {}) {
   let args;
   if (pr) {
     const [, owner, name, number] = PR_REF.exec(pr);
-    args = ["api", "graphql", "-f", `query=${oneQuery({ followup })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
-  } else return searchAll(q, { followup });
+    args = ["api", "graphql", "-f", `query=${oneQuery({ followup, ci })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
+  } else return searchAll(since ? `${q} updated:>=${String(since).replace(/\.\d{3}Z$/, "Z")}` : q, { followup, ci, account, first: since ? SINCE_PAGE : PAGE });
   return graphqlOnce(args).then((data) => {
     const one = data?.repository?.pullRequest;
     // A closed or merged pull request is not a candidate, the same as a search for open ones.
@@ -843,15 +879,21 @@ async function headChecks(item) {
   return data?.repository?.pullRequest?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes ?? [];
 }
 
+/** Whether --ci asks about an item's checks: one the loop could act on whose head is not green. */
+const ciCandidate = (item) => !item.skip && !item.hold && Boolean(item.checks) && item.checks !== "SUCCESS";
+
 /**
  * With --ci, holds each item the loop could act on whose head is not green.
  * Only those are asked about, so a green, skipped or held item costs nothing.
+ * `known(item)` answers the head's checks when they came with the batch (a
+ * list), or undefined to ask `checks`.
  */
-export async function holdForCi(items, opts, checks = headChecks) {
+export async function holdForCi(items, opts, checks = headChecks, known = () => undefined) {
   if (!opts.ci) return items;
   for (const item of items) {
-    if (item.skip || item.hold || !item.checks || item.checks === "SUCCESS") continue;
-    const why = ciHold(await checks(item), opts.reviewGated);
+    if (!ciCandidate(item)) continue;
+    const have = known(item);
+    const why = ciHold(Array.isArray(have) ? have : await checks(item), opts.reviewGated);
     if (why) Object.assign(item, { hold: why, hold_kind: "ci" });
   }
   return items;
@@ -870,6 +912,283 @@ async function teamMembers(group) {
   return pages.flatMap((p) => p.body.split("\n").map((l) => l.trim()).filter(Boolean));
 }
 
+// ------------------------------------------------------------ the snapshot
+//
+// A pass keeps what it read in loops/<name>/prs-snapshot.json (the format is
+// in loop/snapshot.mjs), beside the wait file. Between full sweeps a pass
+// asks GitHub three cheap things instead of every page again: each known
+// pull request's updatedAt, state, head and rollup (a hundred to a call,
+// about a point each), each query's results updated since the last pass,
+// and the full fields of only those that moved. A broken, missing or foreign
+// snapshot means a full sweep.
+
+/** How often a pass reads every page again, by default: catches what an incremental pass cannot see. */
+export const FULL_EVERY_MS = 60 * 60_000;
+/** How far before the last pass an incremental search reaches, for clock skew and GitHub's indexing lag. */
+export const OVERLAP_MS = 2 * 60_000;
+/** How long a merged or closed pull request, or one only watched, is remembered. */
+const KEEP_MS = 14 * 24 * 60 * 60_000;
+/** Pull requests per probe, re-read and checks call. */
+const PROBE_BATCH = 100;
+const REREAD_BATCH = PAGE;
+const CHECKS_BATCH = 50;
+
+export { SNAPSHOT_FILE, SNAPSHOT_SCHEMA };
+
+const refOf = (node) => (node?.repository?.nameWithOwner && Number.isInteger(node.number) ? `${node.repository.nameWithOwner}#${node.number}` : null);
+const rollupOf = (node) => node?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.state ?? null;
+const contextsOf = (node) => {
+  const c = node?.commits?.nodes?.[0]?.commit?.statusCheckRollup?.contexts?.nodes;
+  return Array.isArray(c) ? c : undefined;
+};
+const isClosedState = (st) => st === "MERGED" || st === "CLOSED";
+const isObj = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+
+/** What a snapshot was read with: another set of queries or flags is another snapshot. */
+export const snapshotKey = (queries, opts) =>
+  JSON.stringify({ q: queries.map((x) => [x.q ?? null, x.pr ?? null, x.weight]), followup: Boolean(opts.followup), ci: Boolean(opts.ci), groups: [...(opts.groups ?? [])] });
+
+/** `owner/repo#N` as GraphQL aliases can name it: owner, name, number, or null. */
+const splitRef = (ref) => {
+  const m = PR_REF.exec(ref);
+  return m ? { owner: m[1], name: m[2], number: Number(m[3]) } : null;
+};
+
+/**
+ * One GraphQL call that a failed lookup does not sink: GitHub answers a
+ * missing repository or pull request with an error beside the data, and gh
+ * exits non-zero for it. A rate limit, or a failure with no data, is thrown.
+ */
+async function graphqlPartial(query, account) {
+  let data;
+  try {
+    data = await graphql(["api", "graphql", "-f", `query=${query}`]);
+  } catch (e) {
+    if (!(e instanceof GhError) || rateLimitOf(e.response)) throw e;
+    let body = null;
+    try {
+      body = JSON.parse(e.response?.body ?? "");
+    } catch {
+      body = null;
+    }
+    if (!isObj(body?.data)) throw e;
+    data = body.data;
+  }
+  charge(account, data);
+  return data ?? {};
+}
+
+/** Aliased lookups, `size` to a call: { ref: whatever `fields` selects on the pull request, or null }. */
+async function aliased(refs, size, fields, account, extra = "") {
+  const out = {};
+  let viewer = null;
+  for (let i = 0; i < refs.length; i += size) {
+    const chunk = refs.slice(i, i + size);
+    const parts = chunk.map((ref, j) => {
+      const r = splitRef(ref);
+      return r ? `p${j}: repository(owner: ${JSON.stringify(r.owner)}, name: ${JSON.stringify(r.name)}) { pullRequest(number: ${r.number}) { ${fields} } }` : "";
+    });
+    const data = await graphqlPartial(`query { ${extra} rateLimit { cost } ${parts.join(" ")} }`, account);
+    viewer = data?.viewer?.login ?? viewer;
+    chunk.forEach((ref, j) => (out[ref] = data?.[`p${j}`]?.pullRequest ?? null));
+  }
+  return { viewer, prs: out };
+}
+
+/**
+ * Each pull request's state now, a hundred to a call: { viewer, prs: { ref:
+ * { state, updatedAt, headRefOid, rollup } | null } }. No connection but the
+ * head commit's, so a call costs about a point however many it names.
+ */
+async function ghProbe(refs, { account = null } = {}) {
+  const { viewer, prs } = await aliased(refs, PROBE_BATCH, "state updatedAt headRefOid commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }", account, "viewer { login }");
+  return { viewer: viewer ? { login: viewer } : null, prs: Object.fromEntries(Object.entries(prs).map(([ref, p]) => [ref, p ? { state: p.state ?? null, updatedAt: p.updatedAt ?? null, headRefOid: p.headRefOid ?? null, rollup: rollupOf(p) } : null])) };
+}
+
+/** Every field discovery reads, for the named pull requests, a search page's worth to a call: { ref: node | null }. */
+async function ghReread(refs, { followup = false, ci = false, account = null } = {}) {
+  return (await aliased(refs, REREAD_BATCH, prFields({ followup, ci }), account)).prs;
+}
+
+/** Every check on each head, fifty heads to a call: { ref: contexts | null }. */
+async function ghChecksMany(refs, { account = null } = {}) {
+  const { prs } = await aliased(refs, CHECKS_BATCH, `commits(last: 1) { nodes { commit { statusCheckRollup { ${CONTEXTS} } } } }`, account);
+  return Object.fromEntries(Object.entries(prs).map(([ref, p]) => [ref, p ? contextsOf(p) ?? [] : null]));
+}
+
+/** Refs the loop holds that discovery should keep watching: a held item can leave the search long before its PR merges. */
+function heldRefs(stateFile) {
+  try {
+    const s = JSON.parse(fs.readFileSync(stateFile, "utf8"));
+    return Object.entries(isObj(s?.items) ? s.items : {})
+      .filter(([id, r]) => r?.status === "held" && PR_REF.test(id))
+      .map(([id]) => id);
+  } catch {
+    return [];
+  }
+}
+
+const entryOf = (node, at, member) => ({ updatedAt: node.updatedAt ?? null, state: node.state ?? null, head: node.headRefOid ?? null, rollup: rollupOf(node), member, seen_at: at, node });
+
+/**
+ * One pass against the snapshot: a full sweep when it is due (or the
+ * snapshot cannot be used), else an incremental pass. Answers the items, and
+ * writes the new snapshot (best effort: a snapshot that cannot be written
+ * only means the next pass sweeps in full).
+ */
+async function snapshotPass({ queries, opts, file, stateFile, deps, at, account }) {
+  const { search, probe, reread, checksMany, members, checks } = deps;
+  const iso = new Date(at).toISOString();
+  const key = snapshotKey(queries, opts);
+  const prev = readSnapshotFile(file);
+  const prevAt = Date.parse(prev?.at ?? "");
+  const prevFull = Date.parse(prev?.full_at ?? "");
+  const usable = prev && prev.key === key && Number.isFinite(prevAt) && Number.isFinite(prevFull) && prevAt <= at && prev.queries.length === queries.length && prev.queries.every((x) => Array.isArray(x?.refs));
+  const full = !usable || !probe || !reread || at - prevFull >= opts.fullEveryMs;
+  const prs = {};
+  const closed = {};
+  for (const [ref, c] of Object.entries(prev?.closed ?? {})) if (isObj(c) && at - Date.parse(c.seen_at ?? c.at ?? "") < KEEP_MS) closed[ref] = c;
+  const qrefs = queries.map(() => []);
+  let viewer = usable ? prev.viewer ?? null : null;
+  let read = 0;
+  const fresh = new Set();
+  const close = (ref, state, head, when) => {
+    closed[ref] = { state, at: when ?? iso, head: head ?? null, seen_at: iso };
+    delete prs[ref];
+    for (const list of qrefs) {
+      const i = list.indexOf(ref);
+      if (i >= 0) list.splice(i, 1);
+    }
+  };
+
+  let groupMembers;
+  if (!full && isObj(prev.members) && opts.groups.every((g) => Array.isArray(prev.members[g]))) groupMembers = Object.fromEntries(opts.groups.map((g) => [g, prev.members[g]]));
+  else {
+    groupMembers = {};
+    for (const g of opts.groups) groupMembers[g] = await members(g);
+  }
+
+  if (!full) {
+    for (const [ref, e] of Object.entries(prev.prs)) if (isObj(e) && isObj(e.node)) prs[ref] = { ...e };
+    prev.queries.forEach((x, i) => (qrefs[i] = x.refs.filter((r) => prs[r])));
+  }
+  const since = full ? null : new Date(prevAt - OVERLAP_MS).toISOString();
+  for (const [i, query] of queries.entries()) {
+    const data = await search(query, { followup: opts.followup, ci: opts.ci, since, account });
+    viewer = data?.viewer?.login ?? viewer;
+    const found = [];
+    for (const node of data?.search?.nodes ?? []) {
+      const ref = refOf(node);
+      if (!ref) continue;
+      if (isClosedState(node.state)) {
+        close(ref, node.state, node.headRefOid, node.updatedAt);
+        continue;
+      }
+      prs[ref] = entryOf(node, iso, true);
+      fresh.add(ref);
+      if (!found.includes(ref)) found.push(ref);
+    }
+    qrefs[i] = full ? found : [...found.filter((r) => !qrefs[i].includes(r)), ...qrefs[i]];
+  }
+  read += fresh.size;
+  const member = new Set(qrefs.flat());
+  // What left the search, and what the loop still holds, is watched: kept
+  // with what was last read of it, its state asked each pass.
+  for (const [ref, e] of Object.entries(prev?.prs ?? {})) {
+    if (member.has(ref) || prs[ref] && fresh.has(ref) || !isObj(e) || !isObj(e.node)) continue;
+    if (at - Date.parse(e.seen_at ?? "") < KEEP_MS) prs[ref] = { ...e, member: false };
+  }
+  for (const [ref, e] of Object.entries(prs)) if (!member.has(ref)) prs[ref] = { ...e, member: false };
+  const held = heldRefs(stateFile).filter((r) => !member.has(r) && !closed[r]);
+
+  if (probe) {
+    const ask = [...new Set([...(full ? [] : [...member].filter((r) => !fresh.has(r))), ...Object.keys(prs).filter((r) => !member.has(r)), ...held])];
+    const moved = [];
+    if (ask.length) {
+      const p = await probe(ask, { account });
+      viewer = p?.viewer?.login ?? viewer;
+      for (const ref of ask) {
+        const now = p?.prs?.[ref];
+        if (!isObj(now)) continue;
+        if (isClosedState(now.state)) {
+          close(ref, now.state, now.headRefOid, now.updatedAt);
+          continue;
+        }
+        const e = prs[ref];
+        if (!e) continue; // held, never read: nothing to re-read it into
+        if (!member.has(ref)) {
+          prs[ref] = { ...e, updatedAt: now.updatedAt ?? e.updatedAt, state: now.state ?? e.state, head: now.headRefOid ?? e.head, rollup: now.rollup ?? null };
+          continue;
+        }
+        if (now.updatedAt !== (e.node.updatedAt ?? null) || now.headRefOid !== (e.node.headRefOid ?? null) || (now.rollup ?? null) !== rollupOf(e.node)) moved.push(ref);
+      }
+    }
+    if (moved.length && reread) {
+      const got = await reread(moved, { followup: opts.followup, ci: opts.ci, account });
+      for (const ref of moved) {
+        const node = got?.[ref];
+        if (!isObj(node)) continue;
+        if (isClosedState(node.state)) {
+          close(ref, node.state, node.headRefOid, node.updatedAt);
+          continue;
+        }
+        prs[ref] = entryOf(node, iso, true);
+        fresh.add(ref);
+        read += 1;
+      }
+    }
+  }
+
+  opts.members = groupMembers;
+  const results = queries.map((query, i) => ({ data: { viewer: viewer ? { login: viewer } : null, search: { nodes: qrefs[i].map((r) => prs[r]?.node).filter(Boolean) } }, weight: query.weight }));
+  const items = merge(results, opts);
+  // --ci: a head's checks come with every node read this pass. A reused
+  // node's checks may have moved without its updatedAt: every such head
+  // the rules would ask about is asked again, in one batch.
+  const known = new Map();
+  if (opts.ci) {
+    const byId = new Map(items.map((it) => [it.id, it]));
+    for (const ref of member) {
+      const c = contextsOf(prs[ref]?.node);
+      if (c && fresh.has(ref)) known.set(ref, c);
+    }
+    const stale = [...member].filter((r) => !known.has(r) && byId.get(r) && ciCandidate(byId.get(r)));
+    if (stale.length && checksMany) {
+      const got = await checksMany(stale, { account });
+      for (const ref of stale) {
+        if (!Array.isArray(got?.[ref])) continue;
+        known.set(ref, got[ref]);
+        const roll = prs[ref]?.node?.commits?.nodes?.[0]?.commit?.statusCheckRollup;
+        if (isObj(roll)) roll.contexts = { nodes: got[ref] };
+      }
+    }
+  }
+  await holdForCi(items, opts, checks, (item) => known.get(item.id));
+
+  const snap = {
+    schema: SNAPSHOT_SCHEMA,
+    key,
+    viewer,
+    at: iso,
+    full_at: full ? iso : prev.full_at,
+    full_every_ms: opts.fullEveryMs,
+    members: groupMembers,
+    queries: queries.map((query, i) => ({ q: query.q, weight: query.weight, refs: qrefs[i] })),
+    prs,
+    closed,
+    last_pass: { mode: full ? "full" : "incremental", reread: read, reused: [...member].filter((r) => !fresh.has(r)).length, requests: account.requests ?? 0, points: account.points ?? 0, at: iso },
+  };
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(snap) + "\n");
+    fs.renameSync(tmp, file);
+  } catch {
+    // The items stand; the next pass sweeps in full.
+  }
+  return items;
+}
+
 /**
  * One pass. A rate-limit refusal from GitHub is named (primary or secondary,
  * which resource, until when) and, when the loop gave a wait file
@@ -878,18 +1197,44 @@ async function teamMembers(group) {
  * A pass that gets through removes the file, so the next refusal starts
  * from the shortest wait again.
  */
-export async function main(argv, { search = gh, members = teamMembers, checks = headChecks, quota = graphqlQuota, waitFile = process.env.HUD_LOOP_WAIT_FILE || null, now = () => Date.now() } = {}) {
+export async function main(
+  argv,
+  {
+    search = gh,
+    // The batched readers an incremental pass needs. Real GitHub when the
+    // search is; a caller that stubs the search and not these gets a full
+    // read every pass, as before snapshots.
+    probe = search === gh ? ghProbe : null,
+    reread = search === gh ? ghReread : null,
+    checksMany = search === gh ? ghChecksMany : null,
+    members = teamMembers,
+    checks = headChecks,
+    quota = graphqlQuota,
+    waitFile = process.env.HUD_LOOP_WAIT_FILE || null,
+    now = () => Date.now(),
+  } = {},
+) {
   const { queries, opts } = parseArgs(argv);
   const quotaFile = quotaFileFor(waitFile);
+  // The snapshot sits beside the wait file, so only a loop's discover keeps
+  // one; a --pr lookup (the loop's request command) reads what it names.
+  const snapFile = waitFile && queries.every((x) => x.q) ? path.join(path.dirname(waitFile), SNAPSHOT_FILE) : null;
   let items;
   try {
     await checkQuota(opts.graphqlReserve, () => lowestQuota(quota, { file: quotaFile, now: now() }));
-    // Each --group resolved once per pass, so an item can say which groups its author is in.
-    opts.members = {};
-    for (const g of opts.groups) opts.members[g] = await members(g);
-    const results = [];
-    for (const query of queries) results.push({ data: await search(query, { followup: opts.followup }), weight: query.weight });
-    items = await holdForCi(merge(results, opts), opts, checks);
+    if (snapFile) {
+      const deps = { search, probe, reread, checksMany, members, checks };
+      items = await snapshotPass({ queries, opts, file: snapFile, stateFile: path.join(path.dirname(waitFile), "state.json"), deps, at: now(), account: { requests: 0, points: 0 } });
+    } else {
+      // Each --group resolved once per pass, so an item can say which groups its author is in.
+      opts.members = {};
+      for (const g of opts.groups) opts.members[g] = await members(g);
+      const results = [];
+      for (const query of queries) results.push({ data: await search(query, { followup: opts.followup, ci: opts.ci }), weight: query.weight });
+      const known = new Map();
+      for (const { data } of results) for (const node of data?.search?.nodes ?? []) if (refOf(node) && contextsOf(node)) known.set(refOf(node), contextsOf(node));
+      items = await holdForCi(merge(results, opts), opts, checks, (item) => known.get(item.id));
+    }
   } catch (e) {
     const at = now();
     // A refusal is the truth; read a few times so a budget at 0 shows itself.
