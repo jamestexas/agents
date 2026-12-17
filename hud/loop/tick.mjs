@@ -53,6 +53,7 @@ import {
   requestsFile,
   writeState,
 } from "./state.mjs";
+import { listProcesses as psList, timeoutDiag } from "./timeout-diag.mjs";
 
 /** Whether a file path is the prefix path or inside it, by whole segments. */
 /**
@@ -574,6 +575,9 @@ function settle(root, def, state, id, why, ended = null) {
   // back, so there both are null: unknown, not a clean exit.
   rec.exit = ended?.exit ?? null;
   rec.signal = ended?.signal ?? null;
+  // What a timed-out act was doing when it was killed (see timeout-diag.mjs).
+  delete rec.timeout_diag;
+  if (ended?.timeout_diag) rec.timeout_diag = ended.timeout_diag;
   let spent = {};
   let cost = null;
   let charged = null;
@@ -609,6 +613,7 @@ function settle(root, def, state, id, why, ended = null) {
       ...(rec.mode ? { mode: rec.mode } : {}),
       ...(rec.triage ? { triage: { mode: rec.triage.mode, by: rec.triage.by, why: rec.triage.why } } : {}),
       ...(mark ? { mark: path.relative(root, mark.file) } : {}),
+      ...(rec.timeout_diag ? { timeout_diag: rec.timeout_diag } : {}),
     });
   } catch {
     /* the ledger is a record, not the outcome */
@@ -684,7 +689,7 @@ export function stillRunning(rec, timeoutMs, { now = Date.now(), machine = machi
   return rec.pid ? isAlive(rec.pid) : true;
 }
 
-function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null }, onExit) {
+function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null }, onExit, { listProcesses = psList } = {}) {
   const session = crypto.randomUUID();
   // Template values, last wins: the item's own fields, the loop's vars, the
   // lane's vars, then the act's session, lane and root, and the triage's
@@ -724,6 +729,13 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   children.set(item.id, child);
   const timer = setTimeout(() => {
     child.timedOut = true;
+    // What it was doing, taken before the kill ends it. Best effort: a
+    // diagnosis that fails is noted on it, never a reason not to kill.
+    try {
+      child.timeoutDiag = timeoutDiag({ pid: child.pid, log, session, env, listProcesses });
+    } catch (e) {
+      child.timeoutDiag = { children: null, log_idle_s: null, transcript_idle_s: null, errors: [e.message] };
+    }
     child.kill("SIGTERM");
   }, def.act.timeout);
   timer.unref();
@@ -733,7 +745,7 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   child.on("exit", (code, signal) => {
     clearTimeout(timer);
     children.delete(item.id);
-    onExit(item.id, child.spawnError ? `could not start: ${child.spawnError}` : child.timedOut ? `timed out after ${def.act.timeout / MIN}m` : code ? `exited ${code}` : signal ? `killed by ${signal}` : null, { exit: code, signal });
+    onExit(item.id, child.spawnError ? `could not start: ${child.spawnError}` : child.timedOut ? `timed out after ${def.act.timeout / MIN}m` : code ? `exited ${code}` : signal ? `killed by ${signal}` : null, { exit: code, signal, ...(child.timeoutDiag ? { timeout_diag: child.timeoutDiag } : {}) });
   });
 }
 
@@ -868,7 +880,7 @@ export async function triageFor(root, def, item, { runTriage = execTriage } = {}
  * One pass: reap, discover, plan, dispatch. With dryRun, discover and plan
  * run and nothing is written or started. Returns the plan.
  */
-export async function tick(root, name, { dryRun = false, discover = runDiscover, discoverOne, now = new Date(), onSettled, runTriage } = {}) {
+export async function tick(root, name, { dryRun = false, discover = runDiscover, discoverOne, now = new Date(), onSettled, runTriage, listProcesses } = {}) {
   const { def, errors } = loadDef(root, name);
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
@@ -1017,7 +1029,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       settle(root, def, current, id, why, ended);
       writeState(root, name, current);
       onSettled?.(id);
-    });
+    }, listProcesses ? { listProcesses } : {});
     runOnDispatch(root, name, def, d.item.id, p.state.items[d.item.id]);
   }
   for (const [id, ref] of requestedIds) {

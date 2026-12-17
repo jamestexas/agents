@@ -232,3 +232,35 @@ test("a headless claude (sdk entrypoint) gets no watch instruction from the star
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, "");
 });
+
+// Both ways a session is told it gets no mail hooks: the loop's HUD_MAIL=off,
+// and a headless claude's sdk-* entrypoint. Each case gets its own tree with
+// mail waiting for the session, so every event has something it would print
+// (the prompt and stop hooks the mail, the start hook the watch instruction),
+// and one event's surfacing cannot hide another's.
+const OFF = { "HUD_MAIL=off": { HUD_MAIL: "off" }, "CLAUDE_CODE_ENTRYPOINT=sdk-cli": { CLAUDE_CODE_ENTRYPOINT: "sdk-cli" } };
+
+for (const [label, over] of Object.entries(OFF)) {
+  for (const event of ["start", "prompt", "stop"]) {
+    test(`with ${label}, the ${event} hook prints nothing and exits 0, though mail waits`, (t) => {
+      const { aCopy, env } = cliTree(t);
+      mail({ root: aCopy, host: "a" }, "b/orch", "Wake up");
+      const r = spawnSync("bash", [HUD_CLI, "mail", "--hook", "--event", event], { encoding: "utf8", input: JSON.stringify({ session_id: "sid-orch" }), env: { ...env, ...over }, timeout: 10_000 });
+      assert.equal(r.status, 0, r.stderr);
+      assert.equal(r.stdout, "");
+    });
+  }
+
+  test(`with ${label}, hud mail watch says it is off and returns at once, holding no claim`, (t) => {
+    const { b, env } = cliTree(t);
+    const began = Date.now();
+    // No mail for orch: a watch that armed would wait. The spawn timeout
+    // kills it (the CLI execs node, so nothing is left behind) and fails here.
+    const r = spawnSync("bash", [HUD_CLI, "mail", "watch", "--session", "orch", "--interval", "0.1"], { encoding: "utf8", env: { ...env, ...over }, timeout: 4_000 });
+    assert.equal(r.signal, null, `the watch waited until killed; stdout: ${r.stdout}`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /mail watch is off in this session/);
+    assert.ok(Date.now() - began < 4_000, "returned without waiting");
+    assert.equal(fs.existsSync(path.join(b, ".generated", "mail", "watch", "orch.pid")), false, "no claim file");
+  });
+}
