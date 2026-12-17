@@ -810,10 +810,15 @@ test('every GitHub write in the skill\'s scripts is post.mjs send\'s one call', 
 const GATED = (extra = '') => POLICY.replace('own: stage', `own: stage\napprove_gate_check: Example gate${extra}`);
 const run_ = (name, over = {}) => ({ name, status: 'completed', conclusion: 'success', output: { title: null }, ...over });
 /** gh that answers pr view/graphql like fakeGh, and check-runs from a sequence of polls. */
-const gateGh = (polls, { fail = false, over = {} } = {}) => {
+const gateGh = (polls, { fail = false, over = {}, headAfter = () => HEAD } = {}) => {
   const base = fakeGh(over);
   let i = 0;
   const fn = (args, input) => {
+    if (args[0] === 'api' && args[1] === 'repos/owner/repo/pulls/1') {
+      base.calls.push({ args, input });
+      const sha = headAfter(i);
+      return sha ? { status: 0, stdout: JSON.stringify({ number: 1, state: 'open', head: { sha } }), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' };
+    }
     const p = args.find((a) => typeof a === 'string' && a.includes('/check-runs'));
     if (p) {
       base.calls.push({ args, input });
@@ -941,4 +946,36 @@ test('gate: a COMMENT or REQUEST_CHANGES is never gated, and the gate never turn
     assert.equal(sentEvent(gh), verdict);
     assert.equal(gh.calls.filter((c) => c.args.some((a) => String(a).includes('check-runs'))).length, 0);
   }
+});
+
+test('gate: the head moving during the wait downgrades to COMMENT, reason recorded', () => {
+  const c = clock();
+  // the gated check completes on the second poll; by then the head has moved
+  const gh = gateGh([[], [run_('Example gate')]], { headAfter: (polls) => (polls >= 2 ? 'def456' : HEAD) });
+  const run = staged({ policy: GATED() });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {}, gate: { now: c.now, sleep: c.sleep, intervalMs: 1000 } });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.equal(r.gate.approve, false);
+  assert.equal(r.gate.reason, `head moved during gate wait (${HEAD} -> def456)`);
+  assert.match(fs.readFileSync(path.join(run, 'work', 'post.gate.json'), 'utf8'), /head moved during gate wait/);
+  const reread = gh.calls.filter((x) => x.args[1] === 'repos/owner/repo/pulls/1');
+  assert.equal(reread.length, 1, 'the head is re-read over REST once, after the wait');
+  assert.ok(!reread[0].args.includes('graphql'));
+});
+
+test('gate: an unreadable head after the wait fails closed to COMMENT; an unmoved head approves', () => {
+  const gh = gateGh([[run_('Example gate')]], { headAfter: () => null });
+  const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(gh), 'COMMENT');
+  assert.match(r.gate.reason, /could not re-read the head after the gate.*HTTP 502/);
+  const still = gateGh([[run_('Example gate')]]);
+  sendTo(staged({ policy: GATED() }), HEAD, { runGh: still, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(still), 'APPROVE');
+});
+
+test('gate unset: no head re-read', () => {
+  const gh = gateGh([[]]);
+  sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(gh.calls.filter((x) => x.args[1] === 'repos/owner/repo/pulls/1').length, 0);
 });

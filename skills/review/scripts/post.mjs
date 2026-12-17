@@ -117,7 +117,8 @@
 //
 // The approval gate never refuses and never blocks: when it holds an APPROVE
 // back (a gated check missing or pending at the deadline, approved already at
-// the head, a blocking check not success, or check runs unreadable), send
+// the head, a blocking check not success, check runs unreadable, or the head
+// moved off the staged one by the end of the wait, re-read over REST), send
 // posts the same body and findings as a COMMENT, prints `gate: ...` and writes
 // the reason to work/post.gate.json. Globs: `*` stays within a `/` segment,
 // `**` spans segments, a bare name is exact. Check runs are read over REST.
@@ -577,6 +578,17 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   let gate;
   if (event === 'APPROVE' && gateConfigured(policy)) {
     gate = approvalGate(policy, { runGh, repo: payload.repo, head: now.headRefOid, ...gateOpts });
+    // The wait can be minutes: before approving, ask again over REST whether
+    // the head is still the one staged. Moved or unreadable, a COMMENT.
+    if (gate.approve) {
+      try {
+        const sha = readPull(runGh, payload.repo, payload.pr).head?.sha;
+        if (sha !== payload.head) gate = { ...gate, approve: false, reason: `head moved during gate wait (${payload.head} -> ${sha ?? 'unknown'})` };
+      } catch (e) {
+        if (!(e instanceof RestError)) throw e;
+        gate = { ...gate, approve: false, reason: `could not re-read the head after the gate: ${e.message}` };
+      }
+    }
     if (!gate.approve) event = 'COMMENT';
     try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event }, null, 2)}\n`); } catch { /* the result still carries it */ }
   }

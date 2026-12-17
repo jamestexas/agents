@@ -1195,7 +1195,9 @@ comes from the policy; with none of them set, nothing changes.
   go out as a COMMENT, `send` prints `gate: APPROVE posted as COMMENT:
   <reason>`, and `work/post.gate.json` records it: a gated check missing or
   pending at the deadline, approved already at the head, a blocking check not
-  success, or check runs that could not be read. A COMMENT or REQUEST_CHANGES
+  success, check runs that could not be read, or a head that moved off the
+  staged one during the wait (re-read over REST once the gate has passed:
+  `head moved during gate wait (<old> -> <new>)`). A COMMENT or REQUEST_CHANGES
   verdict is never gated.
 
 ```yaml
