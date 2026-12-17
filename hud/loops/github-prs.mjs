@@ -162,6 +162,46 @@ export function ciHold(contexts, reviewGated = REVIEW_GATED) {
   return null;
 }
 
+/**
+ * GraphQL points a pass leaves untouched for you. The hourly GraphQL budget
+ * is per account, shared by this loop, `gh` at your prompt and every other
+ * tool; a pass that would start below this many remaining fails instead,
+ * naming the reset, so the loop never spends the last of it.
+ */
+export const GRAPHQL_RESERVE = 500;
+
+/**
+ * Refuses a pass when the account's GraphQL budget is below the reserve.
+ * `quota` answers { remaining, limit, reset } (reset in epoch seconds); an
+ * answer it cannot get is not a reason to stop, so the pass goes ahead.
+ */
+export async function checkQuota(reserve, quota) {
+  if (!reserve) return;
+  let q;
+  try {
+    q = await quota();
+  } catch {
+    return;
+  }
+  if (!q || !Number.isFinite(q.remaining) || q.remaining >= reserve) return;
+  const at = Number.isFinite(q.reset) ? new Date(q.reset * 1000).toISOString().slice(11, 16) : "the next hour";
+  throw new Error(`GitHub GraphQL budget low: ${q.remaining} of ${q.limit ?? "?"} left until ${at} UTC; this pass leaves the rest for you (--graphql-reserve ${reserve})`);
+}
+
+/** The account's GraphQL budget, through `gh api rate_limit`, which costs none of it. */
+function graphqlQuota() {
+  return new Promise((resolve, reject) => {
+    execFile("gh", ["api", "rate_limit", "--jq", ".resources.graphql"], { timeout: 30_000 }, (err, stdout) => {
+      if (err) return reject(err);
+      try {
+        resolve(JSON.parse(stdout));
+      } catch (e) {
+        reject(e);
+      }
+    });
+  });
+}
+
 export function parseArgs(argv, env = process.env) {
   const queries = [];
   const opts = {
@@ -177,6 +217,7 @@ export function parseArgs(argv, env = process.env) {
     requestSource: env?.HUD_LOOP_REQUEST_SOURCE === "slack" ? "slack" : "hand",
     despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
     followup: false,
+    graphqlReserve: GRAPHQL_RESERVE,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -209,6 +250,11 @@ export function parseArgs(argv, env = process.env) {
     } else if (a === "--despite-changes-requested") opts.despiteChangesRequested = true;
     else if (a === "--followup") opts.followup = true;
     else if (a === "--review-gated") opts.reviewGated = new RegExp(argv[++i], "i");
+    else if (a === "--graphql-reserve") {
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 0) throw new Error("--graphql-reserve takes a whole number of points, 0 to turn the check off");
+      opts.graphqlReserve = n;
+    }
     else throw new Error(`unknown argument ${a}`);
   }
   if (!queries.length || queries.some((q) => !q.q && !q.pr)) throw new Error("give at least one --query or --pr");
@@ -612,8 +658,9 @@ function teamMembers(group) {
   });
 }
 
-export async function main(argv, { search = gh, members = teamMembers, checks = headChecks } = {}) {
+export async function main(argv, { search = gh, members = teamMembers, checks = headChecks, quota = graphqlQuota } = {}) {
   const { queries, opts } = parseArgs(argv);
+  await checkQuota(opts.graphqlReserve, quota);
   // Each --group resolved once per pass, so an item can say which groups its author is in.
   opts.members = {};
   for (const g of opts.groups) opts.members[g] = await members(g);

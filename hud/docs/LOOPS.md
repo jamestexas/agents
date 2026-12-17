@@ -661,6 +661,7 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
                                       [--ci] [--review-gated <regex>]
                                       [--requested] [--request-source slack|hand]
                                       [--despite-changes-requested] [--followup]
+                                      [--graphql-reserve N]
 ```
 
 - **id** `owner/repo#N`; **generation** the head commit, so only a push is
@@ -716,6 +717,12 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   wins, in the order of the exported `RULES` table in
   `loops/github-prs.mjs`; each rule there carries a one-line `why`. That
   table, not this list, is the order.
+- **GraphQL reserve** (`--graphql-reserve N`, default 500, `0` off): the
+  hourly GraphQL budget is per account, shared with `gh` at your prompt and
+  every other tool. A pass that would start with fewer points left fails
+  before any search, `GitHub GraphQL budget low: R of L left until HH:MM UTC`,
+  so the loop never spends the last of it. Asking costs nothing
+  (`gh api rate_limit`); if it cannot ask, the pass goes ahead.
 
 ### `loops/slack-watch.mjs`
 
