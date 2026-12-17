@@ -14,7 +14,13 @@ page, so no copy of a board needs writing anywhere else.
 
 The JSON is the **agent projection**: a session answers "where is X?" by
 reading it, with the source attached, and never by scraping a page. The
-markdown is the **human projection**, rendered from the JSON and nothing else.
+markdown is the **human projection**, rendered from the JSON and, for one
+thing only, from its sibling boards: a row marked `external` takes its status
+and url from the board in the same folder that owns it (see
+[A project's boards as a tree](#a-projects-boards-as-a-tree)). `render` and
+`build` record that resolved status in the JSON they write, so the two agree
+when written; the page re-resolves on every read, so if the owner changes
+later, the page follows it before the JSON is rewritten.
 Neither is hand-edited; the thing to edit is the producer that writes the
 JSON. The HUD itself knows nothing about what a row is. A row may be a
 writer, a ticket, a bead, a service, a person's queue; the shape is the same.
@@ -52,14 +58,14 @@ writer, a ticket, a bead, a service, a person's queue; the shape is the same.
 | --- | --- | --- |
 | `schema` | yes | Always `hud.board/1`. |
 | `title` | yes | The page title. |
-| `generated` | yes | ISO-8601. When the producer ran; the page prints it and the history snapshot is named by it. |
+| `generated` | yes | An ISO-8601 instant, `YYYY-MM-DDThh:mm:ss`, optional fraction, then `Z` or `±hh:mm`; anything looser (`1/2/2026`, a date alone, trailing text) is refused. When the producer ran; the page prints it and the history snapshot is named by it, in UTC. |
 | `tags` | no | Extra tags for the page's frontmatter; `board` is always added. |
 | `layout` | no | `LR` (default) or `TD`: the direction of the rendered graph. Use `TD` when the graph fans out into many parallel branches. |
 | `group_by` | no | A declared column id. Rows are grouped by runs of equal values in that column, in row order (sort the rows to group them; a row with no value groups under `(none)`). The graph becomes an overview, one node per group with its size and status mix, edges between groups folded into one per pair and labelled with their count. Below it, each group is a collapsible section with its own graph and its rows of the table; an edge leaving the group ends at a dashed stub naming the other row. Clicking a group in the overview, or a stub, opens that section. The first section starts open, and a section's graph is drawn when it first opens. |
 | `sources` | no | Where the producer looked: `kind` (git, gh, linear, beads, tf, …), `ref`, optional `at`. Listed as a table under the title. |
 | `parent` | no | `{"board": "<name>", "row": "<id>"}`: the row on another board of the same project that this board zooms into. See [A project's boards as a tree](#a-projects-boards-as-a-tree). |
 | `columns` | no | The table's columns, in order: `id` (used by cells) and `label`. No columns, no table. |
-| `rows` | yes | The things. `id` is unique and is what edges name; `label`, optional `sub`, free-text `status`, `external` (outside this board, drawn dashed), `url`, and `cells` keyed by column id. |
+| `rows` | yes | The things. May be empty: a board with nothing on it is a true state ("nothing waiting"), and the page says so instead of drawing an empty graph. `id` is unique and is what edges name; `label`, optional `sub`, free-text `status`, `external` (outside this board, drawn dashed), `url`, and `cells` keyed by column id. |
 | `rows[].shape` | no | The node's shape in the graph: `group` (stadium, e.g. an initiative), `box` (rectangle, e.g. a project), `item` (rounded, e.g. an issue) or `gap` (hexagon, known work with no ticket). Anything else is refused; no shape draws the plain rectangle. When a board uses a shape or more than one status class, a legend sampling exactly those is drawn above the graph, in its own block. |
 | `rows[].cells.<col>` | no | `value` (string, number, boolean or null), optional `chip` (a short class word shown in a code span), `source` (where the value came from), `url`. |
 | `edges` | no | `from`/`to` are row ids. `kind` is `dep` (declared, solid) or `inferred` (dotted, with `why` on the edge). |
@@ -110,10 +116,17 @@ and the boards it names should be written on the same host.
 
 ## History
 
-The page needs no `render`, but the history does: `render` writes `projects/<project>/boards/.history/<name>/<generated>.json` (a dot-directory, so the tree reader lists the board once rather than once per snapshot).
-Two generations whose content differs only in `generated` are the same
-generation, and the second is not kept, so a producer run on unchanged inputs
-adds nothing. The history is committed with the tree; it is the durable record
+The page needs no `render`, but the history does: `render` writes `projects/<project>/boards/.history/<name>/<generated>.json`, the time in UTC as `YYYYMMDD-hhmmssZ` (a dot-directory, so the tree reader lists the board once rather than once per snapshot).
+Two generations whose content differs only in `generated` and in each
+source's `at` (both are the run's own clock) are the same generation, and the
+second is not kept, so a producer run on unchanged inputs adds nothing. Two
+different generations stamped with the same second both keep a snapshot: the
+later one gets a `-1` suffix (then `-2`, …) rather than overwriting.
+
+Every file is written under a temporary name and renamed into place, so the
+HUD, which renders the JSON on every read, never sees half a file. The
+snapshot is written before the live JSON: if a write fails, the JSON is still
+the previous generation, never one the history lacks. The history is committed with the tree; it is the durable record
 of what the board said on each day it changed.
 
 ## The verbs
