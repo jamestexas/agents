@@ -10,6 +10,9 @@ import path from "node:path";
 
 import {
   BOARD_SCHEMA,
+  EMPTY_TEXT,
+  historyStamp,
+  linkHref,
   listBoards,
   mermaidText,
   renderBoardMarkdown,
@@ -23,6 +26,7 @@ import {
   validateBoard,
   writeBoard,
 } from "../boards.mjs";
+import { buildBoard } from "../boards-build.mjs";
 
 function board(extra = {}) {
   return {
@@ -68,10 +72,49 @@ test("validate reports every problem, not the first", () => {
   }
 });
 
-test("validate refuses a non-object and an empty row list", () => {
+test("validate refuses a non-object and a missing row list, and accepts an empty one", () => {
   assert.equal(validateBoard(null).ok, false);
   assert.equal(validateBoard([]).ok, false);
-  assert.match(validateBoard(board({ rows: [] })).errors.join("\n"), /rows must be a non-empty list/);
+  const { rows, ...noRows } = board();
+  assert.match(validateBoard(noRows).errors.join("\n"), /rows must be a list/);
+  // Zero rows is a true state ("nothing waiting"), not a broken producer.
+  assert.deepEqual(validateBoard(board({ rows: [], edges: [] })).errors, []);
+});
+
+test("an empty board renders a clear empty state, grouped or not, and writes", () => {
+  for (const extra of [{}, { group_by: "stage" }]) {
+    const md = renderBoardMarkdown({ ...board({ rows: [], edges: [], ...extra }), __name: "empty" });
+    assert.match(md, new RegExp(`^${EMPTY_TEXT.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+    assert.doesNotMatch(md, /```mermaid|^## Table$|<details/m);
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    const out = writeBoard(root, "widgets", "empty", board({ rows: [], edges: [] }));
+    assert.equal(JSON.parse(fs.readFileSync(out.json, "utf8")).rows.length, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("generated must be a strict ISO-8601 instant, so it can never steer the history file name", () => {
+  for (const bad of ["2026-01-02 (/../../../../evil)", "1/2/2026", "2026-01-02", "2026-01-02T03:04:05", "2026-13-02T03:04:05Z", " 2026-01-02T03:04:05Z"]) {
+    assert.match(validateBoard(board({ generated: bad })).errors.join("\n"), /generated must be an ISO-8601 timestamp/, bad);
+  }
+  for (const good of ["2026-01-02T03:04:05Z", "2026-01-02T03:04:05.123Z", "2026-01-02T05:04:05+02:00"]) {
+    assert.deepEqual(validateBoard(board({ generated: good })).errors, [], good);
+  }
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    assert.throws(() => writeBoard(root, "widgets", "status", board({ generated: "2026-01-02 (/../../../../evil)" })), /is not valid/);
+    assert.throws(() => writeBoard(root, "widgets", "status", board({ generated: "1/2/2026" })), /is not valid/);
+    assert.equal(fs.existsSync(path.join(root, "projects")), false, "nothing written, inside .history or out of it");
+    // The stamp comes from the instant, not the string: an offset is folded to UTC.
+    const out = writeBoard(root, "widgets", "status", board({ generated: "2026-01-02T05:04:05.678+02:00" }));
+    assert.equal(path.basename(out.history), "20260102-030405Z.json");
+    assert.equal(historyStamp("2026-01-02T05:04:05.678+02:00"), "20260102-030405Z");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("statusClass maps free text to the five classes", () => {
@@ -254,8 +297,111 @@ test("writeBoard refuses an invalid document and a bad name without writing", ()
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
   try {
     assert.throws(() => writeBoard(root, "widgets", "Bad Name", board()), /board name must match/);
-    assert.throws(() => writeBoard(root, "widgets", "status", board({ rows: [] })), /is not valid/);
+    assert.throws(() => writeBoard(root, "widgets", "status", board({ rows: "none" })), /is not valid/);
     assert.equal(fs.existsSync(path.join(root, "projects")), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("history dedupe ignores sources[].at, which every real producer stamps with now", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    const spec = {
+      schema: "hud.board-spec/1",
+      title: "Beads",
+      blocks: [{ kind: "beads", checkout: "/nowhere", ids: ["x-1", "x-2"] }],
+    };
+    const run = () => [{ id: "x-1", title: "One", status: "open" }, { id: "x-2", title: "Two", status: "done", dependencies: ["x-1"] }].map((b) => JSON.stringify(b)).join("\n");
+    const at = (iso) => async () => (await buildBoard(spec, { specRef: "s", run, now: () => new Date(iso) })).doc;
+    const a = await at("2026-01-02T03:04:05Z")();
+    const b = await at("2026-01-02T09:00:00Z")();
+    assert.notEqual(a.sources[0].at, b.sources[0].at, "the producer really does stamp the source");
+    const first = writeBoard(root, "widgets", "beads", a);
+    const second = writeBoard(root, "widgets", "beads", b);
+    assert.ok(first.history);
+    assert.equal(second.history, null, "only the run times differ: one snapshot");
+    assert.equal(fs.readdirSync(path.dirname(first.history)).length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("writeBoard replaces each file by rename, never in place, and leaves no temp file", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    const first = writeBoard(root, "widgets", "status", board());
+    const ino = { json: fs.statSync(first.json).ino, md: fs.statSync(first.md).ino };
+    const changed = board({ generated: "2026-01-03T00:00:00Z" });
+    changed.rows[0].status = "Blocked";
+    writeBoard(root, "widgets", "status", changed);
+    assert.notEqual(fs.statSync(first.json).ino, ino.json, "the JSON is a new file renamed over the old one");
+    assert.notEqual(fs.statSync(first.md).ino, ino.md, "so is the page");
+    const all = fs.readdirSync(path.join(root, "projects/widgets/boards"), { recursive: true });
+    assert.deepEqual(all.filter((f) => /\.tmp$/.test(f)), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a failing history write leaves the live JSON at the previous generation", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    const first = writeBoard(root, "widgets", "status", board());
+    const before = fs.readFileSync(first.json, "utf8");
+    // A directory where the newest snapshot should be: reading it throws.
+    fs.mkdirSync(path.join(path.dirname(first.history), "20270101-000000Z.json"));
+    const changed = board({ generated: "2026-01-03T00:00:00Z" });
+    changed.rows[0].status = "Blocked";
+    assert.throws(() => writeBoard(root, "widgets", "status", changed));
+    assert.equal(fs.readFileSync(first.json, "utf8"), before, "the JSON is never ahead of the history");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("two different generations in the same second both keep a snapshot, in order", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    const first = writeBoard(root, "widgets", "status", board());
+    const changed = board();
+    changed.rows[0].status = "Blocked";
+    const second = writeBoard(root, "widgets", "status", changed);
+    assert.ok(second.history && second.history !== first.history);
+    assert.equal(path.basename(second.history), "20260102-030405Z-1.json");
+    assert.equal(JSON.parse(fs.readFileSync(first.history, "utf8")).rows[0].status, "In Progress", "the first is not overwritten");
+    // The suffixed one is the newest: re-writing it changes nothing.
+    assert.equal(writeBoard(root, "widgets", "status", changed).history, null);
+    assert.equal(fs.readdirSync(path.dirname(first.history)).length, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a URL is written into the page encoded, so a quote or a paren cannot break the line it sits on", () => {
+  const doc = board();
+  doc.rows[1].url = 'https://example.invalid/a"b) c|d';
+  doc.rows[1].cells.stage.url = "https://example.invalid/x)y";
+  assert.equal(validateBoard(doc).ok, true, "the raw string is a valid http URL");
+  const href = "https://example.invalid/a%22b%29%20c%7Cd";
+  assert.equal(linkHref(doc.rows[1].url), href);
+  const g = renderGraph(doc);
+  assert.match(g, new RegExp(`^  click n1 "${href.replace(/[.?]/g, "\\$&")}" _blank$`, "m"));
+  assert.doesNotMatch(g, /a"b/);
+  const md = renderBoardMarkdown(doc);
+  assert.ok(md.includes(`[**Widget two**](${href})`), "the row link survives whole");
+  assert.ok(md.includes("[ces](https://example.invalid/x%29y)"), "the cell link survives whole");
+});
+
+test("writeBoard records an external row's status from the board that owns it, as the page shows it", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-boards-"));
+  try {
+    writeBoard(root, "widgets", "owner", board({ rows: [{ id: "EXT-1", label: "The ticket", status: "Done", url: "https://example.invalid/t" }], edges: [] }));
+    const out = writeBoard(root, "widgets", "status", board());
+    const row = JSON.parse(fs.readFileSync(out.json, "utf8")).rows.find((r) => r.id === "EXT-1");
+    assert.equal(row.status, "Done", "the reference said Todo; the owner says Done");
+    assert.equal(row.url, "https://example.invalid/t");
+    assert.match(fs.readFileSync(out.md, "utf8"), /EXT-1<br\/>Outside ticket<br\/>Done/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

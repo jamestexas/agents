@@ -6,7 +6,17 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { build, checkBoard, gather, readRuns, writeBoardFile } from "../scripts/review-queue.mjs";
+import { build as buildBoard, checkBoard, gather, readJsonl, readRuns, writeBoardFile } from "../scripts/review-queue.mjs";
+// Tests may cross into hud/ (scripts may not): every board built here must
+// pass the HUD's own validator, not only this script's builtin check.
+import { validateBoard } from "../../../hud/boards.mjs";
+
+const built = [];
+const build = (inputs) => {
+  const board = buildBoard(inputs);
+  built.push(board);
+  return board;
+};
 
 const SCRIPT = path.join(import.meta.dirname, "..", "scripts", "review-queue.mjs");
 const NOW = new Date("2026-03-04T15:00:00Z");
@@ -30,7 +40,7 @@ test("each stage, from loop rows, runs, asks and live state", () => {
     requests: [{ ref: "o/r#6" }],
     runs: new Map([
       ["o/r#1", run({ repo: "o/r", pr: 1, phase: "rendered", verdict: "APPROVE", head: H("1") })],
-      ["o/r#7", run({ repo: "o/r", pr: 7, phase: "posted", verdict: "APPROVE", head: H("7"), posted: { at: `${TODAY}T10:00:00Z`, url: "u7" } })],
+      ["o/r#7", run({ repo: "o/r", pr: 7, phase: "posted", verdict: "APPROVE", head: H("7"), posted: { at: `${TODAY}T10:00:00Z`, url: "https://github.com/o/r/pull/7#pullrequestreview-7" } })],
     ]),
     live: live([
       ["o/r#1", pr(H("1"))],
@@ -55,10 +65,10 @@ test("each stage, from loop rows, runs, asks and live state", () => {
 
 test("a review the operator posted by hand at the head counts as posted, not as waiting", () => {
   const runs = new Map([["o/r#1", run({ repo: "o/r", pr: 1, phase: "rendered", verdict: "APPROVE", head: H("1") })]]);
-  const handToday = build({ now: NOW, viewer: "me", runs, live: live([["o/r#1", pr(H("1"), [{ author: { login: "me" }, state: "APPROVED", submittedAt: `${TODAY}T12:00:00Z`, url: "hand", commit: { oid: H("1") } }])]]) });
+  const handToday = build({ now: NOW, viewer: "me", runs, live: live([["o/r#1", pr(H("1"), [{ author: { login: "me" }, state: "APPROVED", submittedAt: `${TODAY}T12:00:00Z`, url: "https://github.com/o/r/pull/1#pullrequestreview-1", commit: { oid: H("1") } }])]]) });
   assert.equal(stageOf(handToday, "o/r/1"), "posted today");
   assert.match(handToday.rows[0].cells.verdict.value, /you posted approved/);
-  assert.equal(handToday.rows[0].cells.verdict.url, "hand");
+  assert.equal(handToday.rows[0].cells.verdict.url, "https://github.com/o/r/pull/1#pullrequestreview-1");
   const handEarlier = build({ now: NOW, viewer: "me", runs, live: live([["o/r#1", pr(H("1"), [{ author: { login: "me" }, state: "APPROVED", submittedAt: "2026-03-01T12:00:00Z", commit: { oid: H("1") } }])]]) });
   assert.equal(stageOf(handEarlier, "o/r/1"), null, "posted on an earlier day: nothing to do today");
   const olderHead = build({ now: NOW, viewer: "me", runs, live: live([["o/r#1", pr(H("1"), [{ author: { login: "me" }, state: "APPROVED", submittedAt: `${TODAY}T12:00:00Z`, commit: { oid: H("0") } }])]]) });
@@ -76,10 +86,67 @@ test("an APPROVE verdict with the operator's COMMENT hold at the head is 'approv
   assert.match(board.rows[0].cells.verdict.value, /you posted commented/);
 });
 
-test("a closed or merged pull request leaves the board", () => {
+test("a closed or merged pull request leaves the board, and the empty board is valid in the HUD too", () => {
   const board = build({ now: NOW, viewer: "me", loopRows: [{ id: "o/r#1", loop: "reviews", status: "queued" }], live: live([["o/r#1", pr(H("1"), [], "MERGED")]]) });
   assert.equal(board.rows.length, 0);
   assert.deepEqual(checkBoard(board), []);
+  assert.deepEqual(validateBoard(board).errors, [], "nothing waiting is a true state, not an invalid board");
+});
+
+test("generated must be a strict ISO-8601 instant, as the HUD requires", () => {
+  const good = build({ now: NOW });
+  for (const bad of ["2026-01-02 (/../../../../evil)", "1/2/2026"]) {
+    assert.match(checkBoard({ ...good, generated: bad }).join("\n"), /generated must be an ISO-8601 time/, bad);
+    assert.equal(validateBoard({ ...good, generated: bad }).ok, false, bad);
+  }
+});
+
+test("a run's verdict url that is not http(s) is left off rather than making the board invalid", () => {
+  const board = build({
+    now: NOW,
+    viewer: "me",
+    runs: new Map([["o/r#1", run({ repo: "o/r", pr: 1, phase: "posted", verdict: "APPROVE", head: H("1"), posted: { at: `${TODAY}T10:00:00Z`, url: "not a url" } })]]),
+    live: live([["o/r#1", pr(H("1"))]]),
+    hudUrl: "http://127.0.0.1:4870",
+  });
+  assert.equal(board.rows[0].cells.verdict.url, "http://127.0.0.1:4870/n/projects/reviews/prs/PR-1/review", "falls through to the review page");
+  assert.match(checkBoard({ ...board, rows: [{ ...board.rows[0], url: "javascript:alert(1)" }] }).join("\n"), /url must be an http\(s\) URL/);
+});
+
+test("when gh and hud fail, the board says what it could not read and never reads unknown as open", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rq-degraded-"));
+  fs.mkdirSync(path.join(root, "projects", "reviews"), { recursive: true });
+  fs.writeFileSync(path.join(root, "projects", "reviews", "asks.jsonl"), JSON.stringify({ pr: "o/r#9", who: "a", where: "chat" }) + "\n{not json\n");
+  const runCmd = (cmd) => {
+    throw new Error(`${cmd}: not available`);
+  };
+  const g = gather({ root, project: "reviews", loop: "reviews", runCmd });
+  assert.deepEqual(g.degraded.map((d) => d.source).sort(), ["asks", "gh-live", "gh-viewer", "hud-loop"]);
+  const board = build({ ...g, now: NOW });
+  const row = board.rows.find((r) => r.id === "o/r/9");
+  assert.equal(row.status, "queued (PR state unknown)", "a pull request GitHub did not answer for is not shown as plainly open");
+  assert.equal(row.cells.stage.value, "queued", "it still groups under its stage");
+  assert.match(row.sub, /GitHub was not read/);
+  const loopSource = board.sources.find((s) => s.kind === "hud-loop");
+  assert.equal(loopSource.at, undefined, "no fresh read is claimed for the loop");
+  assert.match(loopSource.ref, /not read/);
+  assert.match(board.sources.find((s) => s.kind === "gh").ref, /not read/);
+  const incomplete = board.notes.find((n) => n.title === "Incomplete");
+  assert.ok(incomplete, "a visible note says the board is incomplete");
+  assert.equal(incomplete.items.length, 4);
+  assert.match(incomplete.items.join("\n"), /merged or closed pull requests may still be listed/);
+  assert.match(incomplete.items.join("\n"), /a review you posted by hand may show as still waiting/);
+  assert.deepEqual(checkBoard(board), []);
+  // With everything read, there is no such note.
+  assert.equal(build({ now: NOW, viewer: "me", live: live([["o/r#9", pr(H("9"))]]), asks: [{ pr: "o/r#9", who: "a", where: "chat" }] }).notes.some((n) => n.title === "Incomplete"), false);
+});
+
+test("readJsonl counts the lines it could not parse instead of dropping them silently", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "rq-jsonl-"));
+  const p = path.join(dir, "a.jsonl");
+  fs.writeFileSync(p, '{"a":1}\n{oops\n\n{"b":2}\n');
+  assert.deepEqual(readJsonl(p), { lines: [{ a: 1 }, { b: 2 }], bad: 1 });
+  assert.deepEqual(readJsonl(path.join(dir, "missing.jsonl")), { lines: [], bad: 0 }, "a missing ledger is empty, not bad");
 });
 
 test("an invalid board is not written and the last good one stays", () => {
@@ -124,10 +191,18 @@ test("gather reads the tree and calls gh and hud through the injected runner", (
   assert.equal(g.viewer, "me");
   assert.equal(g.live.get("o/r#9").headRefOid, H("9"));
   assert.ok(calls.some(([c]) => c === "hud"));
+  assert.deepEqual(g.degraded, [], "everything read: nothing degraded");
+  build({ ...g, now: NOW });
 });
 
 test("the CLI needs a subcommand, so a bare run never writes into a real tree", () => {
   const r = spawnSync(process.execPath, [SCRIPT], { encoding: "utf8" });
   assert.equal(r.status, 2);
   assert.match(r.stderr, /usage: review-queue\.mjs write\|print/);
+});
+
+// Last, so it sees every board the tests above built.
+test("every board built in this file passes the HUD's validateBoard", () => {
+  assert.ok(built.length >= 8, `only ${built.length} boards built`);
+  for (const [i, board] of built.entries()) assert.deepEqual(validateBoard(board).errors, [], `board ${i}`);
 });

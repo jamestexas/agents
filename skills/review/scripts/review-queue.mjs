@@ -36,9 +36,13 @@ const QUEUED = new Set(["queued", "requested", "new", "settling"]);
  * @param {Map<string, {s: object, page: string}>} i.runs  newest review run per `owner/repo#N`
  * @param {Map<string, object>} i.live  live pull request per id ({state, headRefOid, reviews: {nodes}})
  * @param {string|null} i.viewer        the operator's login
+ * @param {Array<{source: string, why: string}>} i.degraded  inputs gather could not read
+ *   (DEGRADED_SOURCES); their sources lose their freshness claim and a note says what is missing
  * @param {Date} i.now
  */
-export function build({ asks = [], loopRows = [], requests = [], loop = "reviews", runs = new Map(), live = new Map(), viewer = null, now = new Date(), project = "reviews", hudUrl = "http://127.0.0.1:4870" }) {
+export function build({ asks = [], loopRows = [], requests = [], loop = "reviews", runs = new Map(), live = new Map(), viewer = null, degraded = [], now = new Date(), project = "reviews", hudUrl = "http://127.0.0.1:4870" }) {
+  const failed = new Set(degraded.map((d) => d.source));
+  const liveRead = !failed.has("gh-live");
   const today = now.toISOString().slice(0, 10);
   const askBy = new Map();
   for (const a of asks) if (a?.pr) askBy.set(a.pr, a);
@@ -62,7 +66,10 @@ export function build({ asks = [], loopRows = [], requests = [], loop = "reviews
   const rows = [];
   for (const id of ids) {
     const pr = live.get(id);
-    if (pr && pr.state !== "OPEN") continue;
+    // Unknown is its own state: a pull request GitHub did not answer for may
+    // be merged, so it is shown, marked, and never read as open.
+    const state = !pr ? "unknown" : pr.state === "OPEN" ? "open" : "closed";
+    if (state === "closed") continue;
     const loops = byPr.get(id) ?? [];
     const run = runs.get(id);
     const s = run?.s;
@@ -85,25 +92,47 @@ export function build({ asks = [], loopRows = [], requests = [], loop = "reviews
     const [repo, num] = id.split("#");
     const lr = running ?? queued ?? heldOnYou ?? loops[0];
     const posted = s?.posted ? " (posted)" : mine ? ` (you posted ${mine.state.toLowerCase().replace("_", " ")})` : "";
+    const verdictUrl = [s?.posted?.url, mine?.url, run ? `${hudUrl}/n/${run.page}` : null].find(isHttpUrl);
     const row = {
       id: id.replace("#", "/"),
       label: String(s?.title ?? lr?.title ?? id).slice(0, 90),
-      status: stage,
+      status: state === "unknown" ? `${stage} (PR state unknown)` : stage,
       url: `https://github.com/${repo}/pull/${num}`,
       cells: {
         stage: { value: stage, chip: stage.split(" ")[0] },
         asked: ask ? { value: `${ask.who}${ask.why ? `: ${ask.why}` : ""}`, source: `asks.jsonl (${ask.where})` } : { value: null },
         loop: lr ? { value: `${lr.loop}: ${lr.status}${lr.reason ? ` (${lr.reason})` : ""}`.slice(0, 140), source: `hud loop status ${lr.loop}` } : { value: null },
-        verdict: s?.verdict ? { value: `${s.verdict}${posted}`, source: `${run.page}.md`, url: s.posted?.url ?? mine?.url ?? `${hudUrl}/n/${run.page}` } : { value: null },
+        verdict: s?.verdict ? { value: `${s.verdict}${posted}`, source: `${run.page}.md`, ...(verdictUrl ? { url: verdictUrl } : {}) } : { value: null },
       },
     };
-    const sub = ask ? `asked by ${ask.who} in ${ask.where}` : lr?.loop ? `found by the ${lr.loop} loop` : null;
+    const sub = [
+      ask ? `asked by ${ask.who} in ${ask.where}` : lr?.loop ? `found by the ${lr.loop} loop` : null,
+      state === "unknown" ? (liveRead ? "GitHub returned no state for it" : "GitHub was not read") : null,
+    ].filter(Boolean).join("; ");
     if (sub) row.sub = sub;
     rows.push(row);
   }
-  rows.sort((a, b) => STAGES.indexOf(a.status) - STAGES.indexOf(b.status) || a.id.localeCompare(b.id));
+  const stageOf = (r) => r.cells.stage.value;
+  rows.sort((a, b) => STAGES.indexOf(stageOf(a)) - STAGES.indexOf(stageOf(b)) || a.id.localeCompare(b.id));
 
-  const counts = STAGES.map((st) => `${rows.filter((r) => r.status === st).length} ${st}`).join(" · ");
+  const counts = STAGES.map((st) => `${rows.filter((r) => stageOf(r) === st).length} ${st}`).join(" · ");
+  // A source that could not be read keeps its row in the table, says so, and
+  // loses its `at`: the board must not claim a fresh read it did not make.
+  const sources = [
+    { kind: "hud-loop", ref: "hud loop status --rows", at: now.toISOString() },
+    { kind: "fs", ref: "projects/*/prs/PR-*/raw/state.json" },
+    { kind: "fs", ref: `projects/${project}/asks.jsonl` },
+    { kind: "gh", ref: "pull request state, head and the operator's reviews (GraphQL)" },
+  ];
+  const relabel = (i, why) => {
+    const { at, ...rest } = sources[i];
+    sources[i] = { ...rest, ref: `${rest.ref}: ${why}` };
+  };
+  if (failed.has("hud-loop")) relabel(0, "not read");
+  if (failed.has("asks")) relabel(2, "partly read");
+  if (failed.has("gh-live") || failed.has("gh-viewer")) relabel(3, failed.has("gh-live") ? "not read" : "your login not read");
+  const notes = [{ title: "Today", items: [counts, "Nothing posts without your OK; a verdict link opens the review page."] }];
+  if (degraded.length) notes.unshift({ title: "Incomplete", items: degraded.map((d) => `${DEGRADED_SOURCES[d.source] ?? d.source}: ${d.why}`) });
   return {
     schema: "hud.board/1",
     title: "Review queue",
@@ -111,12 +140,7 @@ export function build({ asks = [], loopRows = [], requests = [], loop = "reviews
     tags: ["reviews"],
     layout: "TD",
     group_by: "stage",
-    sources: [
-      { kind: "hud-loop", ref: "hud loop status --rows", at: now.toISOString() },
-      { kind: "fs", ref: "projects/*/prs/PR-*/raw/state.json" },
-      { kind: "fs", ref: `projects/${project}/asks.jsonl` },
-      { kind: "gh", ref: "pull request state, head and the operator's reviews (GraphQL)" },
-    ],
+    sources,
     columns: [
       { id: "stage", label: "Stage" },
       { id: "asked", label: "Asked by" },
@@ -124,9 +148,32 @@ export function build({ asks = [], loopRows = [], requests = [], loop = "reviews
       { id: "verdict", label: "Verdict" },
     ],
     rows,
-    notes: [{ title: "Today", items: [counts, "Nothing posts without your OK; a verdict link opens the review page."] }],
+    notes,
   };
 }
+
+/** What each degradation gather can report means for the board. */
+export const DEGRADED_SOURCES = Object.freeze({
+  "hud-loop": "The review loop was not read, so running, queued and held reviews are missing",
+  "gh-live": "GitHub was not read, so merged or closed pull requests may still be listed (marked PR state unknown)",
+  "gh-viewer": "Your GitHub login was not read, so a review you posted by hand may show as still waiting",
+  asks: "Some lines of the asks ledger could not be read and were skipped",
+  requests: "Some lines of the review requests could not be read and were skipped",
+});
+
+function isHttpUrl(v) {
+  if (typeof v !== "string") return false;
+  try {
+    const u = new URL(v);
+    return u.protocol === "http:" || u.protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+// The same instant check as the HUD's validateBoard: Date.parse alone accepts
+// "1/2/2026" and "2026-01-02 (anything)", and `generated` names a file.
+const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 /**
  * The shape the HUD needs before it will draw a board, checked with builtins
@@ -137,9 +184,10 @@ export function checkBoard(doc) {
   const isStr = (v) => typeof v === "string" && v.length > 0;
   if (doc?.schema !== "hud.board/1") errors.push("schema must be hud.board/1");
   if (!isStr(doc?.title)) errors.push("title must be a non-empty string");
-  if (!isStr(doc?.generated) || Number.isNaN(Date.parse(doc.generated))) errors.push("generated must be an ISO-8601 time");
+  if (!isStr(doc?.generated) || !ISO_TIME_RE.test(doc.generated) || Number.isNaN(Date.parse(doc.generated))) errors.push("generated must be an ISO-8601 time");
   const cols = Array.isArray(doc?.columns) ? doc.columns.map((c) => c?.id) : null;
   if (!cols || cols.some((c) => !isStr(c)) || new Set(cols).size !== cols.length) errors.push("columns must be objects with unique string ids");
+  // An empty list is valid, here and in the HUD: nothing waiting is a true state.
   if (!Array.isArray(doc?.rows)) errors.push("rows must be an array");
   const seen = new Set();
   for (const [n, r] of (Array.isArray(doc?.rows) ? doc.rows : []).entries()) {
@@ -148,9 +196,11 @@ export function checkBoard(doc) {
     else seen.add(r.id);
     if (!isStr(r?.label)) errors.push(`rows[${n}].label must be a non-empty string`);
     if (r?.status !== undefined && !isStr(r.status)) errors.push(`rows[${n}].status must be a string`);
+    if (r?.url !== undefined && !isHttpUrl(r.url)) errors.push(`rows[${n}].url must be an http(s) URL`);
     for (const [k, c] of Object.entries(r?.cells ?? {})) {
       if (cols && !cols.includes(k)) errors.push(`rows[${n}].cells.${k} names no column`);
       for (const [f, v] of Object.entries(c ?? {})) if (v === undefined) errors.push(`rows[${n}].cells.${k}.${f} is undefined`);
+      if (c?.url !== undefined && !isHttpUrl(c.url)) errors.push(`rows[${n}].cells.${k}.url must be an http(s) URL`);
     }
   }
   return errors;
@@ -175,18 +225,27 @@ const readJson = (p) => {
     return null;
   }
 };
-const readJsonl = (p) => {
+/**
+ * A JSONL file's parsed lines and how many could not be parsed. A missing file
+ * is empty, not bad: the ledger need not exist yet.
+ */
+export const readJsonl = (p) => {
+  let text;
   try {
-    return fs.readFileSync(p, "utf8").split("\n").filter(Boolean).flatMap((l) => {
-      try {
-        return [JSON.parse(l)];
-      } catch {
-        return [];
-      }
-    });
+    text = fs.readFileSync(p, "utf8");
   } catch {
-    return [];
+    return { lines: [], bad: 0 };
   }
+  let bad = 0;
+  const lines = text.split("\n").filter((l) => l.trim()).flatMap((l) => {
+    try {
+      return [JSON.parse(l)];
+    } catch {
+      bad++;
+      return [];
+    }
+  });
+  return { lines, bad };
 };
 
 /** The newest review run per pull request, from every project's prs/. */
@@ -219,9 +278,14 @@ export function readRuns(root) {
 
 const run = (cmd, args, env) => execFileSync(cmd, args, { encoding: "utf8", maxBuffer: 64 << 20, stdio: ["ignore", "pipe", "ignore"], env });
 
-/** Live state of the candidate pull requests, 50 per GraphQL call. */
+/**
+ * Live state of the candidate pull requests, 50 per GraphQL call. `errors`
+ * holds one line per call that failed; its pull requests are left out of
+ * `live`, so build() sees their state as unknown.
+ */
 export function fetchLive(ids, { runCmd = run } = {}) {
   const live = new Map();
+  const errors = [];
   const list = [...ids];
   const parts = list.map((id, i) => {
     const [repo, num] = id.split("#");
@@ -232,28 +296,48 @@ export function fetchLive(ids, { runCmd = run } = {}) {
     try {
       const out = JSON.parse(runCmd("gh", ["api", "graphql", "-f", `query={ ${parts.slice(i, i + 50).join(" ")} }`]));
       for (const [k, v] of Object.entries(out.data ?? {})) if (v?.pullRequest) live.set(list[Number(k.slice(1))], v.pullRequest);
-    } catch {}
+    } catch (e) {
+      errors.push(`${Math.min(50, parts.length - i)} pull requests: ${firstLine(e)}`);
+    }
   }
-  return live;
+  return { live, errors };
 }
 
-/** Everything build() needs, read from the tree, the loop and GitHub. */
+const firstLine = (e) => String(e?.message ?? e).split("\n")[0].slice(0, 200);
+
+/**
+ * Everything build() needs, read from the tree, the loop and GitHub, plus
+ * `degraded`: one entry per input that could not be read, which build() turns
+ * into a visible note instead of a board that is quietly wrong.
+ */
 export function gather({ root, project, loop, runCmd = run }) {
-  const asks = readJsonl(path.join(root, "projects", project, "asks.jsonl"));
+  const degraded = [];
+  const { lines: asks, bad: badAsks } = readJsonl(path.join(root, "projects", project, "asks.jsonl"));
+  if (badAsks) degraded.push({ source: "asks", why: `${badAsks} unreadable line${badAsks === 1 ? "" : "s"} in projects/${project}/asks.jsonl` });
   let loopRows = [];
   try {
     loopRows = JSON.parse(runCmd("hud", ["loop", "status", "--rows"], { ...process.env, HUD_ROOT: root }));
-  } catch {}
-  const requests = readJsonl(path.join(root, "loops", loop, "requests.jsonl"));
+    if (!Array.isArray(loopRows)) throw new Error("hud loop status --rows did not print a list");
+  } catch (e) {
+    loopRows = [];
+    degraded.push({ source: "hud-loop", why: firstLine(e) });
+  }
+  const { lines: requests, bad: badRequests } = readJsonl(path.join(root, "loops", loop, "requests.jsonl"));
+  if (badRequests) degraded.push({ source: "requests", why: `${badRequests} unreadable line${badRequests === 1 ? "" : "s"} in loops/${loop}/requests.jsonl` });
   const runs = readRuns(root);
   let viewer = null;
   try {
     viewer = runCmd("gh", ["api", "user", "--jq", ".login"]).trim() || null;
-  } catch {}
+    if (!viewer) throw new Error("gh api user printed no login");
+  } catch (e) {
+    degraded.push({ source: "gh-viewer", why: firstLine(e) });
+  }
   const today = new Date().toISOString().slice(0, 10);
   const ids = new Set([...asks.map((a) => a?.pr).filter(Boolean), ...loopRows.map((r) => r?.id).filter(Boolean), ...requests.map((q) => q?.ref ?? q?.pr).filter(Boolean)]);
   for (const [id, { s }] of runs) if ((s.phase === "rendered" && !s.posted) || s.posted?.at?.startsWith(today)) ids.add(id);
-  return { asks, loopRows, requests, runs, viewer, live: fetchLive(ids, { runCmd }) };
+  const { live, errors } = fetchLive(ids, { runCmd });
+  if (errors.length) degraded.push({ source: "gh-live", why: errors.join("; ") });
+  return { asks, loopRows, requests, runs, viewer, live, degraded };
 }
 
 function main(argv) {
@@ -276,7 +360,9 @@ function main(argv) {
   }
   try {
     const out = writeBoardFile(root, project, board);
-    console.log(`${out}: ${board.rows.length} rows (${board.notes[0].items[0]})`);
+    const today = board.notes.find((n) => n.title === "Today");
+    const incomplete = board.notes.find((n) => n.title === "Incomplete");
+    console.log(`${out}: ${board.rows.length} rows (${today.items[0]})${incomplete ? `; incomplete: ${incomplete.items.length} input(s) not read` : ""}`);
     return 0;
   } catch (e) {
     console.error(`review-queue: ${e.message}`);

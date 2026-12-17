@@ -63,15 +63,26 @@ test("/api/md renders the page from the JSON on every read, ignoring a stale sto
 
 test("a board JSON that does not validate is shown as its errors", async (t) => {
   const root = fixture(t, "hud-boardpage-", {
-    "projects/p/boards/bad.json": doc({ rows: [], group_by: "nope" }),
+    "projects/p/boards/bad.json": doc({ rows: "none", group_by: "nope" }),
     "projects/p/boards/junk.json": "not json {",
   });
   const hud = await serve(t, root);
   const bad = await (await hud.get("/api/md?path=" + encodeURIComponent("projects/p/boards/bad.md"))).text();
   assert.match(bad, /^# Widgets$/m);
   assert.match(bad, /is not valid hud\.board\/1/);
-  assert.match(bad, /^- rows must be a non-empty list$/m);
+  assert.match(bad, /^- rows must be a list$/m);
   assert.match(bad, /^- group_by must name a declared column/m);
   const junk = await (await hud.get("/api/md?path=" + encodeURIComponent("projects/p/boards/junk.md"))).text();
   assert.match(junk, /could not be read/);
+});
+
+test("a board with no rows is a page that says so, not a list of errors", async (t) => {
+  const root = fixture(t, "hud-boardpage-", { "projects/p/boards/empty.json": doc({ rows: [], group_by: "stage" }) });
+  const hud = await serve(t, root);
+  const md = await (await hud.get("/api/md?path=" + encodeURIComponent("projects/p/boards/empty.md"))).text();
+  assert.match(md, /^# Widgets$/m);
+  assert.doesNotMatch(md, /is not valid/);
+  assert.match(md, /^Nothing on this board right now/m);
+  assert.doesNotMatch(md, /```mermaid/, "no graph to draw");
+  assert.doesNotMatch(md, /<details/, "no empty group sections");
 });

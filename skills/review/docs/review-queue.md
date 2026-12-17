@@ -20,6 +20,14 @@ reviews. A review posted by hand counts as posted: the check is
 `posted-at-head.mjs`'s `postedAtHead`, the same one the post tool and the
 HUD's preview use. Closed and merged pull requests leave the board.
 
+When an input cannot be read, the board says so rather than looking complete.
+A failed `hud loop status`, `gh` call or unreadable ledger line adds an
+**Incomplete** note naming what is missing, and the matching `sources` entry
+loses its `at`, so the page does not claim a fresh read. A pull request
+GitHub did not answer for is shown with its stage marked `(PR state
+unknown)`: it may be merged, and it is never read as open. An empty board,
+nothing waiting, is valid and renders as such.
+
 ## Running it
 
 ```bash

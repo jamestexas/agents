@@ -46,6 +46,11 @@ const SOURCE_KEYS = new Set(["kind", "ref", "at"]);
 const PARENT_KEYS = new Set(["board", "row"]);
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$/;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,59}$/;
+// `generated` names a history file, so it must be a real ISO-8601 instant and
+// nothing else: Date.parse alone also accepts "1/2/2026" and
+// "2026-01-02 (anything)", and the second carries a path into the file name.
+export const ISO_TIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
+export const isIsoTime = (v) => typeof v === "string" && ISO_TIME_RE.test(v) && !Number.isNaN(Date.parse(v));
 
 // ---------------------------------------------------------------- validate
 
@@ -64,7 +69,7 @@ export function validateBoard(doc) {
   unknownKeys(doc, TOP_KEYS, "", err);
   if (doc.schema !== BOARD_SCHEMA) err(`schema must be "${BOARD_SCHEMA}", got ${JSON.stringify(doc.schema)}`);
   if (!isNonEmptyString(doc.title)) err("title must be a non-empty string");
-  if (!isNonEmptyString(doc.generated) || Number.isNaN(Date.parse(doc.generated))) err("generated must be an ISO-8601 timestamp");
+  if (!isIsoTime(doc.generated)) err("generated must be an ISO-8601 timestamp (YYYY-MM-DDThh:mm:ss[.fff] with Z or an offset)");
   if (doc.tags !== undefined && !(Array.isArray(doc.tags) && doc.tags.every(isNonEmptyString))) err("tags must be a list of strings");
   if (doc.layout !== undefined && !LAYOUTS.includes(doc.layout)) err(`layout must be one of ${LAYOUTS.join(", ")}`);
 
@@ -111,7 +116,9 @@ export function validateBoard(doc) {
 
   const rows = doc.rows;
   const rowIds = new Set();
-  if (!Array.isArray(rows) || rows.length === 0) err("rows must be a non-empty list");
+  // An empty list is a true state, "nothing here right now", and the page says
+  // so; a missing list is a producer that forgot the key.
+  if (!Array.isArray(rows)) err("rows must be a list");
   else rows.forEach((r, i) => {
     if (!r || typeof r !== "object") return err(`rows[${i}] is not an object`);
     unknownKeys(r, ROW_KEYS, `rows[${i}].`, err);
@@ -170,6 +177,17 @@ function isHttpUrl(v) {
   } catch {
     return false;
   }
+}
+
+/**
+ * A validated URL as it may be written into the page. isHttpUrl only says the
+ * string parses; the raw string can still carry a `"` that ends a mermaid
+ * click line or a `)` that ends a markdown link early. The parser's `href`
+ * percent-encodes quotes, spaces and angle brackets; parentheses and pipes it
+ * leaves alone, so they are encoded here (both mean the same URL encoded).
+ */
+export function linkHref(u) {
+  return new URL(u).href.replace(/[()|]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
 
 // ----------------------------------------------------------------- project
@@ -364,10 +382,13 @@ export function renderGraph(doc) {
     if (e.kind === "inferred") lines.push(e.why ? `  ${a} -.->|"${mermaidText(e.why, 70)}"| ${b}` : `  ${a} -.-> ${b}`);
     else lines.push(`  ${a} --> ${b}`);
   }
-  for (const r of rows) if (r.url) lines.push(`  click ${idOf.get(r.id)} "${r.url}" _blank`);
+  for (const r of rows) if (r.url) lines.push(`  click ${idOf.get(r.id)} "${linkHref(r.url)}" _blank`);
   for (const cls of used) lines.push(`  ${MERMAID_CLASSES[cls]}`);
   return lines.join("\n");
 }
+
+/** What an empty board says instead of an empty graph and a header-only table. */
+export const EMPTY_TEXT = "Nothing on this board right now: the producer ran and found no rows.";
 
 const GRAPH_KEY = "Solid edges are declared dependencies; dotted edges are inferred, with the reason on the edge. Dashed nodes are outside this board.";
 
@@ -385,13 +406,15 @@ function tableLines(doc, rows, out) {
       ...(owner ? [`<small>owned by [${tableText(owner.title)}](${owner.url})</small>`] : []),
       ...(ctx?.children.get(r.id) ?? []).map((c) => `<small>↳ [${tableText(c.title)}](${c.url})</small>`),
     ];
-    const head = `${r.url ? `[${label}](${r.url})` : label}${r.sub ? `<br><small>${tableText(r.sub)}</small>` : ""}${r.status ? `<br>\`${tableText(r.status)}\`` : ""}${links.map((l) => `<br>${l}`).join("")}`;
+    const head = `${r.url ? `[${label}](${linkHref(r.url)})` : label}${r.sub ? `<br><small>${tableText(r.sub)}</small>` : ""}${r.status ? `<br>\`${tableText(r.status)}\`` : ""}${links.map((l) => `<br>${l}`).join("")}`;
     const cells = columns.map((c) => {
       const cell = (r.cells ?? {})[c.id];
       if (!cell) return "";
       const v = cell.value === null || cell.value === undefined ? "" : tableText(cell.value);
       const shown = cell.chip ? `\`${tableText(cell.chip)}\` ${v}`.trim() : v;
-      return cell.url ? `[${shown || cell.url}](${cell.url})` : shown;
+      if (!cell.url) return shown;
+      const href = linkHref(cell.url);
+      return `[${shown || tableText(href)}](${href})`;
     });
     out.push(`| ${head} | ${cells.join(" | ")} |`);
   }
@@ -483,7 +506,7 @@ export function renderGroupGraph(doc, groups, index) {
     const cls = statusClass(r.status, r.external);
     const [open, close] = SHAPES[r.shape] ?? SHAPES.box;
     lines.push(`  n0${open}"${mermaidText(r.id, 40)}<br/>${mermaidText(r.label, 60)}"${close}:::${cls}`, `  ${MERMAID_CLASSES[cls]}`);
-    if (r.url) lines.push(`  click n0 "${r.url}" _blank`);
+    if (r.url) lines.push(`  click n0 "${linkHref(r.url)}" _blank`);
   }
   const idOf = new Map(g.rows.map((r, i) => [r.id, `n${i}`]));
   const stubs = new Map();
@@ -574,7 +597,8 @@ export function renderBoardMarkdown(doc, ctx) {
   }
   out.push(`<small>Rendered from \`boards/${slugOf(doc)}.json\`; edit the producer, not the page.</small>`, "");
 
-  if (doc.group_by) renderGrouped(doc, out);
+  if (doc.rows.length === 0) out.push("## Nothing here", "", EMPTY_TEXT, "");
+  else if (doc.group_by) renderGrouped(doc, out);
   else {
     const graph = renderGraph(doc);
     if (graph) {
@@ -613,6 +637,16 @@ export function renderBoardMarkdown(doc, ctx) {
  * never disagree about it, and the table gets the context for its links.
  */
 function withContext(doc, ctx) {
+  return { ...resolveExternals(doc, ctx), __ctx: ctx };
+}
+
+/**
+ * The board with each external row's status and url taken from the board
+ * that owns the row. writeBoard records this in the JSON, so the record and
+ * the page agree at the moment of writing; the page still re-resolves on every
+ * read, so an owner that changes later wins on the page.
+ */
+export function resolveExternals(doc, ctx) {
   const rows = doc.rows.map((r) => {
     const owner = r.external ? ctx.owners.get(r.id) : undefined;
     if (!owner) return r;
@@ -622,7 +656,7 @@ function withContext(doc, ctx) {
     if (next.url === undefined) delete next.url;
     return next;
   });
-  return { ...doc, rows, __ctx: ctx };
+  return { ...doc, rows };
 }
 
 function yamlString(s) {
@@ -642,8 +676,19 @@ export function hudRoot(explicit) {
 /**
  * Write a board's three artifacts: the JSON (the record), the page beside it,
  * and a history snapshot named by the generation time. A snapshot identical
- * to the newest one already kept is not written again, so a producer that
- * re-runs on unchanged inputs leaves one entry, not one per run.
+ * to the newest one already kept, timestamps aside, is not written again, so
+ * a producer that re-runs on unchanged inputs leaves one entry, not one per
+ * run.
+ *
+ * Every file is written to a temporary name and renamed into place, so a
+ * reader (the server renders the JSON on every request) never sees half a
+ * file. The history snapshot goes first: if anything fails, the live JSON is
+ * still the previous generation and the history never lacks the generation
+ * the JSON shows. Two different generations stamped with the same second both
+ * keep a snapshot; the second gets a `-1` suffix rather than overwriting.
+ *
+ * An external row is recorded with the status and url of the board that owns
+ * it (see resolveExternals), so the JSON says what the page shows.
  * @returns {{json: string, md: string, history: string|null}}
  */
 export function writeBoard(root, project, name, doc) {
@@ -653,26 +698,95 @@ export function writeBoard(root, project, name, doc) {
   if (!ok) throw new Error(`board ${project}/${name} is not valid:\n  ${errors.join("\n  ")}`);
   const dir = path.join(root, "projects", project, "boards");
   const histDir = path.join(dir, ".history", name);
-  fs.mkdirSync(histDir, { recursive: true });
-  const json = JSON.stringify(doc, null, 1) + "\n";
   const jsonPath = path.join(dir, `${name}.json`);
   const mdPath = path.join(dir, `${name}.md`);
-  fs.writeFileSync(jsonPath, json);
+
+  // Everything that can fail without touching the disk happens first.
   const siblings = readProjectBoards(dir).filter((b) => b.name !== name);
-  fs.writeFileSync(mdPath, renderBoardMarkdown({ ...doc, __name: name }, boardContext(project, name, [...siblings, { name, doc }])));
-  const stamp = doc.generated.replace(/[-:]/g, "").replace(/\.\d+/, "").replace("T", "-").replace(/Z$|[+]0000$/, "Z");
-  const histPath = path.join(histDir, `${stamp}.json`);
-  const latest = fs.readdirSync(histDir).filter((f) => f.endsWith(".json")).sort().pop();
-  const same = latest && stripGenerated(fs.readFileSync(path.join(histDir, latest), "utf8")) === stripGenerated(json);
-  if (!same) fs.writeFileSync(histPath, json);
-  return { json: jsonPath, md: mdPath, history: same ? null : histPath };
+  const ctx = boardContext(project, name, [...siblings, { name, doc }]);
+  const record = resolveExternals(doc, ctx);
+  const json = JSON.stringify(record, null, 1) + "\n";
+  const md = renderBoardMarkdown({ ...record, __name: name }, ctx);
+
+  fs.mkdirSync(histDir, { recursive: true });
+  const latest = historyFiles(histDir).pop();
+  const same = latest !== undefined && comparable(fs.readFileSync(path.join(histDir, latest), "utf8")) === comparable(json);
+  const histPath = same ? null : writeHistory(histDir, historyStamp(doc.generated), json);
+  writeAtomic(jsonPath, json);
+  writeAtomic(mdPath, md);
+  return { json: jsonPath, md: mdPath, history: histPath };
 }
 
-/** Two generations differ only if something other than the timestamp did. */
-function stripGenerated(text) {
+/** `2026-01-02T05:04:05.678+02:00` → `20260102-030405Z`: always UTC, always this shape. */
+export function historyStamp(generated) {
+  return new Date(generated).toISOString().replace(/\.\d+Z$/, "Z").replace(/[-:]/g, "").replace("T", "-");
+}
+
+const HISTORY_RE = /^(\d{8}-\d{6}Z)(?:-(\d+))?\.json$/;
+/** A board's snapshots, oldest first: by stamp, then by same-second suffix. */
+function historyFiles(histDir) {
+  const key = (f) => {
+    const m = HISTORY_RE.exec(f);
+    return m ? [m[1], Number(m[2] ?? 0)] : [f.slice(0, -5), 0];
+  };
+  return fs.readdirSync(histDir).filter((f) => f.endsWith(".json")).sort((a, b) => {
+    const [sa, na] = key(a);
+    const [sb, nb] = key(b);
+    return sa < sb ? -1 : sa > sb ? 1 : na - nb;
+  });
+}
+
+let tmpSeq = 0;
+const tmpFor = (p) => path.join(path.dirname(p), `.${path.basename(p)}.${process.pid}.${++tmpSeq}.tmp`);
+
+/** Write to a temporary name in the same folder, then rename over the target. */
+function writeAtomic(p, data) {
+  const tmp = tmpFor(p);
+  try {
+    fs.writeFileSync(tmp, data);
+    fs.renameSync(tmp, p);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
+  }
+}
+
+/**
+ * Write a snapshot under the first free name for its stamp. link() refuses an
+ * existing name, so two writers in the same second cannot overwrite each other.
+ */
+function writeHistory(histDir, stamp, data) {
+  const tmp = tmpFor(path.join(histDir, `${stamp}.json`));
+  fs.writeFileSync(tmp, data);
+  try {
+    for (let n = 0; ; n++) {
+      const target = path.join(histDir, n === 0 ? `${stamp}.json` : `${stamp}-${n}.json`);
+      try {
+        fs.linkSync(tmp, target);
+        return target;
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err;
+      }
+    }
+  } finally {
+    fs.rmSync(tmp, { force: true });
+  }
+}
+
+/**
+ * Two generations differ only if something other than when they ran did: the
+ * board's `generated` and each source's `at` are stamped with the run's own
+ * time by every real producer, so both are left out of the comparison.
+ */
+function comparable(text) {
   try {
     const d = JSON.parse(text);
     delete d.generated;
+    if (Array.isArray(d.sources)) d.sources = d.sources.map((src) => {
+      if (!src || typeof src !== "object") return src;
+      const { at, ...rest } = src;
+      return rest;
+    });
     return JSON.stringify(d);
   } catch {
     return text;
