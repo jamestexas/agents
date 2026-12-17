@@ -21,10 +21,11 @@
 //         request  queue each open PR that requests you or one of your
 //                  teams (or that you reviewed before; any PR in a DM to
 //                  you) on the review loop (`hud loop request`, naming the
-//                  message as the request's source), react 👀 to the
-//                  message, watch its thread; nothing yours, no act. The
-//                  reaction is slack-react.mjs's, shared with the review
-//                  close-out that reacts again once the review is posted
+//                  message as the request's source), watch its thread;
+//                  nothing yours, no act. No reaction: the reviews loop
+//                  adds the start reaction when it dispatches the review
+//                  (act.on_dispatch -> `hud loop sources <ref> --start`);
+//                  only a second ask for a PR already running gets it here
 //         reply    a reply by someone else in a watched thread: a fix or a
 //                  re-request queues each open PR again; a question reaches
 //                  the operator through notify; a thanks, or every PR merged
@@ -34,6 +35,10 @@
 //                  no done mark: it stays pending, and a later tick retries it
 //         command  the operator's own prefixed line in the command channel,
 //                  handed to notify verbatim (a session decides what to do)
+//         settle   an ask showing our start reaction that ended with no
+//                  post from us (discover found it: the PR merged or closed,
+//                  or the reviews loop gave it up): the start reaction off,
+//                  the settled one on (review-sources settleAsk)
 //       and leaves done/<key>.json, the loop's done mark.
 //
 // The config is local and personal (ids, channels); this file stays generic:
@@ -50,7 +55,7 @@
 //     "reader": { "model": "haiku", "budget_usd": "0.10" },
 //     "senders": { ... },        // who an ask counts from: slack-senders.mjs
 //     "max_refs": 20,
-//     "reactions": { "start": "eyes" },
+//     "settle_every_min": 15,   // how often discover asks whether claimed asks settled
 //     "notify": ["<cmd>", "{text}"] }
 //
 // State under $HUD_ROOT/watch/<loop>/: cursors.json (written only by
@@ -58,7 +63,8 @@
 // the detector reported from that source; a source with none yet starts
 // `lookback_hours` (default 24) ago), threads/<channel>-<ts>.json
 // (one file per watched thread, written by the act that started it),
-// done/<key>.json, and backlog.json: every item found and not yet acted on,
+// done/<key>.json, settle.json (when discover last asked whether claimed
+// asks settled), and backlog.json: every item found and not yet acted on,
 // which discover offers again each pass until its done mark appears (or it
 // is older than `backlog_days`, default thread_days), since the cursor has
 // already moved past it. One file per thread, so concurrent acts never share one.
@@ -66,8 +72,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { reactArgv } from "../slack-react.mjs";
-import { addSource } from "../review-sources.mjs";
+import { ackStart, addSource, askOutcome, danglingAcks, normRef, settleAsk, settleAttempts } from "../review-sources.mjs";
+import { readState } from "../loop/state.mjs";
 import { readJSON } from "../readjson.mjs";
 import { admits, applyEmailReads, applyProfiles, authorsToLookUp, loadCache, refreshCommands, saveCache, senderWarnings, sendersConfig, vipSet } from "./slack-senders.mjs";
 
@@ -380,7 +386,7 @@ const warningsFile = (root, name) => path.join(root, "loops", name, "discover-wa
  * written to loops/<name>/discover-warnings.json, which `hud loop list`
  * shows; it never fails the pass.
  */
-export async function discover({ root, config, name, runClaude = (argv) => exec(argv, { cwd: root }), runCmd = (argv) => exec(argv, { cwd: root }), now = new Date() }) {
+export async function discover({ root, config, name, runClaude = (argv) => exec(argv, { cwd: root }), runCmd = (argv) => exec(argv, { cwd: root }), prState = defaultPrState, now = new Date() }) {
   const cfg = typeof config === "string" ? readJSON(config) : config;
   if (!cfg) throw new Error(`no watch config at ${config}`);
   const cursorsFile = dirOf(root, name, "cursors.json");
@@ -440,7 +446,71 @@ export async function discover({ root, config, name, runClaude = (argv) => exec(
   fs.writeFileSync(warningsFile(root, name), `${JSON.stringify({ at: now.toISOString(), warnings }, null, 2)}\n`);
   fs.mkdirSync(path.dirname(cursorsFile), { recursive: true });
   fs.writeFileSync(cursorsFile, `${JSON.stringify(advanceCursors(cursors, hits), null, 2)}\n`);
-  return items;
+  return [...items, ...(await settleItems(root, name, cfg, { now, prState }))];
+}
+
+/**
+ * The reviews loop's (config `loop`) item status by PR, as a lookup: ref ->
+ * status, or null for a PR it does not hold (or no loop is named).
+ */
+function reviewStatuses(root, cfg) {
+  const status = new Map();
+  if (typeof cfg.loop === "string" && cfg.loop) {
+    for (const [id, rec] of Object.entries(readState(root, cfg.loop).items ?? {})) {
+      const k = normRef(id)?.toLowerCase();
+      if (k && typeof rec?.status === "string") status.set(k, rec.status);
+    }
+  }
+  return (ref) => status.get(String(ref).toLowerCase()) ?? null;
+}
+
+/** How often, in minutes, discover asks whether claimed asks have settled, unless the config says. */
+export const SETTLE_EVERY_MIN = 15;
+/** The reactions a settle item may add: settled when nothing was posted, else close-out's final. */
+const SETTLE_KINDS = ["settled", "approve", "comment"];
+
+/**
+ * Settle items: one per Slack ask still showing our start reaction that has
+ * ended with no post from us (askOutcome: the PR merged or closed, or the
+ * reviews loop deadlettered or skipped it), for act to close out. Nothing is
+ * read when no ask shows our reaction; otherwise at most once per
+ * `settle_every_min` (default 15), recorded in watch/<loop>/settle.json, and
+ * a PR is read from gh only when the reviews loop (config `loop`) is not
+ * running it. Not kept in the backlog: whether an ask settled is asked again
+ * on the next sweep. The id names the message; the key also names the start
+ * reaction and how many settles it has had, so a settle whose reaction
+ * failed is offered again.
+ */
+async function settleItems(root, name, cfg, { now, prState }) {
+  const acks = danglingAcks([root]);
+  if (!acks.length) return [];
+  const file = dirOf(root, name, "settle.json");
+  const last = Date.parse(readJSON(file)?.at ?? "");
+  const every = (Number(cfg.settle_every_min) > 0 ? Number(cfg.settle_every_min) : SETTLE_EVERY_MIN) * 60_000;
+  if (Number.isFinite(last) && now.getTime() - last < every) return [];
+  const statusOf = reviewStatuses(root, cfg);
+  const out = [];
+  for (const a of acks) {
+    const o = await askOutcome([root], a, { statusOf, prState });
+    if (!o.settled) continue;
+    const n = settleAttempts([root], o.ack);
+    out.push({
+      id: `settle:${a.channel}:${a.ts}`,
+      generation: `${o.ack.at}#${n}`,
+      key: safe(`settle-${a.channel}-${a.ts}-${o.ack.at}-${n}`),
+      kind: "settle",
+      channel: a.channel,
+      ts: a.ts,
+      thread: "-",
+      from: "-",
+      class: o.kind,
+      refs: a.refs.join(" ") || "-",
+      text: o.refs.map((x) => `${x.ref} ${x.how}`).join(", ") || "-",
+    });
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, `${JSON.stringify({ at: now.toISOString() }, null, 2)}\n`);
+  return out;
 }
 
 /**
@@ -659,7 +729,19 @@ export async function act({
       const seen = watchedRefs();
       await queue(take.filter((r) => !seen.has(r)), item.channel, item.ts, item.from);
       for (const r of take.filter((x) => seen.has(x))) addSource(root, r, { kind: "slack", channel: item.channel, ts: item.ts, ...(item.from && item.from !== "-" ? { from: item.from } : {}) }, { now });
-      await runClaude(reactArgv({ channel: item.channel, ts: item.ts, emoji: cfg.reactions?.start ?? "eyes", model: cfg.detector?.model ?? "haiku" }));
+      // No reaction here: queued is not started. The reviews loop adds the
+      // start reaction when it dispatches the review (its act.on_dispatch
+      // runs `hud loop sources <ref> --start`), so an ask that is held,
+      // skipped or merged before the loop reaches it shows no claim. A
+      // second ask for a PR whose review is already running has missed that
+      // dispatch, so it gets the start reaction now.
+      const running = reviewStatuses(root, cfg);
+      for (const r of take.filter((x) => seen.has(x) && running(x) === "running")) {
+        await ackStart({ root, ref: r, now, run: async (argv) => {
+          const res = await runClaude(argv);
+          return { status: res?.status ?? 1, out: res?.stdout ?? "" };
+        } });
+      }
       fs.mkdirSync(threadsDir, { recursive: true });
       const until = new Date(now.getTime() + (cfg.thread_days ?? 7) * DAY).toISOString();
       fs.writeFileSync(threadFile(item.channel, item.ts), `${JSON.stringify({ channel: item.channel, ts: item.ts, refs: take, until }, null, 2)}\n`);
@@ -670,6 +752,16 @@ export async function act({
     if (!live.length || item.class === "reply-done") fs.rmSync(tf, { force: true });
     else if (item.class === "reply-fixed") await queue(live, item.channel, item.thread);
     else if (item.class === "reply-question") await notify(`question on ${refs.join(", ")} in a watched thread (${item.channel} ${item.thread}): ${item.text}`);
+  } else if (item.kind === "settle") {
+    // An ask that ended with no post from us (discover decided, from the
+    // ledger, the reviews loop's state and gh): take our start reaction off
+    // and add the settled one. settleAsk re-reads the ledger, so an ask a
+    // post closed out since discover is left alone.
+    const run = async (argv) => {
+      const r = await runClaude(argv);
+      return { status: r?.status ?? 1, out: r?.stdout ?? "" };
+    };
+    await settleAsk({ root, source: { kind: "slack", channel: item.channel, ts: item.ts }, kind: SETTLE_KINDS.includes(item.class) ? item.class : "settled", reason: item.text && item.text !== "-" ? item.text : null, run, now });
   } else if (item.kind === "command") {
     await notify(`command from Slack (${item.channel} ${item.ts}): ${item.text}`);
   } else {

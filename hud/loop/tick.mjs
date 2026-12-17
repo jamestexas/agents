@@ -1009,6 +1009,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       writeState(root, name, current);
       onSettled?.(id);
     });
+    runOnDispatch(root, name, def, d.item.id, p.state.items[d.item.id]);
   }
   for (const [id, ref] of requestedIds) {
     const status = p.state.items[id]?.status;
@@ -1072,6 +1073,31 @@ function runNotify(root, name, def, n) {
   const [cmd, ...args] = argv;
   execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, timeout: MIN }, (err, _out, stderr) => {
     if (err) appendEvent(root, name, { event: "error", reason: `notify ${n.id}: ${String(stderr).trim().split("\n").pop() || err.message}` });
+  });
+}
+
+/**
+ * act.on_dispatch: a command run once for each act the loop starts, right
+ * after it starts, filled with that act's vars (the item's fields, the loop's
+ * and lane's vars, its session and lane) plus {machinery} and {root}. It is
+ * the hook for whatever should hear that work began, and only then: an item
+ * held, skipped, settling or over a cap never reaches it. The review loop
+ * uses it to put the start reaction on a Slack ask (`hud loop sources {id}
+ * --start`); the loop itself knows nothing of Slack. Fire and forget, like
+ * notify: a failure is an event, never a failed pass or act.
+ */
+function runOnDispatch(root, name, def, id, rec) {
+  if (!def.act.on_dispatch || !rec) return;
+  let argv;
+  try {
+    argv = def.act.on_dispatch.map((a) => fill(a, { ...(rec.vars ?? {}), machinery: MACHINERY, root }));
+  } catch (e) {
+    appendEvent(root, name, { event: "error", reason: `on_dispatch ${id}: ${e.message}` });
+    return;
+  }
+  const [cmd, ...args] = argv;
+  execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, timeout: 2 * MIN }, (err, _out, stderr) => {
+    if (err) appendEvent(root, name, { event: "error", reason: `on_dispatch ${id}: ${String(stderr).trim().split("\n").pop() || err.message}` });
   });
 }
 

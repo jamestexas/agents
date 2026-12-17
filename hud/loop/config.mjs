@@ -107,6 +107,7 @@ export function validateDef(raw, name) {
   if (act.env !== undefined && !(isObject(act.env) && Object.values(act.env).every((v) => typeof v === "string"))) errors.push("act.env must map names to strings");
   if (act.cost_field !== undefined && (typeof act.cost_field !== "string" || !act.cost_field)) errors.push('act.cost_field must name the field an act\'s last JSON line reports its cost in, like "total_cost_usd"');
   const triage = act.triage === undefined ? null : checkTriage(act.triage, errors);
+  if (act.on_dispatch !== undefined && !(strList(act.on_dispatch) && act.on_dispatch.length > 0)) errors.push("act.on_dispatch must be a command: a non-empty list of strings, filled like act.cmd");
   const done = isObject(d.done) ? d.done : null;
   if (!done || typeof done.file !== "string" || !done.file) errors.push("done.file must name the file an act leaves behind");
   if (done && done.equals !== undefined && !(isObject(done.equals) && Object.values(done.equals).every((v) => !Array.isArray(v) || v.length > 0))) errors.push("done.equals must be an object of field: value or field: [values]");
@@ -156,7 +157,7 @@ export function validateDef(raw, name) {
       notify: notify && strList(notify.cmd) && (strList(notify.hold_kinds) || strList(notify.attention_kinds) || strList(notify.outcomes))
         ? { cmd: notify.cmd, hold_kinds: strList(notify.hold_kinds) ? notify.hold_kinds : [], attention_kinds: strList(notify.attention_kinds) ? notify.attention_kinds : [], outcomes: strList(notify.outcomes) ? notify.outcomes : [] }
         : null,
-      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null, triage },
+      act: { cmd: act.cmd, cwd: typeof act.cwd === "string" ? act.cwd : null, env: act.env ?? {}, timeout, cost_field: typeof act.cost_field === "string" && act.cost_field ? act.cost_field : null, triage, on_dispatch: strList(act.on_dispatch) && act.on_dispatch.length ? act.on_dispatch : null },
       done: done
         ? {
             file: done.file,

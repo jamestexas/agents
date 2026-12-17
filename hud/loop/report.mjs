@@ -8,7 +8,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { readStores } from "../server.mjs";
-import { closeoutConfig, closeoutFor, normRef, permalinkOf, refsOfSource, sourcesFor } from "../review-sources.mjs";
+import { closeoutConfig, closeoutFor, normRef, openAck, permalinkOf, reactedAt, refsOfSource, sourcesFor } from "../review-sources.mjs";
 import { standingMisses } from "../closeout-missed.mjs";
 import {
   DAY_MS,
@@ -146,6 +146,12 @@ export function statusText(root, name, store = null, now = new Date()) {
   const wait = readDiscoverWait(root, name, now);
   if (wait) out.push(discoverWaitLine(wait, now));
   out.push(...tickNotes(s, def, now, { waiting: Boolean(wait) }));
+  const asks = unpostedAsks(root, name);
+  if (asks.length) {
+    const dangling = asks.filter((a) => a.dangling).length;
+    out.push("", `## asks with no post from us: ${asks.length} (${dangling} dangling ack${dangling === 1 ? "" : "s"})`);
+    for (const a of asks) out.push(`- ${a.channel} ${a.ts}  ${a.unposted.map((u) => `${u.ref}${u.status ? ` (${u.status})` : ""}`).join(", ")}${a.ack ? `  [our :${a.ack}: still on it]` : ""}${a.permalink ? `  ${a.permalink}` : ""}`);
+  }
   const lanes = def ? [...def.lanes.map((l) => l.name), OTHER] : [];
   const items = Object.entries(s.items);
   for (const lane of [...lanes, ...new Set(items.map(([, r]) => r.lane).filter((l) => !lanes.includes(l)))]) {
@@ -155,6 +161,56 @@ export function statusText(root, name, store = null, now = new Date()) {
     for (const [id, r] of inLane) out.push(`- ${r.status.padEnd(10)} ${id}${r.title ? `  ${r.title}` : ""}${r.picked === "oldest" && r.status === "running" ? "  [oldest slot]" : ""}${r.done_by ? `  (done on ${r.done_by})` : ""}${r.reason ? `  — ${r.reason}` : ""}${r.attention ? `  [${r.attention}]` : ""}`);
   }
   return out.join("\n");
+}
+
+/**
+ * A watch loop's asks whose PRs got no post from us: every request done mark
+ * under watch/<name>/done/ that queued PRs, minus the PRs a close-out
+ * recorded, minus asks already closed out (a final reaction, or a settle that
+ * reacted). Each names the PRs still unposted with the status a loop on this
+ * tree holds for them, and whether our start reaction still stands on it
+ * (`ack`, its emoji). `dangling` is an ask showing our start reaction while
+ * no loop is reviewing any of its PRs: claimed, and nobody working it. Reads
+ * the tree only; no network. Empty for a loop that is not a watch.
+ */
+export function unpostedAsks(root, name) {
+  const dir = path.join(root, "watch", name, "done");
+  let files = [];
+  try {
+    files = fs.readdirSync(dir).filter((f) => f.endsWith(".json")).sort();
+  } catch {
+    return [];
+  }
+  // What the loops on this tree hold for each PR, by its lowercased ref.
+  const statusByRef = new Map();
+  for (const n of listLoops(root)) {
+    for (const [id, rec] of Object.entries(readState(root, n).items ?? {})) {
+      const k = normRef(id)?.toLowerCase();
+      if (k && typeof rec?.status === "string") statusByRef.set(k, rec.status);
+    }
+  }
+  const config = closeoutConfig(root);
+  const out = [];
+  for (const f of files) {
+    let mark;
+    try {
+      mark = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+    } catch {
+      continue;
+    }
+    if (mark?.kind !== "request" || !Array.isArray(mark.refs) || !mark.refs.length || !mark.channel || !mark.ts) continue;
+    const source = { kind: "slack", channel: String(mark.channel), ts: String(mark.ts) };
+    const ack = openAck([root], source);
+    if (!ack && reactedAt([root], source, "final")) continue;
+    const unposted = mark.refs
+      .map((r) => normRef(r))
+      .filter((r) => r && !closeoutFor([root], r))
+      .map((r) => ({ ref: r, status: statusByRef.get(r.toLowerCase()) ?? null }));
+    if (!unposted.length) continue;
+    const reviewing = unposted.some((u) => ["running", "queued", "settling"].includes(u.status));
+    out.push({ channel: source.channel, ts: source.ts, permalink: permalinkOf(source, config), unposted, ack: ack?.emoji ?? null, dangling: Boolean(ack) && !reviewing });
+  }
+  return out;
 }
 
 // ------------------------------------------------------------------ stats

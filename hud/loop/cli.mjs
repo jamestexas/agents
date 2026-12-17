@@ -2,11 +2,12 @@
 // which dispatches each verb (list, tick, run, request, stats, sources,
 // pending, status) to the other loop modules and prints the result.
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, runExists, sourcesFor } from "../review-sources.mjs";
+import { ackStart, addSource, applyBackfill, backfillPlan, closeoutConfig, closeoutFor, permalinkOf, runExists, sourcesFor } from "../review-sources.mjs";
 import { missedFor, recordClosedByHand } from "../closeout-missed.mjs";
 import { defFile, listLoops, loadDef, loadDefaults, loopsDir } from "./config.mjs";
 import { addRequest, readState } from "./state.mjs";
@@ -33,7 +34,7 @@ const USAGE = `usage: hud loop list
        hud loop stats <name> [--json]
        hud loop pending [--json] [--no-check] [--kind <hold kind>]...
        hud loop pending --audit [--json]
-       hud loop sources <ref> [--json | --closed]
+       hud loop sources <ref> [--json | --closed | --start]
        hud loop sources --backfill [--dry-run | --write]`;
 
 export async function main(argv, root = process.env.HUD_ROOT || path.join(os.homedir(), "hud")) {
@@ -127,6 +128,19 @@ export async function main(argv, root = process.env.HUD_ROOT || path.join(os.hom
       if (flags.has("--closed")) {
         const rec = recordClosedByHand(root, ref);
         process.stdout.write(`${rec.ref}: recorded as closed out by hand at ${rec.closed_at}\n`);
+        return 0;
+      }
+      // --start: the reviews loop has just dispatched the review (its
+      // act.on_dispatch runs this). Each asking message gets the start
+      // reaction now, not when the ask was queued.
+      if (flags.has("--start")) {
+        const run = (argv) => {
+          const r = spawnSync(argv[0], argv.slice(1), { cwd: root, encoding: "utf8", timeout: 2 * 60 * 1000 });
+          return { status: r.status ?? 1, out: `${r.stdout ?? ""}${r.stderr ?? ""}` };
+        };
+        const acks = await ackStart({ root, roots, ref, run });
+        for (const a of acks) process.stdout.write(`${a.ok ? "reacted" : "reaction FAILED"} :${a.emoji}: on ${a.channel} ${a.ts}${a.ok ? "" : `: ${a.detail}`}\n`);
+        if (!acks.length) process.stdout.write(`${ref}: no Slack ask waiting on a start reaction\n`);
         return 0;
       }
       const config = closeoutConfig(root);

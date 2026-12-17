@@ -194,18 +194,14 @@ const calls = () => {
 };
 const actOn = (r, cfg, item, c) => act({ root: r, config: cfg, name: "w", item, now: new Date("2026-06-01T00:00:00Z"), ...c });
 
-test("act on a request: queues each open PR, reacts, watches the thread, and leaves a done mark", async (t) => {
+test("act on a request: queues each open PR, watches the thread, and leaves a done mark, reacting nothing until the review starts", async (t) => {
   const r = root(t);
   const cfg = path.join(r, "watch.json");
   fs.writeFileSync(cfg, JSON.stringify(CONFIG));
   const c = calls();
   await actOn(r, cfg, { kind: "request", key: "C_ONE-100.1", channel: "C_ONE", ts: "100.1", refs: "o/r#7 o/r#6", text: "x" }, c);
   assert.deepEqual(c.log.filter((l) => l[0] === "hud"), [["hud", "loop", "request", "reviews", "o/r#7", "--slack-channel", "C_ONE", "--slack-ts", "100.1"]], "a merged PR is not queued; the queued one names its message");
-  const react = c.log.find((l) => l[0] === "claude");
-  assert.match(react[1], /add_reaction/);
-  assert.match(react[1], /C_ONE/);
-  assert.match(react[1], /100\.1/);
-  assert.match(react[1], /emoji "eyes"/, "the start reaction defaults to eyes");
+  assert.equal(c.log.some((l) => l[0] === "claude"), false, "the reviews loop reacts when it dispatches, not the watch when it queues");
   const thread = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "threads", "C_ONE-100.1.json"), "utf8"));
   assert.deepEqual(thread.refs, ["o/r#7"], "only the PRs it queued are watched");
   assert.equal(thread.until, "2026-06-08T00:00:00.000Z");
