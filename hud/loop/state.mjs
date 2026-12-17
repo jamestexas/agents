@@ -111,6 +111,37 @@ export const stateFile = (root, name) => path.join(loopsDir(root), name, "state.
 const eventsFile = (root, name) => path.join(loopsDir(root), name, "events.jsonl");
 export const requestsFile = (root, name) => path.join(loopsDir(root), name, "requests.jsonl");
 
+/**
+ * Where a discover command records that its upstream asked it to wait (a
+ * GitHub rate limit): { until (ISO), reason }. The loop passes the path to
+ * discover as HUD_LOOP_WAIT_FILE; discover writes and removes it, the loop
+ * only reads it.
+ */
+export const discoverWaitFile = (root, name) => path.join(loopsDir(root), name, "discover-wait.json");
+
+/**
+ * The wait discover recorded, while it stands: { until (epoch ms), reason },
+ * else null. A file that is missing, unreadable, or names no time, or a time
+ * already past, never stops a pass.
+ */
+export function readDiscoverWait(root, name, now = new Date()) {
+  let w;
+  try {
+    w = JSON.parse(fs.readFileSync(discoverWaitFile(root, name), "utf8"));
+  } catch {
+    return null;
+  }
+  const until = Date.parse(w?.until ?? "");
+  if (!Number.isFinite(until) || until <= now.getTime()) return null;
+  return { until, reason: String(w?.reason ?? "discover asked to wait") };
+}
+
+/** A standing discover wait in one line: until when, how long from `now`, why. */
+export function discoverWaitLine(w, now = new Date()) {
+  const mins = Math.max(1, Math.ceil((w.until - now.getTime()) / 60_000));
+  return `discover waits until ${new Date(w.until).toISOString().slice(11, 16)} UTC (${mins}m): ${w.reason}`;
+}
+
 /** How long a request waits for its item to be acted on before it lapses. */
 export const REQUEST_TTL_MS = DAY_MS;
 

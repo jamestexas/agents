@@ -36,6 +36,8 @@ import {
   appendAct,
   appendEvent,
   awaitingFor,
+  discoverWaitFile,
+  discoverWaitLine,
   doneMarkFile,
   dropRequests,
   emptyState,
@@ -44,6 +46,7 @@ import {
   maxBudgetIn,
   maxBudgetOf,
   projectedCost,
+  readDiscoverWait,
   readRequests,
   readState,
   requestEnv,
@@ -407,10 +410,14 @@ export function parseItems(stdout) {
   return text.split("\n").filter((l) => l.trim()).map((l) => JSON.parse(l));
 }
 
+/**
+ * Runs a discover (or request) command. HUD_LOOP_WAIT_FILE tells it where to
+ * record that its upstream asked it to wait; see readDiscoverWait.
+ */
 function runDiscover(root, def, argv = def.discover, extra = {}, env = {}) {
   const [cmd, ...args] = argv.map((a) => fill(a, { machinery: MACHINERY, root, ...extra }));
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root, ...env }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root, HUD_LOOP_WAIT_FILE: discoverWaitFile(root, def.name), ...env }, maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
       try {
         resolve(parseItems(stdout));
@@ -857,17 +864,22 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
   const state = readState(root, name);
   const startedAt = Date.now();
+  // Discover asked to wait (GitHub refused it on a rate limit and said, or
+  // was given, until when): this pass asks nothing upstream, requests
+  // included, and says why. Acts that ended are still reaped.
+  const wait = readDiscoverWait(root, name, now);
   if (!dryRun) {
     reap(root, def, state);
     // A pass's discover and requests can take minutes (a search read page by
     // page, one command per request), and last_tick is written only when
     // the pass ends. Saying a pass is under way lets `status` tell a slow
     // pass from a stopped loop.
-    state.tick_in_progress = { at: now.toISOString() };
+    if (!wait) state.tick_in_progress = { at: now.toISOString() };
     // Saved before discover, so the events just written and the state agree
     // even if discover is slow or this process dies before the pass ends.
     writeState(root, name, state);
   }
+  if (wait) throw new Error(discoverWaitLine(wait, now));
   let found;
   try {
     found = await discover(root, def);
