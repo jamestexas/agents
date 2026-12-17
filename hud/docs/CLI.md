@@ -726,6 +726,12 @@ is waiting as soon as either copy has it. Each cycle also re-sends any of this
 host's messages the bucket does not hold yet, so a send that failed goes out on
 the next cycle.
 
+Replies take the same path back. `hud mail done` uploads its done mark at once
+(`hosts/<me>/mail/done/<sender>/<id>.md`), and the sender's poller also lists
+`hosts/<peer>/mail/done/<me>/` into `<cache>/<store>/mail/done-<me>/`, so the
+sender sees its message done, and the reply, within seconds rather than after
+a push and a pull. A done mark whose upload failed is re-sent like a message.
+
 Run it as the built-in `mail` job: add `"mail"` to `[jobs] run`, then
 `hud job start mail`. One poller per host: a second (a hand run beside the
 job) is refused at once, naming the first. Without it mail still arrives, a

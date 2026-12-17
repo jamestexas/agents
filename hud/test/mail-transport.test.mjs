@@ -10,9 +10,9 @@ import os from "node:os";
 import path from "node:path";
 
 import { openBackend } from "../remote/backend.mjs";
-import { classify, fastDir, mailPrefix, mailStatusRow, pollOnce, recordMailStatus, sendNow } from "../remote/mail.mjs";
+import { classify, fastDir, fastDoneDir, mailPrefix, mailStatusRow, pollOnce, recordMailStatus, sendNow } from "../remote/mail.mjs";
 import { push } from "../remote/sync.mjs";
-import { inbox, send } from "../mail.mjs";
+import { done, inbox, send, sent } from "../mail.mjs";
 import { fakeGcs } from "./fake-gcs.mjs";
 
 function tmp(t, name) {
@@ -57,7 +57,7 @@ test("the poller lists only hosts/<peer>/mail/to-<me>/, fetches only what is new
   const r1 = await pollOnce({ root: b, backend, host: "b", stores, env });
   assert.equal(r1.status, "ok", r1.error);
   assert.equal(r1.fetched, 1);
-  assert.deepEqual(gcs.lists, ["team/hud/hosts/a/mail/to-b/"], "b has no mail of its own, so the one listing is a's mail to b");
+  assert.deepEqual(gcs.lists, ["team/hud/hosts/a/mail/to-b/", "team/hud/hosts/a/mail/done/b/"], "b has no mail of its own, so it lists only a's mail to b and a's replies to b");
   const dir = fastDir("a", "b", env);
   assert.deepEqual(fs.readdirSync(dir), [`${m1.id}.md`]);
 
@@ -72,6 +72,44 @@ test("the poller lists only hosts/<peer>/mail/to-<me>/, fetches only what is new
   const r3 = await pollOnce({ root: b, backend, host: "b", stores, env });
   assert.equal(r3.removed, 1);
   assert.deepEqual(fs.readdirSync(dir), []);
+});
+
+test("a reply goes up the moment it is written, and the sender sees its mail done from the poller's copy, before any pull", async (t) => {
+  const gcs = await fakeGcs(t);
+  const backend = gcsFor(gcs);
+  const cacheA = tmp(t, "cache-a");
+  const cacheB = tmp(t, "cache-b");
+  const a = tmp(t, "a");
+  const b = tmp(t, "b");
+  const m = send({ root: a, host: "a", to: "b", subject: "ping", body: "1\n", now: NOW });
+  await sendNow({ root: a, backend, host: "a", rel: path.relative(a, m.path) });
+  await pollOnce({ root: b, backend, host: "b", stores: [{ name: "a", host: "a" }], env: { HUD_REMOTE_CACHE: cacheB } });
+  const bPeers = [{ host: "a", path: path.join(cacheB, "a", "current"), fast: fastDir("a", "b", { HUD_REMOTE_CACHE: cacheB }) }];
+  const d = done({ root: b, host: "b", peers: bPeers, id: m.id, note: "pong", now: NOW });
+  gcs.puts.length = 0;
+  const name = await sendNow({ root: b, backend, host: "b", rel: path.relative(b, d.path) });
+  assert.equal(name, `hosts/b/mail/done/a/${m.id}.md`, "the name the next push uses");
+  assert.deepEqual(gcs.puts, [`team/hud/${name}`]);
+
+  const envA = { HUD_REMOTE_CACHE: cacheA };
+  const aPeers = [{ host: "b", path: path.join(cacheA, "b", "current"), fast: fastDir("b", "a", envA), fastDone: fastDoneDir("b", "a", envA) }];
+  assert.equal(sent({ root: a, host: "a", peers: aPeers })[0].state, "waiting");
+  const r = await pollOnce({ root: a, backend, host: "a", stores: [{ name: "b", host: "b" }], env: envA });
+  assert.equal(r.status, "ok", r.error);
+  assert.equal(r.peers.b.replies, 1);
+  const [s] = sent({ root: a, host: "a", peers: aPeers });
+  assert.equal(s.state, "done");
+  assert.match(s.reply, /pong/);
+});
+
+test("a done mark whose upload failed goes out on the poller's next cycle", async (t) => {
+  const gcs = await fakeGcs(t);
+  const b = tmp(t, "b");
+  fs.mkdirSync(path.join(b, "mail", "done", "a"), { recursive: true });
+  fs.writeFileSync(path.join(b, "mail", "done", "a", "x.md"), "Done.\n");
+  const r = await pollOnce({ root: b, backend: gcsFor(gcs), host: "b", stores: [], env: { HUD_REMOTE_CACHE: tmp(t, "c") } });
+  assert.equal(r.sent, 1);
+  assert.ok(gcs.objects.has("bkt/team/hud/hosts/b/mail/done/a/x.md"));
 });
 
 test("a send that failed goes out on the poller's next cycle", async (t) => {
