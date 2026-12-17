@@ -192,17 +192,36 @@ export async function checkQuota(reserve, quota) {
   throw new Error(`GitHub GraphQL budget low: ${q.remaining} of ${q.limit ?? "?"} left until ${at} UTC; this pass leaves the rest for you (--graphql-reserve ${reserve})`);
 }
 
-/** The account's GraphQL budget, through `gh api rate_limit`, which costs none of it. */
-function graphqlQuota() {
+/** The query that asks GraphQL for its own budget. */
+export const RATE_LIMIT_QUERY = "query { rateLimit { limit remaining resetAt } }";
+
+/**
+ * `{ remaining, limit, reset }` (reset in epoch seconds) from GraphQL's
+ * `rateLimit { limit remaining resetAt }`, or null when that is not what
+ * came back.
+ */
+export function quotaFromRateLimit(r) {
+  if (!r || !Number.isFinite(r.remaining)) return null;
+  const reset = Date.parse(r.resetAt ?? "");
+  return { remaining: r.remaining, limit: Number.isFinite(r.limit) ? r.limit : null, reset: Number.isFinite(reset) ? Math.floor(reset / 1000) : null };
+}
+
+/**
+ * The account's GraphQL budget, as GraphQL itself counts it. Not `gh api
+ * rate_limit`: its graphql bucket has been seen reporting thousands of
+ * points left while GraphQL refused every query and its own rateLimit said
+ * 0, so it is not the budget queries are charged against. The rateLimit
+ * query still answers when the budget is spent. `run(args)` resolves gh's
+ * stdout.
+ */
+export async function graphqlQuota(run = ghStdout) {
+  const out = await run(["api", "graphql", "-f", `query=${RATE_LIMIT_QUERY}`, "--jq", ".data.rateLimit"]);
+  return quotaFromRateLimit(JSON.parse(out));
+}
+
+function ghStdout(args) {
   return new Promise((resolve, reject) => {
-    execFile("gh", ["api", "rate_limit", "--jq", ".resources.graphql"], { timeout: 30_000 }, (err, stdout) => {
-      if (err) return reject(err);
-      try {
-        resolve(JSON.parse(stdout));
-      } catch (e) {
-        reject(e);
-      }
-    });
+    execFile("gh", args, { timeout: 30_000 }, (err, stdout) => (err ? reject(err) : resolve(String(stdout))));
   });
 }
 
@@ -659,8 +678,7 @@ export const MAX_WAIT_S = 15 * 60;
 
 /**
  * Names the limit behind a refused GraphQL call that came with no headers:
- * `gh api rate_limit` (which costs none of the budget) says whether GraphQL
- * points remain. Some do: a short-term limit. None: the hourly one, until
+ * GraphQL's own rateLimit (see graphqlQuota) says whether points remain. Some do: a short-term limit. None: the hourly one, until
  * its reset. An answer it cannot get leaves the limit unnamed.
  */
 async function nameLimit(e, quota, now) {

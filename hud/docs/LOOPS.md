@@ -759,8 +759,11 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   hourly GraphQL budget is per account, shared with `gh` at your prompt and
   every other tool. A pass that would start with fewer points left fails
   before any search, `GitHub GraphQL budget low: R of L left until HH:MM UTC`,
-  so the loop never spends the last of it. Asking costs nothing
-  (`gh api rate_limit`); if it cannot ask, the pass goes ahead.
+  so the loop never spends the last of it. It asks GraphQL itself
+  (`query { rateLimit { limit remaining resetAt } }`), not `gh api
+  rate_limit`, whose graphql bucket has been seen reporting thousands of
+  points left while GraphQL's own count was 0 and every query was refused.
+  If it cannot ask, the pass goes ahead.
 - **Rate-limit refusals** are named and waited out. Every call runs
   `gh api --include`, so the response headers (`x-ratelimit-resource`,
   `-remaining`, `-reset`, `retry-after`) come back on a failure too; gh
@@ -769,7 +772,8 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   **primary** limit when the resource has 0 left (waited out to its reset),
   and a **secondary** (short-term) one when GitHub sends `retry-after`, a 429,
   says "secondary rate limit", or refuses while points remain. A refused
-  GraphQL call that came with no headers is settled by `gh api rate_limit`:
+  GraphQL call that came with no headers is settled by GraphQL's own
+  `rateLimit`:
   points left is secondary, none is primary. The pass fails with one line
   naming it, `GitHub refused gh api graphql: secondary limit (graphql 4038 of
   5000 left); waiting 60s, until 12:01 UTC: gh: ...`, and records the wait in
