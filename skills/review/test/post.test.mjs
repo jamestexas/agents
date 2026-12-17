@@ -531,3 +531,85 @@ test('send: unreadable review threads refuse an APPROVE and leave a COMMENT alon
   assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
   assert.equal(gh.calls.filter((c) => c.args[1] === 'graphql').length, 0, 'a COMMENT does not ask for threads');
 });
+
+// ---- send with GraphQL spent: the live reads come over REST (rest-fallback.mjs)
+
+const LIMITED = { status: 1, stdout: '', stderr: 'GraphQL: API rate limit already exceeded for user ID 1.' };
+const restUser = (login, type = 'User') => ({ login: type === 'Bot' ? `${login}[bot]` : login, type });
+/** gh with GraphQL refused: `pr view` and `api graphql` fail; REST answers from the arguments. */
+const limitedGh = ({ head = HEAD, reviews = [], reviewComments = [], checkRuns = [], statuses = [], rest = true, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
+  const routes = {
+    'repos/owner/repo/pulls/1': { number: 1, state: 'open', draft: false, merged_at: null, head: { sha: head, ref: 'feat' }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { default_branch: 'main' } }, user: restUser('someone'), auto_merge: null },
+    'repos/owner/repo/pulls/1/reviews': [reviews],
+    'repos/owner/repo/pulls/1/comments': [reviewComments],
+    [`repos/owner/repo/commits/${head}/check-runs`]: [{ total_count: checkRuns.length, check_runs: checkRuns }],
+    'repos/owner/repo/actions/runs': [{ total_count: 1, workflow_runs: [{ id: 70, name: 'ci', check_suite_id: 7 }] }],
+    [`repos/owner/repo/commits/${head}/status`]: [{ state: 'success', statuses }],
+  };
+  const calls = [];
+  const fn = (args, input) => {
+    calls.push({ args, input });
+    if (args[0] === 'pr' || args[1] === 'graphql') return LIMITED;
+    if (args.includes('--input')) return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422' };
+    if (!rest) return { status: 1, stdout: '', stderr: 'gh: HTTP 503: Service Unavailable' };
+    const p = args.find((a) => a.startsWith('repos/'))?.split('?')[0];
+    return p in routes ? { status: 0, stdout: JSON.stringify(routes[p]), stderr: '' } : { status: 1, stdout: '', stderr: `HTTP 404 ${p}` };
+  };
+  fn.calls = calls;
+  return fn;
+};
+const restComment = (id, login, over = {}) => ({ id, user: restUser(login), path: 'svc/a.go', line: 11, created_at: '2000-01-01T00:00:00Z', html_url: `https://example.test/t/${id}`, body: 'why?', ...over });
+
+test('send over REST: GraphQL spent, an APPROVE and a COMMENT still post at the head they were staged for', () => {
+  for (const verdict of ['APPROVE', 'COMMENT']) {
+    const gh = limitedGh({ reviewComments: [restComment(1, 'someone')] });
+    const r = sendTo(staged({ state: { verdict } }), HEAD, { runGh: gh, record: () => {} });
+    assert.equal(r.ok, true, `${verdict}: ${JSON.stringify(r.reasons)}`);
+    assert.ok(gh.calls.some((c) => c.args.includes('repos/owner/repo/pulls/1')), 'the PR was read over REST');
+  }
+});
+
+test('send over REST: a moved head is refused as over GraphQL', () => {
+  assert.match(sendTo(staged(), HEAD, { runGh: limitedGh({ head: 'def456' }) }).reasons.join(), /head moved to def456/);
+});
+
+test('send over REST: a live changes-requested and a failing check refuse the approval as over GraphQL', () => {
+  const reviews = [{ user: restUser('octo-reviewer'), state: 'CHANGES_REQUESTED', submitted_at: '2000-01-01T00:00:00Z', commit_id: 'older1', html_url: 'https://example.test/rv/1' }];
+  assert.match(sendTo(staged(), HEAD, { runGh: limitedGh({ reviews }), record: () => {} }).reasons.join('\n'), /octo-reviewer's changes-requested stands/);
+  const checkRuns = [{ name: 'e2e', status: 'completed', conclusion: 'failure', started_at: '2000-01-01T00:00:00Z', completed_at: '2000-01-01T00:01:00Z', check_suite: { id: 7 } }];
+  assert.match(sendTo(staged(), HEAD, { runGh: limitedGh({ checkRuns }), record: () => {} }).reasons.join('\n'), /a check is failing now that the staged approval did not weigh \(e2e\)/);
+});
+
+test('send over REST: a thread another person started refuses an APPROVE, Settles line or not; a COMMENT posts', () => {
+  const reviewComments = [restComment(1, 'octo-reviewer'), restComment(2, 'someone', { in_reply_to_id: 1 })];
+  for (const body of ['TL;DR: fine.', 'TL;DR: fine.\n\nSettles @octo-reviewer: answered in the thread']) {
+    const r = sendTo(staged({ body }), HEAD, { runGh: limitedGh({ reviewComments }), record: () => {} });
+    assert.equal(r.ok, false);
+    assert.match(r.reasons.join('\n'), /octo-reviewer started 1 review thread\(s\) whose resolved state could not be read/);
+  }
+  const comment = sendTo(staged({ state: { verdict: 'COMMENT' } }), HEAD, { runGh: limitedGh({ reviewComments }), record: () => {} });
+  assert.equal(comment.ok, true, JSON.stringify(comment.reasons));
+});
+
+test('send over REST: REST refused too, nothing is posted and both reads are named', () => {
+  const gh = limitedGh({ rest: false });
+  const r = sendTo(staged(), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, false);
+  assert.match(r.reasons.join('\n'), /could not read the live PR: GraphQL: API rate limit already exceeded.*; over REST: gh api repos\/owner\/repo\/pulls\/1: gh: HTTP 503/);
+  assert.equal(gh.calls.filter((c) => c.args.includes('--input')).length, 0, 'nothing posted');
+});
+
+test('stage: a recheck context read over REST refuses an APPROVE over another person\'s thread, Settles line or not', () => {
+  const unknown = thread({ state: 'unknown', resolved: null, outdated: null });
+  const recheck = { source: 'rest', threads: { status: 'ok', resolution: 'unknown', items: [unknown] } };
+  for (const body of ['TL;DR: fine.', 'TL;DR: fine.\n\nSettles @octo-reviewer: answered']) {
+    const { run, root } = runDir({ body, recheck });
+    const r = stage(run, { root, runCheck: ok });
+    assert.equal(r.ok, false);
+    assert.match(r.reasons.join('\n'), /octo-reviewer started 1 review thread\(s\) whose resolved state could not be read/);
+  }
+  // the author's own thread, read the same way, decides as GraphQL would: nothing stands
+  const own = thread({ state: 'unknown', resolved: null, outdated: null }, { author: 'someone' });
+  const { run, root } = runDir({ recheck: { source: 'rest', threads: { status: 'ok', resolution: 'unknown', items: [own] } } });
+  assert.equal(stage(run, { root, runCheck: ok }).ok, true);
+});

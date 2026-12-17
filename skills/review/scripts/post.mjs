@@ -69,7 +69,10 @@
 // that the staged body does not settle with a `Settles @<login>:` line, so a
 // changes-requested that landed after staging is caught however loosely the
 // body names them. Threads that cannot be read refuse an approval, never a
-// COMMENT or REQUEST_CHANGES. Whoever calls send without
+// COMMENT or REQUEST_CHANGES. When GraphQL refuses (`gh pr view` reads it
+// too), the live PR and its threads are read over REST (rest-fallback.mjs) in
+// the same shape; REST has no thread resolution, so another person's thread
+// read that way refuses an approval (objections.mjs thread_unknown). Whoever calls send without
 // previewing first is held to every check a preview would have made.
 //
 // The policy is $HUD_ROOT/review-policy.md. Its YAML-ish frontmatter carries
@@ -106,6 +109,7 @@ import { postedAtHead } from './posted-at-head.mjs';
 import { classify, lineRange } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
 import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, settleLines, standingObjections, THREADS_QUERY } from './objections.mjs';
+import { livePr as restLivePr, liveThreads as restLiveThreads, readPull, RestError } from './rest-fallback.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
@@ -341,7 +345,9 @@ function stageFollowup(run, s, { root, runCheck }) {
 function defaultAutoMerge(repo, pr) {
   const r = gh(['pr', 'view', String(pr), '-R', repo, '--json', 'autoMergeRequest']);
   const v = r.status === 0 ? readJSONText(r.stdout) : undefined;
-  return v ? Boolean(v.autoMergeRequest) : null;
+  if (v) return Boolean(v.autoMergeRequest);
+  // `gh pr view` reads GraphQL; pulls/{n} carries auto_merge too
+  try { return Boolean(readPull(gh, repo, pr).auto_merge); } catch { return null; }
 }
 
 const RENDER_TIMEOUT_MS = 30_000;
@@ -408,7 +414,17 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   }
   if (reasons.length) return { ok: false, reasons };
   const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,isDraft,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
-  const now = live.status === 0 ? readJSONText(live.stdout) : undefined;
+  let now = live.status === 0 ? readJSONText(live.stdout) : undefined;
+  if (!now && live.status !== 0) {
+    // `gh pr view` reads GraphQL, whose budget is spent apart from REST's:
+    // read the same fields over REST (rest-fallback.mjs), in the same shape.
+    try {
+      now = restLivePr(runGh, payload.repo, payload.pr);
+    } catch (e) {
+      if (!(e instanceof RestError)) throw e;
+      return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}; over REST: ${e.message}`] };
+    }
+  }
   if (!now) return { ok: false, reasons: [`could not read the live PR: ${live.stderr.trim().split('\n').pop() || 'gh failed'}`] };
   if (now.state !== 'OPEN') reasons.push(`the PR is ${String(now.state).toLowerCase()}`);
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
@@ -454,7 +470,18 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   // GraphQL (gh pr view has no resolved state); unreadable, no approval.
   if (payload.event === 'APPROVE') {
     const t = runGh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, '-F', `o=${payload.repo.split('/')[0]}`, '-F', `r=${payload.repo.split('/')[1]}`, '-F', `n=${payload.pr}`]);
-    const threads = t.status === 0 ? fromLiveThreads(readJSONText(t.stdout)) : { error: t.stderr.trim().split('\n').pop() || 'gh failed' };
+    let threads = t.status === 0 ? fromLiveThreads(readJSONText(t.stdout)) : { error: t.stderr.trim().split('\n').pop() || 'gh failed' };
+    if (t.status !== 0) {
+      // Over REST, every thread's resolved state is unknown: one another
+      // person started refuses the approval (objections.mjs thread_unknown);
+      // the rest decide as the GraphQL read would.
+      try {
+        threads = { threads: restLiveThreads(runGh, payload.repo, payload.pr) };
+      } catch (e) {
+        if (!(e instanceof RestError)) throw e;
+        threads = { error: `${threads.error}; over REST: ${e.message}` };
+      }
+    }
     if (threads.error) reasons.push(`could not read review threads (${threads.error}); not approving blind`);
     else {
       const objections = standingObjections({ reviews: fromLiveReviews(now.reviews), threads: threads.threads, viewer, author, head: payload.head });
