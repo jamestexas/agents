@@ -119,6 +119,28 @@ test("a reply or a review from another person after yours still arms a follow-up
   assert.equal(bot.skip, "you reviewed this head", "a bot's review is not new content");
 });
 
+test("another person's bare re-approval after ours (no body, no inline comments) starts no follow-up and is no reply", () => {
+  const bare = { ...review("octo-peer", "APPROVED", HEAD, "2026-06-03T00:00:00Z"), body: "", comments: { totalCount: 0 } };
+  const it = toItem(pr({ reviews: { nodes: [review("me", "APPROVED", HEAD, MINE_AT), bare] } }), "me", 0, FOLLOW);
+  assert.notEqual(it.mode, "followup");
+  assert.ok(it.skip, "stays skipped: reviewed at this head, nothing to answer");
+  assert.equal(it.attention, undefined, "not counted as a reply");
+});
+
+test("a review with words, inline comments, or a changes-requested still counts; one read without its body counts as before", () => {
+  const at = "2026-06-03T00:00:00Z";
+  const cases = [
+    { ...review("octo-peer", "APPROVED", HEAD, at), body: "one question below", comments: { totalCount: 0 } },
+    { ...review("octo-peer", "COMMENTED", HEAD, at), body: "", comments: { totalCount: 2 } },
+    { ...review("octo-peer", "CHANGES_REQUESTED", HEAD, at), body: "", comments: { totalCount: 0 } },
+    review("octo-peer", "APPROVED", HEAD, at),
+  ];
+  for (const r of cases) {
+    const it = toItem(pr({ reviews: { nodes: [review("me", "APPROVED", HEAD, MINE_AT), r] } }), "me", 0, FOLLOW);
+    assert.equal(it.mode, "followup", JSON.stringify(r));
+  }
+});
+
 test("a new reply moves the follow-up generation; the same replies keep it", () => {
   const one = [reply("octo-author", "2026-06-03T00:00:00Z")];
   const g1 = toItem(pr({ comments: { nodes: one } }), "me", 0, FOLLOW).generation;
