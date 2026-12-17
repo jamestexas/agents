@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, advanceCursors, detectorArgv, discover, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
+import { act, advanceCursors, detectorArgv, discover, HISTORY_PAGES, historyHits, parseChannelRead, parseHits, refsIn, toItems } from "../loops/slack-watch.mjs";
 import { validateDef } from "../loop.mjs";
 
 const CONFIG = {
@@ -358,15 +358,86 @@ test("detectorArgv: a search is bounded by the after parameter, read oldest firs
   assert.match(prompt, /"since":"1765300000.000100"/);
 });
 
-test("detectorArgv: history on a channel search also reads those channels for pull links the search missed; off, or without channels, it does not", () => {
-  const withHistory = { ...CONFIG, searches: [{ ...CONFIG.searches[0], history: true }, { ...CONFIG.searches[1], history: true }] };
-  const prompt = detectorArgv(withHistory, {}, []).at(-1);
-  assert.match(prompt, /"id":"requests"[^}]*"history":true/);
-  assert.doesNotMatch(prompt, /"id":"dms"[^}]*"history"/, "a DM search names no channels to read");
-  assert.match(prompt, /slack_read_channel on each channel in its `in`/);
-  assert.match(prompt, /whether or not the search returned it/);
-  assert.match(prompt, /Report a message once/);
-  assert.doesNotMatch(detectorArgv(CONFIG, {}, []).at(-1), /"history":true/);
+// A slack_read_channel result as the tool returns it: JSON with the
+// messages as text, newest first, and a cursor when there is another page.
+const msg = (ts, user, text, extra = "") => `=== Message from Someone <someone@example.com> (${user}) at 2026-06-01 10:00:00 UTC === \nMessage TS: ${ts}\n${text.split("\n").map((l) => `> ${l}`).join("\n")}${extra}`;
+const channelRead = (msgs, cursor = null) =>
+  JSON.stringify({ messages: `Channel: #x (C_ONE)\n\n${msgs.join("\n\n")}`, pagination_info: cursor ? `There are more messages available. To view the next page, use cursor: \`${cursor}\`\n` : "" });
+
+test("parseChannelRead: each message's ts, sender and text, the thread and reaction summaries dropped, and the next page's cursor", () => {
+  const { messages, next } = parseChannelRead(
+    channelRead([msg("200.2", "U_A", ":pr:<https://github.com/o/r/pull/12> : please", "\n> Thread: 2 replies (latest: x)\n> Reactions: eyes (1)"), msg("100.1", "U_B", "line one\nline two")], "CUR1"),
+  );
+  assert.deepEqual(messages, [
+    { ts: "200.2", from: "U_A", bot: "no", text: ":pr:<https://github.com/o/r/pull/12> : please" },
+    { ts: "100.1", from: "U_B", bot: "no", text: "line one\nline two" },
+  ]);
+  assert.equal(next, "CUR1");
+  assert.equal(parseChannelRead(channelRead([])).next, null);
+  assert.equal(parseChannelRead("=== Message from An App (B0000000001) at x ===\nMessage TS: 1.1\n> hi").messages[0].bot, "yes", "no user id: an app message");
+});
+
+/** A reader stub answering slack_read_channel from pages[channel][cursor ?? ""]. */
+function historyClaude(pages, { detector = "" } = {}) {
+  const calls = [];
+  const fn = async (argv) => {
+    if (!argv.includes("stream-json")) return { status: 0, stdout: detector };
+    const reads = JSON.parse(argv.at(-1).split("\nCalls: ")[1]);
+    calls.push(reads);
+    const lines = [];
+    reads.forEach((x, i) => {
+      lines.push(JSON.stringify({ type: "assistant", message: { content: [{ type: "tool_use", id: `t${i}`, name: x.tool, input: x.input }] } }));
+      const text = x.input.message_ts === undefined ? pages[x.input.channel_id]?.[x.input.cursor ?? ""] : undefined;
+      if (text !== undefined) lines.push(JSON.stringify({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: `t${i}`, content: [{ type: "text", text }] }] } }));
+    });
+    return { status: 0, stdout: lines.join("\n") };
+  };
+  fn.calls = calls;
+  return fn;
+}
+const HISTORY = { ...CONFIG, searches: [{ ...CONFIG.searches[0], history: true }, CONFIG.searches[1]] };
+
+test("historyHits: code reads every page of each history channel since the cursor and keeps the top-level messages linking a pull request, mine and older ones left out", async () => {
+  const claude = historyClaude({
+    C_ONE: { "": channelRead([msg("300.3", "U_A", ":pr:<https://github.com/o/r/pull/12> : take a look"), msg("250.0", "U_B", "lunch?")], "P2"), P2: channelRead([msg("210.0", "U_ME", "https://github.com/o/r/pull/1"), msg("150.0", "U_C", "https://github.com/o/r/pull/2")]) },
+    C_TWO: { "": channelRead([msg("220.0", "U_D", "o/r#5 please")]) },
+  });
+  const warnings = [];
+  const hits = await historyHits(HISTORY, { requests: "200.0" }, { runClaude: claude, lookback: "0", warnings });
+  assert.deepEqual(hits.map((h) => [h.source, h.channel, h.ts, h.from, h.refs.join(" ")]), [
+    ["requests", "C_TWO", "220.0", "U_D", "o/r#5"],
+    ["requests", "C_ONE", "300.3", "U_A", "o/r#12"],
+  ]);
+  assert.deepEqual(warnings, []);
+  assert.equal(claude.calls.length, 2, "page two is one more reader run");
+  assert.deepEqual(claude.calls[0].map((x) => [x.input.channel_id, x.input.oldest]), [["C_ONE", "200.0"], ["C_TWO", "200.0"]], "only history searches' channels, from their cursor; the DM search reads nothing");
+  assert.equal(claude.calls[1][0].input.cursor, "P2");
+  assert.deepEqual(await historyHits(CONFIG, {}, { runClaude: claude, lookback: "0" }), [], "no history flag: no reads");
+});
+
+test("historyHits: a channel it could not read, or could not finish, gives no hits and a warning, so the cursor never passes an unread message", async () => {
+  const endless = {};
+  for (let i = 0; i <= HISTORY_PAGES; i++) endless[i ? `P${i}` : ""] = channelRead([msg(`${900 - i}.0`, "U_A", "https://github.com/o/r/pull/9")], `P${i + 1}`);
+  const warnings = [];
+  const hits = await historyHits(HISTORY, {}, { runClaude: historyClaude({ C_ONE: endless }), lookback: "0", warnings });
+  assert.deepEqual(hits, []);
+  assert.equal(warnings.length, 2);
+  assert.match(warnings.join("\n"), /could not read the history of C_TWO/);
+  assert.match(warnings.join("\n"), /history of C_ONE runs past 10 pages/);
+});
+
+test("discover with history: a link Slack search missed becomes an ask, a message both found is one ask, and the cursor moves past it", async (t) => {
+  const r = root(t);
+  const cfg = path.join(r, "watch.json");
+  fs.writeFileSync(cfg, JSON.stringify(HISTORY));
+  const claude = historyClaude(
+    { C_ONE: { "": channelRead([msg("300.3", "U_A", ":pr:<https://github.com/o/r/pull/12> : take a look"), msg("200.1", "U_B", "https://github.com/o/r/pull/7")]) }, C_TWO: { "": channelRead([]) } },
+    { detector: "HIT source=requests channel=C_ONE ts=200.1 thread=- from=U_B class=request text=https://github.com/o/r/pull/7\nCURSOR source=requests ts=200.1\n" },
+  );
+  const items = await discover({ root: r, config: cfg, name: "w", runClaude: claude, now: new Date(400 * 1000) });
+  assert.deepEqual(items.map((i) => [i.id, i.refs]), [["slack:C_ONE:200.1", "o/r#7"], ["slack:C_ONE:300.3", "o/r#12"]]);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8")).requests, "300.3");
+  assert.ok(claude.calls.every((reads) => reads.every((x) => x.input.message_ts === undefined)), "history hits carry their message: no extra message read");
 });
 
 test("detectorArgv: a source with no cursor starts a bounded lookback ago, not at the beginning of time", () => {

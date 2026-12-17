@@ -839,11 +839,16 @@ and the config:
 ```
 
 `"history": true` on a search with `in` or `channels` also reads those
-channels' history since the cursor and counts every top-level message
-naming a pull URL as a hit for that search, whether or not search returned
-it. Slack search can miss a link glued to the text before it, like
-`:emoji:<https://github.com/o/r/pull/12>`; the read is the backstop. It costs
-one channel read per channel per pass, so turn it on for the channels where
+channels' history since the search's cursor, every page, and counts every
+top-level message naming a pull request as a hit for that search, whether or
+not search returned it. Slack search can miss a link glued to the text before
+it, like `:emoji:<https://github.com/o/r/pull/12>`; the read is the backstop.
+The model only makes the reads (the reader, below); code parses what Slack
+returned and decides what is an ask, so the backstop is as testable as the
+rest. A channel it cannot read, or that runs past 10 pages in one pass, gives
+no hits that pass and a warning in `hud loop list`, so its cursor never moves
+past a message nobody read. It costs one reader run per pass (more when a
+channel has more than 100 new messages), so turn it on for the channels where
 asks come in, not for DMs.
 
 Refs come from each ask's message as read, in the order written: pull URLs
