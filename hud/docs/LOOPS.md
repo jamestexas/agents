@@ -949,16 +949,20 @@ asking GitHub only about the pull requests it does not hold. The review
 skill's post-time recheck does not read it: a post is checked against
 GitHub itself, at the moment of posting.
 
-**What a pass costs.** A full page of 20 with `--followup` and `--ci` is
-22 points (GraphQL's own `rateLimit(dryRun: true)`); about 11 without
-`--followup`, whose review-thread openers double the thread comments asked
-for. For about 300 open pull requests, a full sweep is 15 pages, about 330
-points, and before snapshots every pass was one, plus a request per red or
-running head with `--ci`. An incremental pass is three probe calls (about a
-point each), a page of 5 per query (about 6 points), and the re-reads of
-what moved (about a point per pull request): typically 10 to 20 points and
-under ten requests. A 5-minute loop goes from about 3,800 points an hour to
-about 500.
+**What a pass costs.** GraphQL charges a query about one point per hundred
+connection lookups it asks for. A full page of 20 with `--followup` and
+`--ci` measured 22 points (GraphQL's own `rateLimit(dryRun: true)`), most of
+it the review threads' comments (50 threads by 20 comments, twice with
+`--followup` for each thread's opener); about 11 without `--followup`. Each
+review's comment count (`comments { totalCount }`, for the bare re-approval
+rule) adds a lookup per review, up to about 10 points more a page. For about
+300 open pull requests a full sweep is 15 pages, 330 to 480 points, and
+before snapshots every pass was one, plus a request per red or running head
+with `--ci`. An incremental pass is three probe calls (about a point each),
+a page of 5 per query (a quarter of a full page), and the re-reads of what
+moved (one to two points per pull request): typically 10 to 30 points and
+under ten requests. A 5-minute loop goes from 4,000 to 6,000 points an hour
+(more than the 5,000 an account has) to 500 to 800.
 
 ### `loops/slack-watch.mjs`
 
