@@ -212,8 +212,8 @@ export function parseArgs(argv, env = process.env) {
     ci: false,
     reviewGated: REVIEW_GATED,
     requested: env?.HUD_LOOP_REQUEST === "1",
-    // Where a request came from: a Slack ask owes the same respect to a
-    // reviewer who already decided this head as an unrequested pass does.
+    // Where a request came from, recorded for the loop; the holds treat a
+    // Slack ask and a hand request the same.
     requestSource: env?.HUD_LOOP_REQUEST_SOURCE === "slack" ? "slack" : "hand",
     despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
     followup: false,
