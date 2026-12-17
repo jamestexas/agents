@@ -198,3 +198,14 @@ test("checkQuota: a low budget with no reset time names the next hour", async ()
 test("checkQuota: a low budget with no limit says ?", async () => {
   await assert.rejects(checkQuota(500, async () => ({ remaining: 10, reset: 0 })), /10 of \? left until 00:00 UTC/);
 });
+
+test("toItem: a hold names each person's standing decision at the head, not the first review GitHub lists", () => {
+  const waiting = { reviewRequests: { nodes: [{ requestedReviewer: { login: "me" } }] } };
+  const changed = toItem(pr({ ...waiting, reviews: { nodes: [review("sam", "APPROVED", "2026-06-01T01:00:00Z"), review("sam", "CHANGES_REQUESTED", "2026-06-01T02:00:00Z")] } }), "me", 0, opts);
+  assert.equal(changed.hold, "sam requested changes at this head; still waiting on you", "sam's later block is what stands");
+  assert.equal(changed.hold_review, "requested changes");
+  const dismissed = toItem(pr({ ...waiting, reviews: { nodes: [review("sam", "APPROVED", "2026-06-01T01:00:00Z"), review("sam", "DISMISSED", "2026-06-01T02:00:00Z")] } }), "me", 0, opts);
+  assert.equal(dismissed.hold, undefined, "a dismissed approval holds nothing");
+  const block = toItem(pr({ ...waiting, reviews: { nodes: [review("ann", "APPROVED", "2026-06-01T01:00:00Z"), review("sam", "CHANGES_REQUESTED", "2026-06-01T02:00:00Z")] } }), "me", 0, opts);
+  assert.equal(block.hold_by, "sam", "a block is named before an approval");
+});
