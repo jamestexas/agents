@@ -225,6 +225,50 @@ function ghStdout(args) {
   });
 }
 
+/**
+ * The lowest GraphQL budget any reading still in force has shown. GitHub has
+ * been seen answering one token's rateLimit from two budgets at random (one
+ * with thousands left, one at 0, each with its own reset), so a single
+ * reading proves nothing: a 0 holds until its own reset, whatever a later
+ * reading says. `reads` fresh readings are taken (a failed one is skipped),
+ * added to those kept in `file` (when given) whose reset has not passed,
+ * and the one with the fewest points left is the answer; null with none.
+ */
+export async function lowestQuota(quota, { file = null, now = Date.now(), reads = 1 } = {}) {
+  let kept = [];
+  if (file) {
+    try {
+      const v = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (Array.isArray(v)) kept = v;
+    } catch {
+      kept = [];
+    }
+  }
+  const live = (q) => q && Number.isFinite(q.remaining) && Number.isFinite(q.reset) && q.reset * 1000 > now;
+  const fresh = [];
+  for (let i = 0; i < reads; i++) {
+    try {
+      const q = await quota();
+      if (q && Number.isFinite(q.remaining)) fresh.push(q);
+    } catch {
+      // A reading it cannot get adds nothing.
+    }
+  }
+  const all = [...kept.filter(live), ...fresh];
+  if (file) {
+    try {
+      writeWait(file, all.filter(live).sort((a, b) => a.remaining - b.remaining).slice(0, 8));
+    } catch {
+      // Remembering is best effort; the answer below stands without it.
+    }
+  }
+  if (!all.length) return null;
+  return all.reduce((lo, q) => (q.remaining < lo.remaining ? q : lo));
+}
+
+/** Where a loop's discover keeps its GraphQL readings: beside its wait file. */
+const quotaFileFor = (waitFile) => (waitFile ? path.join(path.dirname(waitFile), "graphql-quota.json") : null);
+
 /** A flag's org/slug value, lowercased, or an error naming the flag. */
 function orgSlug(flag, v) {
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v ?? "")) throw new Error(`${flag} takes org/slug, not ${v}`);
@@ -678,7 +722,8 @@ export const MAX_WAIT_S = 15 * 60;
 
 /**
  * Names the limit behind a refused GraphQL call that came with no headers:
- * GraphQL's own rateLimit (see graphqlQuota) says whether points remain. Some do: a short-term limit. None: the hourly one, until
+ * the lowest GraphQL rateLimit reading still in force (see lowestQuota)
+ * says whether points remain. Some do: a short-term limit. None: the hourly one, until
  * its reset. An answer it cannot get leaves the limit unnamed.
  */
 async function nameLimit(e, quota, now) {
@@ -825,9 +870,10 @@ async function teamMembers(group) {
  */
 export async function main(argv, { search = gh, members = teamMembers, checks = headChecks, quota = graphqlQuota, waitFile = process.env.HUD_LOOP_WAIT_FILE || null, now = () => Date.now() } = {}) {
   const { queries, opts } = parseArgs(argv);
+  const quotaFile = quotaFileFor(waitFile);
   let items;
   try {
-    await checkQuota(opts.graphqlReserve, quota);
+    await checkQuota(opts.graphqlReserve, () => lowestQuota(quota, { file: quotaFile, now: now() }));
     // Each --group resolved once per pass, so an item can say which groups its author is in.
     opts.members = {};
     for (const g of opts.groups) opts.members[g] = await members(g);
@@ -836,7 +882,8 @@ export async function main(argv, { search = gh, members = teamMembers, checks = 
     items = await holdForCi(merge(results, opts), opts, checks);
   } catch (e) {
     const at = now();
-    const limit = e instanceof GhError ? await nameLimit(e, quota, at) : null;
+    // A refusal is the truth; read a few times so a budget at 0 shows itself.
+    const limit = e instanceof GhError ? await nameLimit(e, () => lowestQuota(quota, { file: quotaFile, now: at, reads: 3 }), at) : null;
     if (!limit) throw e;
     const wait = waitFor(limit, waitFile ? readWait(waitFile) : null, at);
     const reason = describeLimit(limit, e.response.args, wait, at);
