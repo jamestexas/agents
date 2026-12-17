@@ -77,11 +77,6 @@ test("toItem: a follow-up's generation names a resolved thread with no path or l
   assert.equal(it.generation, "h1:followup:2026-06-02T00:00:00Z:resolved:?@?");
 });
 
-test("toItem: an approval at the head is not held on a team request when no --team is named at all", () => {
-  const it = toItem(pr({ reviews: { nodes: [review("sam", "APPROVED", "2026-06-02T00:00:00Z")] }, reviewRequests: { nodes: [{ requestedReviewer: { combinedSlug: "org/owners" } }] } }), "me", 0, {});
-  assert.equal(it.hold, undefined);
-});
-
 // ------------------------------------------------------------------- RULES
 
 test("rule reviewed-at-head-waiting-on-you: another person's changes-requested is named as such", () => {
@@ -125,10 +120,6 @@ test("followupOf: a resolved thread without a path or line records them as null"
 });
 
 // ------------------------------------------------------------------ ciHold
-
-test("ciHold: no contexts at all hold nothing", () => {
-  assert.equal(ciHold(null), null);
-});
 
 test("ciHold: a nameless failing check is still counted", () => {
   assert.equal(ciHold([{ __typename: "CheckRun", status: "COMPLETED", conclusion: "FAILURE" }]), "checks failing: ; reviewed once green");

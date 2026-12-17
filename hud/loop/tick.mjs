@@ -55,6 +55,9 @@ const under = (file, prefix) => {
   return file === base || file.startsWith(base + "/");
 };
 
+/** The reason an item triage skipped is recorded and listed with. */
+const triageSkipReason = (why) => `skipped by triage: ${why || "no reason given"}`;
+
 /**
  * The lane an item belongs to: its own `lane` when it names one the loop has,
  * else the first lane whose match it meets, else OTHER. Lanes are in priority
@@ -83,7 +86,7 @@ export function lanesMatching(item, lanes) {
         l.match.tickets.some(ticketHit) ||
         (typeof item.author === "string" && l.match.authors.includes(item.author)) ||
         l.match.groups.some((g) => groups.includes(g)) ||
-        (typeof item.mode === "string" && (l.match.modes ?? []).includes(item.mode)),
+        (typeof item.mode === "string" && l.match.modes.includes(item.mode)),
     )
     .map((l) => l.name);
 }
@@ -98,7 +101,9 @@ export function lanesMatching(item, lanes) {
 export function laneVarsFor(item, lane, lanes) {
   const byName = new Map(lanes.map((l) => [l.name, l]));
   const others = lanesMatching(item, lanes).filter((n) => n !== lane).reverse();
-  return Object.assign({}, ...others.map((n) => byName.get(n)?.vars ?? {}), byName.get(lane)?.vars ?? {});
+  // `others` are lanes by construction and validateDef gives every lane its
+  // vars; `lane` may be OTHER, which has none.
+  return Object.assign({}, ...others.map((n) => byName.get(n).vars), byName.get(lane)?.vars ?? {});
 }
 
 const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempts - 1), BACKOFF_MAX);
@@ -244,7 +249,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // its why, until the generation moves. A request goes past it: a person
     // asked (and the request's own triage never skips, see triageFor).
     if (rec.triage?.mode === "skip" && item.requested !== true) {
-      const why = `skipped by triage: ${rec.triage.why || "no reason given"}`;
+      const why = triageSkipReason(rec.triage.why);
       Object.assign(rec, { status: "skipped", reason: why });
       skipped.push({ id: item.id, lane, reason: why });
       continue;
@@ -258,7 +263,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       continue;
     }
     if (rec.status === "deadletter") {
-      skipped.push({ id: item.id, lane, reason: `deadlettered: ${rec.reason ?? "failed"}` });
+      // settle() always records a reason when it deadletters.
+      skipped.push({ id: item.id, lane, reason: `deadlettered: ${rec.reason}` });
       continue;
     }
     if (rec.next_at && Date.parse(rec.next_at) > t) {
@@ -267,10 +273,12 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     }
     // Quiet: a generation acts once it has stopped moving, so a burst of
     // changes is one act on the last of them. The item's own changed_at says
-    // when it last changed; without one, when this loop first saw it.
+    // when it last changed; without one, when this loop first saw it
+    // (generation_seen_at, set above whenever the generation moves, so a
+    // new record has it too).
     // A request skips it: the person asking is saying the change is done.
     if (def.quiet && item.requested !== true) {
-      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at ?? "") || t;
+      const changed = Date.parse(item.changed_at ?? "") || Date.parse(rec.generation_seen_at);
       const left = changed + def.quiet - t;
       if (left > 0) {
         rec.status = "settling";
@@ -289,7 +297,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   // and its rendered verdict must not vanish from `pending` with it.
   for (const [id, rec] of Object.entries(state.items)) {
     if (seen.has(id) || rec.status === "running") continue;
-    const last = Date.parse(rec.finished ?? rec.seen_at ?? 0);
+    // Every record plan() has touched carries seen_at.
+    const last = Date.parse(rec.finished ?? rec.seen_at);
     const doneWork = rec.status === "done" || (rec.status === "held" && Boolean(rec.awaiting));
     if (!doneWork || !(t - last < REMEMBER_DAYS * DAY_MS)) delete state.items[id];
   }
@@ -336,7 +345,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   // --max-budget-usd). An act that would take the day past the budget is
   // held, kind "budget", unless its request said --over-budget.
   const cap = def.caps.usd_per_day ?? null;
-  const spentToday = state.spend?.day === day ? state.spend.usd ?? 0 : 0;
+  // A day's spend record is created with usd (addSpend, triage).
+  const spentToday = state.spend?.day === day ? state.spend.usd : 0;
   const projected = Math.max(0, Number(budget?.projected) || 0);
   let committed = spentToday + projected * running;
   let budgetHit = false;
@@ -345,7 +355,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     let budgetHold = false;
     if (!open && e.item.requested !== true) reason = "outside hours";
     else if (state.dispatched_today >= def.caps.per_day) reason = `daily cap of ${def.caps.per_day} reached`;
-    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && (e.rec.started_today ?? 0) >= def.caps.per_item_per_day) {
+    // started_today is only ever written together with started_day (below).
+    else if (def.caps.per_item_per_day && e.rec.attempts === 0 && e.rec.started_day === day && e.rec.started_today >= def.caps.per_item_per_day) {
       reason = `already started ${e.rec.started_today} time(s) today (cap ${def.caps.per_item_per_day} per item)`;
     } else if (slots <= 0) reason = `no free slot (${def.caps.concurrent} at once)`;
     else if (cap !== null && e.item.over_budget !== true && (spentToday >= cap || committed + projected > cap)) {
@@ -370,7 +381,7 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // A retry finishes work already started; only a fresh generation counts
     // against the item's own daily cap.
     if (e.rec.attempts === 0) {
-      e.rec.started_today = e.rec.started_day === day ? (e.rec.started_today ?? 0) + 1 : 1;
+      e.rec.started_today = e.rec.started_day === day ? e.rec.started_today + 1 : 1;
       e.rec.started_day = day;
     }
     e.rec.picked = e.oldest ? "oldest" : null;
@@ -926,7 +937,7 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       p.state.dispatched_today = Math.max(0, p.state.dispatched_today - 1);
       if (rec.attempts === 0 && rec.started_day === day) rec.started_today = Math.max(0, (rec.started_today ?? 1) - 1);
       if (d.oldest) p.state.oldest_today = Math.max(0, (p.state.oldest_today ?? 1) - 1);
-      const why = `skipped by triage: ${t.why || "no reason given"}`;
+      const why = triageSkipReason(t.why);
       Object.assign(rec, { status: "skipped", reason: why, picked: null, finished: new Date().toISOString() });
       p.skipped.push({ id: d.item.id, lane: d.lane, reason: why });
       try {

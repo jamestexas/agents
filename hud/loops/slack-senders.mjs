@@ -21,18 +21,11 @@
 // mapping, counts as empty and is reported; it never fails the pass.
 import fs from "node:fs";
 import path from "node:path";
+import { readJSON } from "../readjson.mjs";
 
 export const APPS = ["people", "vip", "none"];
 const HOUR = 60 * 60 * 1000;
 const USER = /^[UW][A-Z0-9]{2,31}$/;
-
-const readJSON = (p) => {
-  try {
-    return JSON.parse(fs.readFileSync(p, "utf8"));
-  } catch {
-    return undefined;
-  }
-};
 
 /** The senders block with its defaults, and what is wrong with it. */
 export function sendersConfig(cfg) {
@@ -149,7 +142,8 @@ export function applyEmailReads(cache, reads, now = new Date()) {
 /** The VIP senders: vip ids, group members and mapped GitHub team members. */
 export function vipSet(sc, cache) {
   const out = new Set(sc.vip);
-  for (const g of sc.groups) for (const m of cache.groups[g]?.members ?? []) out.add(m);
+  // refreshCommands, run first, leaves an entry with members for every group.
+  for (const g of sc.groups) for (const m of cache.groups[g].members) out.add(m);
   for (const team of sc.githubTeams) {
     for (const login of cache.github[`team:${team}`]?.logins ?? []) {
       const id = cache.github[`login:${login}`]?.slack;

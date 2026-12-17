@@ -143,12 +143,13 @@ const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
 
 /**
  * Why a head's checks hold its review, or null when they do not: failing
- * checks first (the author's to fix), then running ones. Pure.
+ * checks first (the author's to fix), then running ones. Pure. `contexts` is
+ * always a list: headChecks answers [] when GitHub returns none.
  */
 export function ciHold(contexts, reviewGated = REVIEW_GATED) {
   const failing = [];
   let running = 0;
-  for (const c of contexts ?? []) {
+  for (const c of contexts) {
     const name = c.name ?? c.context ?? "";
     if (reviewGated.test(name)) continue;
     const done = c.__typename === "StatusContext" ? !["PENDING", "EXPECTED"].includes(c.state) : c.status === "COMPLETED";
@@ -202,6 +203,12 @@ function graphqlQuota() {
   });
 }
 
+/** A flag's org/slug value, lowercased, or an error naming the flag. */
+function orgSlug(flag, v) {
+  if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(v ?? "")) throw new Error(`${flag} takes org/slug, not ${v}`);
+  return v.toLowerCase();
+}
+
 export function parseArgs(argv, env = process.env) {
   const queries = [];
   const opts = {
@@ -231,15 +238,8 @@ export function parseArgs(argv, env = process.env) {
       if (!queries.length) throw new Error("--weight comes after the --query it weighs");
       queries[queries.length - 1].weight = Number(argv[++i]) || 0;
     } else if (a === "--skip-reviewed-at-head") opts.skipReviewedAtHead = true;
-    else if (a === "--group") {
-      const g = argv[++i];
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(g ?? "")) throw new Error(`--group takes org/slug, not ${g}`);
-      opts.groups.push(g.toLowerCase());
-    } else if (a === "--team") {
-      const t = argv[++i];
-      if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(t ?? "")) throw new Error(`--team takes org/slug, not ${t}`);
-      opts.teams.push(t.toLowerCase());
-    }
+    else if (a === "--group") opts.groups.push(orgSlug(a, argv[++i]));
+    else if (a === "--team") opts.teams.push(orgSlug(a, argv[++i]));
     else if (a === "--bot-max-lines") opts.botMaxLines = Number(argv[++i]);
     else if (a === "--ci") opts.ci = true;
     else if (a === "--requested") opts.requested = true;
@@ -263,6 +263,26 @@ export function parseArgs(argv, env = process.env) {
 
 const isBot = (a) => !a || a.__typename === "Bot" || /\[bot\]$/.test(a.login ?? "");
 
+/** Your own submitted reviews (a PENDING draft is not one), oldest first. */
+const myReviews = (reviews, me) =>
+  reviews.filter((r) => r.author?.login === me && r.state !== "PENDING").sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt)));
+
+/**
+ * Replies from other people (not a bot, not you) after `since`, oldest first:
+ * reviews, conversation comments and review-thread comments.
+ */
+function repliesSince(pr, me, since) {
+  const person = (a) => a && !isBot(a) && a.login && a.login !== me;
+  return [
+    ...(pr.reviews?.nodes ?? []).map((r) => ({ a: r.author, at: r.submittedAt, kind: "review" })),
+    ...(pr.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "comment" })),
+    ...(pr.reviewThreads?.nodes ?? []).flatMap((t) => (t.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "thread" }))),
+  ]
+    .filter((e) => person(e.a) && typeof e.at === "string" && e.at > since)
+    .map((e) => ({ by: e.a.login, at: e.at, kind: e.kind }))
+    .sort((x, y) => x.at.localeCompare(y.at));
+}
+
 /** How many of the new items a follow-up item lists; the gather script reads them all. */
 const FOLLOWUP_LIST = 20;
 
@@ -285,15 +305,7 @@ const FOLLOWUP_LIST = 20;
 export function followupOf(pr, me, since) {
   if (!since) return null;
   const author = pr.author?.login ?? null;
-  const person = (a) => a && !isBot(a) && a.login && a.login !== me;
-  const replies = [
-    ...(pr.reviews?.nodes ?? []).map((r) => ({ a: r.author, at: r.submittedAt, kind: "review" })),
-    ...(pr.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "comment" })),
-    ...(pr.reviewThreads?.nodes ?? []).flatMap((t) => (t.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt, kind: "thread" }))),
-  ]
-    .filter((e) => person(e.a) && typeof e.at === "string" && e.at > since)
-    .map((e) => ({ by: e.a.login, at: e.at, kind: e.kind }))
-    .sort((x, y) => x.at.localeCompare(y.at));
+  const replies = repliesSince(pr, me, since);
   const events = (pr.timelineItems?.nodes ?? []).filter((e) => e?.requestedReviewer?.login === me && typeof e.createdAt === "string");
   const requests = events.filter((e) => e.createdAt > since).map((e) => e.createdAt).sort();
   const pending = (pr.reviewRequests?.nodes ?? []).some((n) => n.requestedReviewer?.login === me);
@@ -319,9 +331,10 @@ export function followupOf(pr, me, since) {
 function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
   const author = pr.author?.login ?? null;
   const reviews = pr.reviews?.nodes ?? [];
-  // Still waiting on you: a pending request to you, or to a team you named.
+  // Still waiting on you: a pending request to you, or to a team you named
+  // (parseArgs always sets opts.teams, empty when no --team is given).
   const requested = (pr.reviewRequests?.nodes ?? []).map((n) => n.requestedReviewer).filter(Boolean);
-  const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && (opts.teams ?? []).includes(r.combinedSlug.toLowerCase()));
+  const waiting = requested.find((r) => r.login === me) ?? requested.find((r) => r.combinedSlug && opts.teams.includes(r.combinedSlug.toLowerCase()));
   // Each other person's standing decision at this head: their latest
   // approval, changes-requested or dismissal there, a dismissal dropped.
   const decided = new Map();
@@ -456,14 +469,10 @@ export function toItem(pr, me, weight, opts) {
   if (!pr || !pr.url || !pr.repository) return null;
   const author = pr.author?.login ?? null;
   const reviews = pr.reviews?.nodes ?? [];
-  const mine = reviews.filter((r) => r.author?.login === me && r.state !== "PENDING").map((r) => r.submittedAt).sort();
-  const lastMine = mine.length ? mine[mine.length - 1] : null;
-  const others = [
-    ...reviews.map((r) => ({ a: r.author, at: r.submittedAt })),
-    ...(pr.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt })),
-    ...(pr.reviewThreads?.nodes ?? []).flatMap((t) => (t.comments?.nodes ?? []).map((c) => ({ a: c.author, at: c.createdAt }))),
-  ].filter((e) => e.a && !isBot(e.a) && e.a.login !== me);
-  const replies = lastMine ? others.filter((e) => e.at > lastMine).length : 0;
+  const mine = myReviews(reviews, me);
+  const latestMine = mine.at(-1);
+  const lastMine = latestMine?.submittedAt ?? null;
+  const replies = lastMine ? repliesSince(pr, me, lastMine).length : 0;
   const text = `${pr.title ?? ""}\n${pr.headRefName ?? ""}\n${pr.body ?? ""}`;
   const item = {
     id: `${pr.repository.nameWithOwner}#${pr.number}`,
@@ -498,14 +507,13 @@ export function toItem(pr, me, weight, opts) {
       .slice(-10)
       .map((r) => ({ by: r.author.login, state: r.state, at_head: r.commit?.oid === pr.headRefOid })),
   };
-  const mineAtHead = reviews.some((r) => r.author?.login === me && r.state !== "PENDING" && r.commit?.oid === pr.headRefOid);
+  const mineAtHead = mine.some((r) => r.commit?.oid === pr.headRefOid);
   // Your latest review asked for changes, at a head the PR has since moved
   // past: your block is what stands between the PR and its merge, and the
   // work is checking whether the blockers are fixed. Its own state: it is
   // dispatched (the review decides between a narrow prior-only check and a
   // full re-review), never held or skipped because someone else reviewed the
   // new head, and announced so the operator hears of it.
-  const latestMine = reviews.filter((r) => r.author?.login === me && r.state !== "PENDING").sort((a, b) => String(a.submittedAt).localeCompare(String(b.submittedAt))).at(-1);
   const blockingStale = latestMine?.state === "CHANGES_REQUESTED" && latestMine.commit?.oid && latestMine.commit.oid !== pr.headRefOid;
   if (replies) item.attention = `${replies} ${replies === 1 ? "reply" : "replies"} since your last review`;
   // With --followup, a head you reviewed is new work again when someone

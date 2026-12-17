@@ -126,10 +126,6 @@ test("refreshCommands: a profile lookup that fails records no public email", asy
 
 // ------------------------------------------------------ vipSet, warnings
 
-test("vipSet: a group the cache has not resolved adds no one", () => {
-  assert.deepEqual([...vipSet(sc({ vip: ["U_VIP"], groups: ["S_G"] }), emptyCache())], ["U_VIP"]);
-});
-
 test("vipSet: a team the cache has not listed adds no one", () => {
   assert.deepEqual([...vipSet(sc({ githubTeams: ["o/t"] }), emptyCache())], []);
 });
