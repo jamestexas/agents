@@ -71,7 +71,10 @@ test('await.mjs exits 0 once the files exist, and beats the heartbeat while it w
   const child = spawn(process.execPath, [awaitJs, dir, 'a', 'sub/b', '--max', '30']);
   let out = '';
   child.stdout.on('data', (d) => { out += d; });
-  await new Promise((r) => setTimeout(r, 500));
+  // Wait for the first beat rather than a fixed sleep: under a loaded suite
+  // the child can take well over half a second just to start.
+  const deadline = Date.now() + 20_000;
+  while (!fs.existsSync(path.join(dir, 'heartbeat')) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 50));
   assert.ok(fs.existsSync(path.join(dir, 'heartbeat')), 'heartbeat written at start');
   fs.writeFileSync(path.join(dir, 'a'), '');
   fs.mkdirSync(path.join(dir, 'sub'));
