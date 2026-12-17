@@ -236,3 +236,43 @@ test("an exhausted GraphQL budget is the primary limit, waited out to GraphQL's 
   const reset = Math.floor(Date.parse("2026-01-01T12:27:38Z") / 1000);
   await assert.rejects(checkQuota(500, async () => ({ remaining: 0, limit: 5000, reset })), /0 of 5000 left until 12:27 UTC/);
 });
+
+// ----------------------------------------- two budgets: a 0 holds until its reset
+
+test("lowestQuota: a 0 seen earlier holds until its own reset, whatever a later reading says", async (t) => {
+  const { lowestQuota } = await import("../loops/github-prs.mjs");
+  const file = path.join(tmp(t), "graphql-quota.json");
+  const SOON = Date.parse("2026-06-01T12:27:00Z") / 1000;
+  await lowestQuota(async () => ({ remaining: 0, limit: 5000, reset: SOON }), { file, now: NOW });
+  const later = await lowestQuota(async () => ({ remaining: 4011, limit: 5000, reset: RESET }), { file, now: NOW + 60_000 });
+  assert.deepEqual([later.remaining, later.reset], [0, SOON]);
+  const after = await lowestQuota(async () => ({ remaining: 4011, limit: 5000, reset: RESET }), { file, now: SOON * 1000 + 1 });
+  assert.equal(after.remaining, 4011, "past its reset, the 0 no longer counts");
+});
+
+test("lowestQuota: several reads take the lowest; failed reads add nothing; none at all is null", async () => {
+  const { lowestQuota } = await import("../loops/github-prs.mjs");
+  const answers = [{ remaining: 4011, reset: RESET }, new Error("gh"), { remaining: 0, reset: RESET - 600 }];
+  const q = await lowestQuota(async () => { const a = answers.shift(); if (a instanceof Error) throw a; return a; }, { now: NOW, reads: 3 });
+  assert.equal(q.remaining, 0);
+  assert.equal(await lowestQuota(async () => { throw new Error("gh"); }, { now: NOW, reads: 2 }), null);
+});
+
+test("a bare refusal while rateLimit flips between budgets is named primary, waited out to the 0 budget's reset", async (t) => {
+  const file = path.join(tmp(t), "discover-wait.json");
+  const ZERO_RESET = Date.parse("2026-06-01T12:27:00Z") / 1000;
+  // The reserve check reads the fuller budget; the refusal's reads meet the empty one.
+  const answers = [{ remaining: 4011, limit: 5000, reset: RESET }, { remaining: 4011, limit: 5000, reset: RESET }, { remaining: 0, limit: 5000, reset: ZERO_RESET }];
+  const deps = { search: async () => { throw bare(); }, members: async () => [], quota: async () => answers.shift() ?? { remaining: 4011, limit: 5000, reset: RESET }, waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q"], deps), /primary GraphQL limit: 0 of 5000 left; waiting until 12:27 UTC/);
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).until, new Date(ZERO_RESET * 1000).toISOString());
+});
+
+test("the reserve guard acts on a 0 kept from an earlier pass, though the latest reading shows plenty", async (t) => {
+  const dir = tmp(t);
+  const file = path.join(dir, "discover-wait.json");
+  const ZERO_RESET = Date.parse("2026-06-01T12:27:00Z") / 1000;
+  fs.writeFileSync(path.join(dir, "graphql-quota.json"), JSON.stringify([{ remaining: 0, limit: 5000, reset: ZERO_RESET }]));
+  const deps = { search: async () => ({ viewer: { login: "me" }, search: { nodes: [] } }), members: async () => [], quota: async () => ({ remaining: 4011, limit: 5000, reset: RESET }), waitFile: file, now: () => NOW };
+  await assert.rejects(main(["--query", "q"], deps), /GitHub GraphQL budget low: 0 of 5000 left until 12:27 UTC/);
+});
