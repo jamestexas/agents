@@ -846,6 +846,10 @@ the session just to re-arm it.)
 - **One watch per session.** `.generated/mail/watch/<session>.pid` holds the
   claim. A second watch says one is already armed and exits 0; a claim whose
   process is gone (a session that ended) is taken over.
+- **Never in a loop's act or a headless session.** There, with `HUD_MAIL=off`
+  or an `sdk*` `CLAUDE_CODE_ENTRYPOINT`, it says it is off and returns at
+  once, so nothing waits on it; see
+  [below](#no-mail-hooks-in-loop-acts-or-headless-sessions).
 
 The `SessionStart` hook (`hud mail --hook --event start`) arms it: for a named
 session it prints the exact watch command for this checkout and `$HUD_ROOT`,
@@ -870,12 +874,32 @@ it adds only `SessionStart`. An existing entry running
 `hud mail --hook --event` counts as installed, so a second run changes nothing.
 A file that is not valid JSON is left alone and reported.
 
-User-level hooks run in every Claude session, headless ones included. The mail
-hooks, and `hud mail watch` itself, stay silent when `HUD_MAIL=off` is set or
-the session is headless (`claude -p` or the SDK, whose
-`CLAUDE_CODE_ENTRYPOINT` starts with `sdk`). A loop sets `HUD_MAIL=off` on
-everything it starts. Without that, an act would be told to arm a watch,
-wait on mail nobody sends, and never finish.
+### No mail hooks in loop acts or headless sessions
+
+A loop's acts and every headless session get no mail hooks: the three hooks
+print nothing and exit 0, and `hud mail watch` prints
+`mail watch is off in this session ...` and returns at once, claiming nothing.
+
+Why: the hooks are user-level, so they run in every Claude session, headless
+ones included, and a loop's act is usually a headless `claude -p`. Left on,
+the `SessionStart` hook tells the act to start `hud mail watch`. In `claude -p`
+there is no idle session for a background watch to wake, so the watch runs in
+the foreground and waits for mail nobody sends. The act never prints its final
+result line, so its log is empty and its cost unreported, and it holds one of
+the loop's slots until `act.timeout` (often an hour) kills it.
+
+Two checks enforce it, either one enough:
+
+- **`HUD_MAIL=off`.** The loop sets it in the environment of everything it
+  starts: discover, triage, acts, `on_dispatch` and notify. Set it yourself to
+  silence the hooks in any session.
+- **A headless entrypoint.** `claude -p` and the SDK report a
+  `CLAUDE_CODE_ENTRYPOINT` starting with `sdk` (`sdk-cli`, for one);
+  interactive sessions say `cli` or name their app. A headless session is
+  silenced whoever started it.
+
+If an act hangs some other way, `hud loop status` shows what it was running
+when the timeout killed it; see `timeout_diag` in [LOOPS.md](LOOPS.md).
 
 Bare `hud mail` archives a sent message once its reply is back, and prints the
 reply as it does so, so run it after the session has seen the reply, or read
