@@ -820,7 +820,10 @@ operator (`reviewer`: sibling-PR merge order and conflicting edits, which the
 authors sequence themselves), and the ones an existing review thread already
 raises (`already_raised`, with the thread link and the author's answer). A
 thread matches when it is on the same path and its line falls inside the
-finding's `file_line` range; triage marks the rest with `raised_in`. Held-back
+finding's `file_line` range; triage marks the rest with `raised_in`, which
+must be a thread comment, review or conversation-comment URL from the
+evidence: an unknown URL suppresses nothing and is listed under
+`unresolved_raised_in`. Held-back
 findings never decide the verdict, and check.mjs's `audience` gate fails a
 verdict line that turns on one.
 
