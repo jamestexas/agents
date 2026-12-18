@@ -17,11 +17,6 @@
 // case-sensitive substring checks, and adds case-insensitivity to the
 // latter. The one thing both accept that this does not: the login right
 // after a word character and an @, as in an address (`x@ann.example`).
-//
-// Swap-in note (call sites not changed here): post.mjs's
-// `body.includes(who)` checks and followup.mjs's `names` can both become
-// `mentions(body, who, { at: false })`; `mentions(body, who)` is the
-// stricter form for a required @-acknowledgment.
 
 const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 

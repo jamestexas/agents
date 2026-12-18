@@ -62,11 +62,11 @@ const walk = (dir, phases = DEFAULT_PHASES) => {
 
 test('init writes the HUD schema from target.json and manifest.json', () => {
   const dir = copyGood();
-  const r = run(dir, ['init', 'mode=deep']);
+  const r = run(dir, ['init', 'mode=deep', 'flags=--deep']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const s = read(dir);
   assert.deepEqual(Object.keys(s), ['version', 'repo', 'pr', 'title', 'author', 'mode', 'head', 'base', 'phase', 'phases',
-    'started', 'ended', 'verdict', 'gates', 'probes', 'findings', 'note', 'posted', 'viewer', 'models']);
+    'started', 'ended', 'verdict', 'gates', 'probes', 'findings', 'note', 'posted', 'viewer', 'mode_reason', 'mode_auto', 'mode_flags', 'models']);
   assert.equal(s.viewer, null, 'no gh on PATH and no viewer= given');
   assert.equal(s.version, 1);
   assert.equal(s.repo, 'owner/repo');
@@ -127,7 +127,7 @@ test('finish re-runs check.mjs, reads the verdict and counts findings', () => {
   assert.match(s.ended, ISO);
   assert.match(s.phases.teach.ended, ISO);
   assert.equal(s.verdict, 'REQUEST_CHANGES');
-  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', verdict: 'ok', outputs: 'ok' });
+  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', findings: 'ok', verdict: 'ok', refute: 'ok', outputs: 'ok' });
   assert.deepEqual(s.findings, { blocking: 1, non_blocking: 0, question: 0, observation: 0 });
   assert.equal(s.note, 'projects/example/notes/PR-1-swap.md', 'absolute note under HUD_ROOT is stored relative');
 });
@@ -168,7 +168,7 @@ test('finish reads the verdict with the shared parser: the first verdict token a
   assert.equal(read(dir).verdict, 'COMMENT', 'a word before the token does not hide it, and the first token wins');
   const fast = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'fast-run'), fast, { recursive: true });
-  run(fast, ['init', 'mode=fast']);
+  run(fast, ['init', 'mode=fast', 'flags=--fast']);
   walk(fast, ['questions', 'settle']);
   run(fast, ['finish', 'note=projects/p/notes/PR-1.md']);
   const v = JSON.parse(fs.readFileSync(path.join(fast, 'work', 'verdict.json'), 'utf8'));
@@ -212,14 +212,14 @@ test('finish records every gate check.mjs prints, so a failing later gate is not
 test('finish accepts verdict=PRELIMINARY from a --fast run; the fast line is not a gate', () => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'fast-run'), dir, { recursive: true });
-  assert.equal(run(dir, ['init', 'mode=fast']).status, 0);
+  assert.equal(run(dir, ['init', 'mode=fast', 'flags=--fast']).status, 0);
   walk(dir, ['questions', 'settle']);
   const r = run(dir, ['finish', 'note=projects/p/notes/PR-1.md']);
   assert.equal(r.status, 0, r.stdout + r.stderr);
   const s = read(dir);
   assert.equal(s.mode, 'fast');
   assert.equal(s.verdict, 'PRELIMINARY');
-  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', outputs: 'ok' }, 'the gates passed; the fast line is check.mjs\'s exit, not a gate');
+  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', findings: 'ok', passthrough: 'ok', outputs: 'ok' }, 'the gates passed; the fast line is check.mjs\'s exit, not a gate');
   assert.deepEqual(s.findings, { blocking: 0, non_blocking: 0, question: 3, observation: 0 });
 });
 
@@ -434,7 +434,7 @@ test('a second review in the same run dir: an ended run is set aside, an open on
   assert.match(open.stderr, /evidence is behind questions/);
   walk(dir, DEFAULT_PHASES.slice(1));
   run(dir, ['finish', 'note=projects/p/notes/PR-1.md', 'gates=-'], 'ledger: x — ok\n');
-  assert.equal(run(dir, ['init', 'viewer=w', 'mode=light']).status, 0);
+  assert.equal(run(dir, ['init', 'viewer=w', 'mode=light', 'flags=--light']).status, 0);
   const s = read(dir);
   assert.equal(s.phase, 'evidence');
   assert.equal(s.mode, 'light');
@@ -741,4 +741,45 @@ test('init --pending records pinned=, and a pinned run resumes against its pinne
   const r = run(dir, ['init', '--pending', 'pr=owner/repo#1', `pinned=${sha}`]);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(read(dir).pinned, sha);
+});
+
+// ---- init holds the mode to mode.mjs: the flags given and the evidence decide it
+
+const withFiles = (files) => {
+  const dir = copyGood();
+  fs.mkdirSync(path.join(dir, 'evidence', 'git'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'evidence', 'git', 'files'), `${files.join('\n')}\n`);
+  return dir;
+};
+
+test('init: a mode mode.mjs does not resolve is refused, and nothing is written', () => {
+  const dir = withFiles(['README.md', 'docs/a.md']);
+  const r = run(dir, ['init', 'mode=default', 'viewer=v']);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stderr, /mode default is not what mode\.mjs resolves \(light: auto-light: 2 file\(s\) in the PR, none \.go or \.tf\)/);
+  assert.equal(fs.existsSync(path.join(dir, 'events.jsonl')), false);
+  const deep = run(withFiles(['a.go']), ['init', 'mode=deep', 'viewer=v']);
+  assert.equal(deep.status, 1);
+  assert.match(deep.stderr, /mode deep is not what mode\.mjs resolves \(default: /);
+});
+
+test('init: an explicit flag overrides auto-light; the mode, its reason and the flags are recorded', () => {
+  const dir = withFiles(['README.md', 'docs/a.md']);
+  assert.equal(run(dir, ['init', 'mode=default', 'flags=--default', 'viewer=v']).status, 0);
+  const s = read(dir);
+  assert.equal(s.mode, 'default');
+  assert.equal(s.mode_reason, '--default: auto-light off');
+  assert.deepEqual(s.mode_flags, ['--default']);
+  assert.equal(s.mode_auto, false);
+});
+
+test('init: with no mode= the resolved mode is taken; prior-only is left to its plan; two flags exit 2', () => {
+  const dir = withFiles(['README.md']);
+  assert.equal(run(dir, ['init', 'viewer=v']).status, 0);
+  assert.equal(read(dir).mode, 'light');
+  assert.equal(read(dir).mode_auto, true);
+  const p = withFiles(['README.md']);
+  assert.equal(run(p, ['init', 'mode=prior-only', 'viewer=v']).status, 0);
+  assert.equal(read(p).mode, 'prior-only');
+  assert.equal(run(withFiles(['a.go']), ['init', 'flags=--light,--deep', 'viewer=v']).status, 2);
 });

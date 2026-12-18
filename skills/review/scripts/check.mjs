@@ -8,7 +8,16 @@
 //                Decision; not every row Unresolved (that settles nothing);
 //                when <run>/operator.md holds input, >=1 row starts (operator)
 //   2. triage:   header "N candidates in, N dispositions out" == rows of the
-//                table under that header (other tables in the file are ignored)
+//                table under that header (other tables in the file are ignored);
+//                with work/candidates.md, each candidate (# = its position) has
+//                exactly one disposition from the set, the counted footer
+//                equals the table, every confirmed/revised/question candidate's
+//                row is cited by a finding, and every finding rests on a
+//                confirmed, revised or already-raised candidate
+//   2b. findings: every finding's tag is known, its rows and claims exist,
+//                claim ids are unique, no finding repeats; a non-Question
+//                finding cites a claim, not only ASSUMED ones, and one about
+//                behavior read but not run is a Question
 //   3. blocking: every [Blocking] finding cites >=1 RAN/READ claim, 0 ASSUMED,
 //                no claim id missing from claims.jsonl, and >=1 ledger row that
 //                exists and is not Unresolved (an unresolved row demotes the
@@ -18,9 +27,11 @@
 //                why it is `unobservable` here
 //   3b. audience: from postable.mjs — no Blocking finding is reviewer-only,
 //                and the verdict line does not turn on a ledger row that only
-//                reviewer-only or already-raised findings rest on
+//                reviewer-only or already-raised findings rest on (an APPROVE
+//                over an open already-raised blocker is 3e's failure)
 //   3e. verdict: summary.md's verdict (verdict.mjs's one parser) is the one
-//                verdict.mjs computes from the classified findings: posted
+//                verdict.mjs computes from the findings, classified against
+//                the recheck's PR context when there is one: posted
 //                Blocking -> REQUEST_CHANGES; else an open already-raised
 //                blocker -> COMMENT naming its row or thread; else a posted
 //                Question with could_block -> COMMENT; else an unsettled
@@ -39,8 +50,24 @@
 //   4. outputs:  only for a run with events.jsonl — every phase the run
 //                entered recorded an output (state.mjs output) or was skipped
 //   5. observe:  only for a run whose claims use observations — every RAN
-//                claim citing work/observe/ has its recording (observe.sh),
-//                and every RAN behavior claim cites a recording or a probe
+//                claim citing work/observe/ has its recording (observe.sh):
+//                its own id, the head under review, an output matching
+//                out_sha256 (any exit code); every RAN behavior claim cites a
+//                recording or a probe manifest.json lists as RAN or FAILED,
+//                whose output exists and matches the manifest's sha256
+//   5b. passthrough: light and fast runs only — triage.md and findings.json
+//                are what passthrough.mjs generates; light has no Blocking
+//   5c. manifest: only with work/questions-manifest.json — every required
+//                row is cited by a ledger row ([`source_id`] in its Question
+//                cell), no row cites an unlisted source, and the budgeted rows
+//                fit the budget (or, on reported overflow, the required ones)
+//   5d. refute:  only with refutations.md and candidates.md — every row has a
+//                verdict from the set, names a candidate, and a falls cites
+//                evidence (state.mjs output refute moves other rows out)
+//   5e. prior-only: prior-only runs only — prior-context.mjs's plan is
+//                prior-only, each earlier blocker has exactly one row (whole
+//                title) in Since the last review, and an APPROVE needs each
+//                one's Status fixed
 //   6. taxonomy: only when a finding carries a dimension or triage wrote
 //                dimensions.json or shape.json — each value is from its
 //                closed set (taxonomy.mjs), every dimension is swept once
@@ -55,8 +82,12 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { splitCells } from './cells.mjs';
-import { fold } from './runstate.mjs';
+import { fold, OUTPUT_PHASES, reviewRefutations } from './runstate.mjs';
+import { buildPassthrough, parseCandidates } from './passthrough.mjs';
+import { planPrior } from './prior-context.mjs';
 import { classifyRun, counts, openBlockers } from './postable.mjs';
 import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
 import { REVIEW_GATED as DEFAULT_REVIEW_GATED } from './freshness.mjs';
@@ -68,8 +99,6 @@ const REVIEW_GATED = process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env
 // The posting policy post.mjs reads; only its
 // settles_overrides_changes_requested matters here, for the verdict gate.
 const policyPath = () => path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md');
-
-const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
 const run = process.argv[2];
 if (!run) { console.error('usage: check.mjs <run-dir>'); process.exit(2); }
@@ -151,6 +180,24 @@ gate('ledger', (fail, pass) => {
   pass(`${asked} asked, ${rows.length} decided+unresolved${opRows.length ? `, ${opRows.length} from the operator` : ''}`);
 });
 
+// The five dispositions finding-triage gives, plus a pass-through's
+// `question (light|fast)`. Those that raise a candidate must reach
+// findings.json; already-raised may (postable.mjs holds it back).
+const DISPOSITIONS = ['confirmed', 'dropped', 'already-raised', 'already-addressed', 'revised', 'question'];
+const MUST_RAISE = new Set(['confirmed', 'revised', 'question']);
+const MAY_RAISE = new Set([...MUST_RAISE, 'already-raised']);
+const dispositionOf = (cell) => String(cell ?? '').replace(/\*/g, '').trim().toLowerCase().replace(/^already\s+/, 'already-').match(/^[a-z-]+/)?.[0] ?? '';
+const FOOTER = /\*\*Confirmed:\s*(\d+)\.\s*Dropped:\s*(\d+)\.\s*Already raised:\s*(\d+)\.\s*Already addressed:\s*(\d+)\.\s*Revised:\s*(\d+)\.?\*\*/i;
+const findingsParsed = tryJSON(read('findings.json') ?? 'null');
+const findingsList = Array.isArray(findingsParsed) ? findingsParsed : null;
+// merge-decisions.mjs's candidates; null when the file is absent (a run
+// from before it was written), or {error} when a line is not a candidate.
+const candidatesText = read('candidates.md');
+const candidates = (() => {
+  if (candidatesText === null) return null;
+  try { return parseCandidates(candidatesText); } catch (err) { return { error: err.message }; }
+})();
+
 gate('triage', (fail, pass) => {
   const triage = read('triage.md');
   if (triage === null) return fail('work/triage.md missing');
@@ -160,7 +207,50 @@ gate('triage', (fail, pass) => {
   const { rows, stray } = tableAfter(triage, header);
   if (stray.length) return fail(`table row(s) ${stray.map((c) => JSON.stringify(c)).join(', ')} have no number in the # cell; # is the candidate's position, a bare integer (1, 2, ...)`);
   if (Number(m[1]) !== rows.length || Number(m[2]) !== rows.length) return fail(`header says ${m[1]} in / ${m[2]} out, table has ${rows.length} rows`);
-  pass(`${m[1]} in, ${rows.length} out`);
+  if (candidates === null) return pass(`${m[1]} in, ${rows.length} out`);
+  // Reconcile with what the scripts wrote: the triage table's # is the
+  // candidate's position in candidates.md, so every candidate has exactly
+  // one row and one disposition from the set, the footer counts the table,
+  // and the raised ones are the findings.
+  if (candidates.error) return fail(`work/candidates.md: ${candidates.error}`);
+  let bad = false;
+  const no = (msg) => { bad = true; fail(msg); };
+  if (Number(m[1]) !== candidates.length) no(`header says ${m[1]} in, but work/candidates.md has ${candidates.length} candidate(s)`);
+  const byPos = new Map();
+  for (const r of rows) {
+    const k = Number(r[0]);
+    if (k < 1 || k > candidates.length) { no(`row #${k} is not a candidate; work/candidates.md has ${candidates.length}`); continue; }
+    byPos.set(k, [...(byPos.get(k) ?? []), r]);
+  }
+  const tally = { confirmed: 0, dropped: 0, 'already-raised': 0, 'already-addressed': 0, revised: 0 };
+  const disp = new Map();
+  candidates.forEach((c, i) => {
+    const k = i + 1;
+    const rs = byPos.get(k) ?? [];
+    if (rs.length === 0) return no(`candidate #${k} (row ${c.row}: ${c.text}) has no disposition`);
+    if (rs.length > 1) return no(`candidate #${k} has ${rs.length} dispositions; each candidate gets exactly one`);
+    const d = dispositionOf(rs[0][2]);
+    if (!DISPOSITIONS.includes(d)) return no(`candidate #${k} has disposition "${String(rs[0][2] ?? '').trim()}", not one of ${DISPOSITIONS.join(', ')}`);
+    disp.set(k, d);
+    tally[d === 'question' ? 'confirmed' : d]++;
+  });
+  const f = triage.match(FOOTER);
+  const want = [tally.confirmed, tally.dropped, tally['already-raised'], tally['already-addressed'], tally.revised];
+  if (!f) no('the counted footer "**Confirmed: N. Dropped: N. ...**" is missing');
+  else if (want.some((n, i) => Number(f[i + 1]) !== n)) no(`footer says Confirmed ${f[1]}, Dropped ${f[2]}, Already raised ${f[3]}, Already addressed ${f[4]}, Revised ${f[5]}; the table has ${want.join(', ')}`);
+  if (findingsList) {
+    const cited = (n) => findingsList.some((x) => (x?.rows || []).map(Number).includes(n));
+    for (const [k, d] of disp) {
+      const c = candidates[k - 1];
+      if (MUST_RAISE.has(d) && !cited(c.row)) no(`candidate #${k} (row ${c.row}) is ${d}, but no finding in findings.json cites row ${c.row}`);
+    }
+    const raisedRows = new Set([...disp].filter(([, d]) => MAY_RAISE.has(d)).map(([k]) => candidates[k - 1].row));
+    for (const x of findingsList) {
+      const rs = (x?.rows || []).map(Number);
+      if (!rs.some((n) => raisedRows.has(n))) no(`finding "${x?.title}" rests on no candidate triage confirmed, revised or already-raised (rows ${rs.join(', ') || 'none'})`);
+    }
+  }
+  if (!bad) pass(`${m[1]} in, ${rows.length} out`);
 });
 
 gate('blocking', (fail, pass) => {
@@ -207,6 +297,56 @@ gate('blocking', (fail, pass) => {
   if (!bad) pass(`${blocking.length} finding(s), evidence-backed`);
 });
 
+// findings: every finding, whatever its tag, is checked before anything is
+// computed from it. Its tag is one of the four; it cites ledger rows that
+// exist and claims that exist; claim ids are unique (a repeated id would
+// let one claim stand in for another). A finding that is not a Question
+// needs a claim behind it, not only ASSUMED ones, and a finding about what
+// code does whose behavior claims were read, not run, is a Question: say what
+// would observe it. Blocking findings get the same row and claim checks,
+// stricter, in the blocking gate, so they are not repeated here.
+const TAGS = ['Blocking', 'Non-blocking', 'Question', 'Observation'];
+{
+  const claimsRaw = read('claims.jsonl');
+  if (claimsRaw !== null && findingsList) {
+    gate('findings', (fail, pass) => {
+      let bad = false;
+      const no = (msg) => { bad = true; fail(msg); };
+      const claims = new Map(); const seen = new Map();
+      for (const l of claimsRaw.split('\n')) {
+        const c = l.trim() ? tryJSON(l) : undefined;
+        if (!c || c.id == null) continue;
+        seen.set(c.id, (seen.get(c.id) ?? 0) + 1);
+        if (!claims.has(c.id)) claims.set(c.id, c);
+      }
+      for (const [id, n] of seen) if (n > 1) no(`work/claims.jsonl has claim id ${id} ${n} times; ids are unique`);
+      const byRow = new Set((ledger ?? []).map((r) => Number(r[0])));
+      const keys = new Map();
+      for (const f of findingsList) {
+        const key = `${f?.title}\u0000${f?.file_line}`;
+        keys.set(key, (keys.get(key) ?? 0) + 1);
+        if (!TAGS.includes(f?.tag)) { no(`"${f?.title}" has tag "${f?.tag}", not one of ${TAGS.join(', ')}`); continue; }
+        if (f.tag === 'Blocking') continue;
+        const rows = Array.isArray(f.rows) ? f.rows : [];
+        if (!rows.length) no(`"${f.title}" cites no ledger row`);
+        else if (ledger !== null) { const unknown = rows.filter((n) => !byRow.has(Number(n))); if (unknown.length) no(`"${f.title}" cites unknown ledger row ${unknown.join(', ')}`); }
+        const ids = Array.isArray(f.claims) ? f.claims : [];
+        const unknownClaims = ids.filter((id) => !claims.has(id));
+        if (unknownClaims.length) no(`"${f.title}" cites unknown claim ${unknownClaims.join(', ')}`);
+        if (f.tag === 'Question') continue;
+        const cs = ids.filter((id) => claims.has(id)).map((id) => claims.get(id));
+        if (!ids.length) { no(`"${f.title}" cites no claim`); continue; }
+        if (cs.length && cs.every((c) => c.class === 'ASSUMED')) no(`"${f.title}" rests only on ASSUMED claim ${cs.map((c) => c.id).join(', ')}; it is a Question`);
+        const behavior = cs.filter((c) => c.kind === 'behavior');
+        const inferred = behavior.filter((c) => c.class !== 'RAN' && !c.unobservable);
+        if (inferred.length && !behavior.some((c) => c.class === 'RAN')) no(`"${f.title}" rests on behavior claim ${inferred.map((c) => c.id).join(', ')} read, not run; observe it, or tag it Question`);
+      }
+      for (const [key, n] of keys) if (n > 1) { const [t, fl] = key.split('\u0000'); no(`"${t}" at ${fl} appears ${n} times`); }
+      if (!bad) pass(`${findingsList.length} finding(s), ${claims.size} claim(s), every reference resolves`);
+    });
+  }
+}
+
 // 3c. unverified: a behavior claim that was not run is a gap in what the
 // review knows, whatever the reason. `unobservable` covers what no run could
 // show (it needs prod, or data that is not in the repo); a tool or service
@@ -246,8 +386,8 @@ const notRunHere = (c) => c.kind === 'behavior' && c.class !== 'RAN' && (Boolean
 // verdict. A Blocking finding is never reviewer-only, and the verdict line may
 // not turn on a ledger row that only held-back findings rest on. The one
 // exception is an already-raised Blocking finding whose thread is still open:
-// it is a blocker the PR still carries, so the verdict may not be APPROVE, and
-// it may name that finding's row.
+// it is a blocker the PR still carries, so the verdict line
+// may name that finding's row (the verdict gate refuses an APPROVE over it).
 // Silent when nothing is held back, so a run without such findings reads as
 // it always did.
 // The ledger rows a verdict line names: each "row N", and each number chained
@@ -268,12 +408,11 @@ if (classified?.some((f) => f.disposition !== 'post')) {
     for (const f of classified) {
       if (f.tag === 'Blocking' && f.disposition === 'reviewer') { bad = true; fail(`"${f.title}" is Blocking but reviewer-only; a finding that blocks is the author's to hear`); }
     }
+    // APPROVE over an open already-raised blocker is the verdict gate's
+    // failure (verdict.mjs), reported there once.
     const summary = read('summary.md');
     const verdictLine = lineOfVerdict(summary) ?? '';
     const open = openBlockers(classified);
-    if (parseVerdict(summary) === 'APPROVE') {
-      for (const f of open) { bad = true; fail(`the verdict approves over "${f.title}", a Blocking finding still open in ${f.raised?.url ?? 'an existing thread'}; cap it at COMMENT and point at the thread`); }
-    }
     const named = verdictRows(verdictLine);
     for (const n of named) {
       const resting = classified.filter((f) => (f.rows || []).map(Number).includes(n));
@@ -298,7 +437,11 @@ if (classified?.some((f) => f.disposition !== 'post')) {
   if (!fast && runState.mode !== 'prior-only') {
     gate('verdict', (fail, pass) => {
       const policy = parsePolicy(fs.existsSync(policyPath()) ? fs.readFileSync(policyPath(), 'utf8') : null);
-      const inputs = runInputs(run, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true });
+      // The newest PR read decides, as at stage: the recheck's context when
+      // there is one, so a finding re-triaged as raised in a thread that
+      // appeared after the snapshot is classified against that thread.
+      const recheck = tryJSON(fs.existsSync(path.join(run, 'recheck', 'evidence', 'pr', 'context.json')) ? fs.readFileSync(path.join(run, 'recheck', 'evidence', 'pr', 'context.json'), 'utf8') : '');
+      const inputs = runInputs(run, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true, ...(recheck ? { context: recheck } : {}) });
       if (!inputs.classified) return fail('work/findings.json missing or not a JSON array; the verdict cannot be computed');
       const r = checkVerdict({ summary, ...inputs });
       if (summary === null) return fail(`work/summary.md missing; expected ${r.expected.verdict}: ${r.expected.reasons.join('; ')}`);
@@ -394,22 +537,52 @@ const allClaims = (read('claims.jsonl') ?? '').split('\n').filter((l) => l.trim(
 const sourceText = (c) => (Array.isArray(c.source) ? c.source : [c.source]).filter((x) => typeof x === 'string').join(' ');
 const recordings = (c) => [...new Set(sourceText(c).match(/work\/observe\/[A-Za-z0-9._-]+\.json/g) ?? [])];
 const observes = (c) => recordings(c).length > 0;
+// A recording is observe.sh's: its id is its file name, it ran at the head
+// under review (target.json), and its .out still hashes to out_sha256. Its
+// exit may be anything: a failing test is still an observation. A probe a
+// RAN behavior claim cites is one manifest.json lists as having run (RAN, or
+// FAILED: it ran and exited nonzero), whose output is still there and, when
+// the manifest records a sha256, still matches it.
+const PROBE_REF = /(?:^|[^\w/])(?:evidence\/)?probes\/([A-Za-z0-9._-]+\/[A-Za-z0-9._-]+?)\.(?:out|err)\b/g;
+const probeRefs = (c) => [...new Set([...sourceText(c).matchAll(PROBE_REF)].map((m) => m[1]))];
+const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
 if (allClaims.some((c) => observes(c) || c.kind)) {
   gate('observe', (fail, pass) => {
-    let bad = false; let recorded = 0;
+    let bad = false; let recorded = 0; let probed = 0;
+    const no = (msg) => { bad = true; fail(msg); };
+    const head = tryJSON(fs.existsSync(path.join(run, 'evidence', 'target.json')) ? fs.readFileSync(path.join(run, 'evidence', 'target.json'), 'utf8') : 'null')?.head ?? null;
+    const manifest = tryJSON(fs.existsSync(path.join(run, 'evidence', 'manifest.json')) ? fs.readFileSync(path.join(run, 'evidence', 'manifest.json'), 'utf8') : 'null');
+    const probes = Array.isArray(manifest?.probes) ? manifest.probes : [];
     for (const c of allClaims) {
       if (c.class !== 'RAN') continue;
       if (observes(c)) {
         for (const src of recordings(c)) {
           const rec = tryJSON(fs.existsSync(path.join(run, src)) ? fs.readFileSync(path.join(run, src), 'utf8') : 'null');
-          if (!rec || typeof rec.exit !== 'number') { bad = true; fail(`claim ${c.id} cites ${src}, which is not an observe.sh recording`); }
-          else recorded++;
+          if (!rec || typeof rec.exit !== 'number') { no(`claim ${c.id} cites ${src}, which is not an observe.sh recording`); continue; }
+          const stem = path.basename(src, '.json');
+          const out = src.replace(/\.json$/, '.out');
+          if (rec.id !== stem) { no(`claim ${c.id} cites ${src}, whose id is "${rec.id}", not "${stem}"`); continue; }
+          if (head && rec.at !== head) { no(`claim ${c.id} cites ${src}, recorded at ${rec.at ?? 'no commit'}, not the head under review ${head}`); continue; }
+          if (!fs.existsSync(path.join(run, out))) { no(`claim ${c.id} cites ${src}, whose output ${out} is missing`); continue; }
+          if (rec.out_sha256 !== sha256(fs.readFileSync(path.join(run, out)))) { no(`claim ${c.id} cites ${src}, whose output ${out} does not match its recorded sha256`); continue; }
+          recorded++;
         }
-      } else if (c.kind === 'behavior' && !sourceText(c).includes('probes/')) {
-        bad = true; fail(`claim ${c.id} is a RAN behavior claim with no recording or probe behind it (source: ${sourceText(c) || 'none'})`);
+      } else if (c.kind === 'behavior') {
+        const names = probeRefs(c);
+        if (!names.length) { no(`claim ${c.id} is a RAN behavior claim with no recording or probe behind it (source: ${sourceText(c) || 'none'})`); continue; }
+        for (const name of names) {
+          const p = probes.find((x) => x?.name === name);
+          if (!p) { no(`claim ${c.id} cites probe ${name}, which evidence/manifest.json does not list`); continue; }
+          if (p.status !== 'RAN' && p.status !== 'FAILED') { no(`claim ${c.id} cites probe ${name}, which is ${p.status}: it never ran`); continue; }
+          const rel = p.file ?? `probes/${name}.out`;
+          const file = path.join(run, 'evidence', rel);
+          if (!fs.existsSync(file)) { no(`claim ${c.id} cites probe ${name}, whose output evidence/${rel} is missing`); continue; }
+          if (/^[0-9a-f]{64}$/.test(String(p.sha256 ?? '')) && p.sha256 !== sha256(fs.readFileSync(file))) { no(`claim ${c.id} cites probe ${name}, whose output evidence/${rel} does not match the manifest's sha256`); continue; }
+          probed++;
+        }
       }
     }
-    if (!bad) pass(`${recorded} recording(s) behind RAN claims`);
+    if (!bad) pass(`${recorded} recording(s)${probed ? `, ${probed} probe(s)` : ''} behind RAN claims`);
   });
 }
 
@@ -447,30 +620,125 @@ if (allClaims.some((c) => observes(c) || c.kind)) {
   }
 }
 
+const runStateDoc = tryJSON(fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : '') ?? {};
+
+// passthrough: a light or fast run skipped refute and triage, so its
+// triage.md and findings.json are passthrough.mjs's, generated from
+// candidates.md, the ledger and the claims; anything else was written by
+// hand. A light run never produces a Blocking finding.
+if (runStateDoc.mode === 'light' || runStateDoc.mode === 'fast') {
+  const mode = runStateDoc.mode;
+  gate('passthrough', (fail, pass) => {
+    let bad = false;
+    const no = (msg) => { bad = true; fail(msg); };
+    if (mode === 'light') for (const f of findingsList ?? []) if (f?.tag === 'Blocking') no(`"${f.title}" is Blocking, but a light run never produces a Blocking finding; rerun without --light`);
+    let want;
+    try {
+      want = buildPassthrough(mode, { candidatesText: candidatesText ?? '', ledgerText: ledgerText ?? '', claimsText: read('claims.jsonl') ?? '', earlyText: read('early.json') });
+    } catch (err) { return no(`passthrough.mjs cannot build the ${mode} pass-through: ${err.message}`); }
+    const lines = (t) => String(t ?? '').split('\n').map((l) => l.trimEnd()).join('\n').trim();
+    if (lines(read('triage.md')) !== lines(want['work/triage.md'])) no(`work/triage.md is not the ${mode} pass-through; run passthrough.mjs <run> ${mode}`);
+    if (!isDeepStrictEqual(findingsParsed, JSON.parse(want['work/findings.json']))) no(`work/findings.json is not the ${mode} pass-through; run passthrough.mjs <run> ${mode}`);
+    if (!bad) pass(`${mode}: ${(findingsList ?? []).length} candidate(s), each a Question, as passthrough.mjs writes them`);
+  });
+}
+
+// manifest: only when questions-manifest.mjs wrote work/questions-manifest.json.
+// Every row it requires has a ledger row whose Question cell cites its
+// source as [`<source_id>`] (an `(operator)` row covers the operator's);
+// a cited source the manifest does not list is invented. The rows that spend
+// the budget (any row not citing only exempt sources, and not an operator
+// row) number no more than the budget, unless the manifest reports overflow,
+// and then no more than the required ones.
+const SOURCE_MARK = /\[`([^`]+)`\]/g;
+{
+  const doc = tryJSON(read('questions-manifest.json') ?? 'null');
+  if (read('questions-manifest.json') !== null) {
+    gate('manifest', (fail, pass) => {
+      if (!doc || !Array.isArray(doc.rows)) return fail('work/questions-manifest.json is not a manifest (no rows array)');
+      if (ledger === null) return fail('ledger unavailable for the manifest check');
+      let bad = false;
+      const no = (msg) => { bad = true; fail(msg); };
+      if (runStateDoc.mode && doc.mode && runStateDoc.mode !== doc.mode) no(`work/questions-manifest.json was built for mode ${doc.mode}; this run is ${runStateDoc.mode}`);
+      const known = new Map(doc.rows.map((r) => [r.source_id, r]));
+      const isOperator = (r) => /^\(operator\)/i.test(String(r[1] ?? '').trim());
+      const cites = ledger.map((r) => ({ n: Number(r[0]), ids: [...String(r[1] ?? '').matchAll(SOURCE_MARK)].map((m) => m[1]), operator: isOperator(r) }));
+      for (const c of cites) for (const id of c.ids) if (!known.has(id)) no(`row ${c.n} cites source ${id}, which work/questions-manifest.json does not list`);
+      for (const r of doc.rows) {
+        const covered = cites.some((c) => c.ids.includes(r.source_id)) || (r.source_id === 'operator' && cites.some((c) => c.operator));
+        if (!covered) no(`the ledger has no row for ${r.source_id} (${r.kind}); its Question cell ends [\`${r.source_id}\`]`);
+      }
+      const exempt = (c) => c.operator || (c.ids.length > 0 && c.ids.every((id) => known.get(id)?.budget_exempt === true));
+      const counted = cites.filter((c) => !exempt(c)).length;
+      const over = doc.overflow?.over === true;
+      if (doc.budget != null) {
+        if (over && counted > Number(doc.overflow.counted)) no(`the manifest reports overflow (${doc.overflow.counted} required rows, budget ${doc.budget}), so only the required rows may count; the ledger has ${counted}`);
+        else if (!over && counted > Number(doc.budget)) no(`${counted} row(s) count against the ${doc.mode} budget of ${doc.budget}`);
+      }
+      if (!bad) pass(`${doc.rows.length} required row(s) covered, ${counted} of ${doc.budget ?? 'unbounded'} budgeted${over ? ' (overflow reported)' : ''}`);
+    });
+  }
+}
+
+// refute: only when refutations.md and candidates.md exist. Every row left
+// in refutations.md, the file triage reads, has a verdict from the set,
+// names a candidate, and cites evidence for a `falls`; `state.mjs output
+// refute` moves any other row out before triage, so one still here means
+// that step was skipped.
+{
+  const refText = read('refutations.md');
+  if (refText !== null && Array.isArray(candidates)) {
+    gate('refute', (fail, pass) => {
+      const runFile = (rel) => fs.existsSync(path.join(run, /^(work|evidence)\//.test(rel) ? rel : path.join('evidence', rel)));
+      const { accepted, rejected } = reviewRefutations(refText, candidates, { exists: runFile });
+      for (const r of rejected) fail(`row "${r.finding}" ${r.reason.startsWith('falls') ? r.reason : `— ${r.reason}`}; state.mjs output refute discards it before triage`);
+      const discarded = tryJSON(read('refutations.json') ?? 'null')?.rejected?.length ?? 0;
+      if (!rejected.length) pass(`${accepted.length} refutation(s), each naming a candidate${discarded ? `, ${discarded} discarded` : ''}`);
+    });
+  }
+}
+
 // prior-only: a narrow re-review that asks only whether the earlier
-// blockers hold. It may approve only when every earlier Blocking finding is
-// fixed: an "answered" blocker means the author disagreed, which is the
-// operator's call, and "open" means it still blocks. Every earlier blocker
-// must have a row in summary.md's "Since the last review" table
-// (| finding | tag | status | settled by |), so none is dropped silently.
-const priorState = tryJSON(fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : '') ?? {};
-if (priorState.mode === 'prior-only') {
+// blockers hold. The run's mode is prior-only only when prior-context.mjs's
+// plan says so for this run (the latest positions, the posted review, the
+// delta). It may approve only when every earlier Blocking finding is fixed:
+// an "answered" blocker means the author disagreed, which is the operator's
+// call, and "open" means it still blocks. Each earlier blocker has exactly
+// one row in summary.md's "Since the last review" table (teach.md's
+// | Finding | Status | Settled by |; the Status column is found by its
+// header), matched by its whole title, so none is dropped or counted twice.
+const titleKey = (t) => String(t ?? '').split('\n')[0].replace(/[`*]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+if (runStateDoc.mode === 'prior-only') {
   gate('prior-only', (fail, pass) => {
+    let bad = false;
+    const no = (msg) => { bad = true; fail(msg); };
+    const plan = planPrior(run);
+    if (plan.plan !== 'prior-only') no(`the run is prior-only, but prior-context.mjs plan says ${plan.plan}: ${plan.reason}`);
     const priorFindings = tryJSON(fs.existsSync(path.join(run, 'evidence', 'prior', 'findings.json')) ? fs.readFileSync(path.join(run, 'evidence', 'prior', 'findings.json'), 'utf8') : '') ?? [];
     const blockers = priorFindings.filter((f) => f.tag === 'Blocking');
     const text = read('summary.md') ?? '';
     const at = text.search(/since the last review/i);
-    const rows = at < 0 ? [] : text.slice(at).split('\n').slice(1)
-      .filter((l) => /^\s*\|/.test(l) && !/^\s*\|\s*-/.test(l))
-      .map((l) => cells(l)).filter((c) => c.length >= 3 && !/^finding$/i.test(c[0].trim()));
+    const table = at < 0 ? [] : (() => {
+      const out = [];
+      for (const l of text.slice(at).split('\n').slice(1)) {
+        if (/^\s*\|/.test(l)) out.push(l);
+        else if (out.length) break;
+      }
+      return out;
+    })();
+    const headerRow = table.find((l) => /\|\s*finding\s*\|/i.test(l));
+    const statusAt = headerRow ? cells(headerRow).findIndex((c) => /^status$/i.test(c.replace(/\*/g, '').trim())) : -1;
+    const col = statusAt >= 0 ? statusAt : 1;
+    const rows = table.filter((l) => l !== headerRow && !isSeparator(l)).map((l) => cells(l));
     const approving = parseVerdict(text) === 'APPROVE';
-    let bad = false;
     for (const b of blockers) {
       const title = String(b.title ?? '').split('\n')[0];
-      const row = rows.find((c) => c[0].includes(title) || title.includes(c[0].trim()));
-      if (!row) { bad = true; fail(`"${title}" (${b.file_line ?? '?'}) has no row in the Since the last review table`); continue; }
-      const status = (row[2] ?? '').trim().toLowerCase().match(/\b(fixed|answered|open)\b/)?.[1] ?? 'unstated';
-      if (approving && status !== 'fixed') { bad = true; fail(`"${title}" is ${status}; a prior-only run approves only when every earlier blocker is fixed, so the verdict is COMMENT`); }
+      const mine = rows.filter((c) => titleKey(c[0]) === titleKey(title));
+      if (!mine.length) { no(`"${title}" (${b.file_line ?? '?'}) has no row in the Since the last review table`); continue; }
+      if (mine.length > 1) { no(`"${title}" has ${mine.length} rows in the Since the last review table; one each`); continue; }
+      const word = String(mine[0][col] ?? '').replace(/\*/g, '').trim().toLowerCase();
+      const status = ['fixed', 'answered', 'open'].includes(word) ? word : 'unstated';
+      if (approving && status !== 'fixed') no(`"${title}" is ${status}; a prior-only run approves only when every earlier blocker is fixed, so the verdict is COMMENT`);
     }
     if (!bad) pass(`${blockers.length} Blocking finding(s) ${approving ? 'fixed' : 'listed'}`);
   });

@@ -179,11 +179,12 @@ test('openBlockers: already-raised Blocking findings not known to be resolved', 
 
 const raisedBlocker = { tag: 'Blocking', title: 'the list misses a file', file_line: 'svc/oauth.go:13', blast: 'test fails once merged', rows: [3], claims: ['c1'] };
 
-test('check: APPROVE over a blocker still open in someone else\'s thread fails the audience gate', () => {
+test('check: APPROVE over a blocker still open in someone else\'s thread fails once, in the verdict gate', () => {
   const dir = runWith({ findings: [okFinding, raisedBlocker], verdictLine: '**Verdict** — APPROVE. Turned on ledger row 1.', threads: [thread()] });
   const r = spawnSync('node', [check, dir], { encoding: 'utf8' });
   assert.equal(r.status, 1, r.stdout);
-  assert.match(r.stdout, /audience: the verdict approves over "the list misses a file", a Blocking finding still open in https:\/\/example\.test\/pr\/1#discussion_r9; cap it at COMMENT/);
+  assert.match(r.stdout, /^verdict: summary\.md says APPROVE, but the findings give COMMENT: "the list misses a file" \(row 3\) is a Blocking finding still open in https:\/\/example\.test\/pr\/1#discussion_r9/m);
+  assert.doesNotMatch(r.stdout, /audience: the verdict approves over/, 'the audience gate no longer repeats the verdict gate');
 });
 
 test('check: COMMENT that names the open blocker\'s row passes; a resolved thread does not hold APPROVE back', () => {

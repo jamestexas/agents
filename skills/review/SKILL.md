@@ -279,8 +279,16 @@ with a budget). Skip it under
 Then record the evidence in the run's state file, which the HUD reviews panel reads:
 
 ```bash
-node $SKILL/scripts/state.mjs <run> init mode=<light|default|deep>
+node $SKILL/scripts/state.mjs <run> init mode=<mode.mjs's mode> flags=<the invocation's mode flags>
 ```
+
+`flags=` carries the mode flags the operator gave (`flags=--light`; leave it
+off when they gave none). `init` resolves the mode from those flags and the
+evidence exactly as `mode.mjs` does (see Mode) and exits 1, writing nothing,
+when `mode=` differs; with no `mode=` it takes the resolved one. It records
+`mode_reason`, `mode_auto` and `mode_flags` in `state.json`. `mode=prior-only`
+is the exception: it comes from `prior-context.mjs plan`, and `check.mjs`'s
+`prior-only` gate holds the run to that plan.
 
 Pass `viewer=<login>` if you already ran `gh api user`; otherwise `init`
 runs it. With `pr/context.json` present the file also carries
@@ -603,8 +611,10 @@ would otherwise apply. Code resolves the mode: after phase 1 run
 which prints `{mode, auto, reason}`. **Auto-light**: `packs.json` matched
 only `docs-only`, or `git/pack-files` (the whole PR, or on a re-review the
 files changed since the last review) lists 3 or fewer files and none ends
-in `.go` or `.tf`. Pass `mode` to `state.mjs init`, and put `reason` in the
-hand-over when `auto` is true. Two mode flags are refused.
+in `.go` or `.tf`. Pass `mode` to `state.mjs init` with the same flags as
+`flags=`, and put `reason` in the hand-over when `auto` is true. `init`
+refuses a mode the flags and evidence do not give, so auto-light is applied
+unless a flag overrides it. Two mode flags are refused.
 
 Light skips refute and triage, so `node $SKILL/scripts/passthrough.mjs
 <run> light` writes their two files as pass-throughs (no model is
@@ -693,13 +703,32 @@ head the PR never moved past is refused outright.
 
 ## Phase 2 — Questions (one sub-agent)
 
-`state.mjs <run> phase questions`. Dispatch one `general-purpose` agent with
+`state.mjs <run> phase questions`. Then write the required-question
+manifest, with no model:
+
+```bash
+node $SKILL/scripts/questions-manifest.mjs <run> [--engage]   # work/questions-manifest.json
+```
+
+It lists every row the evidence makes mandatory, each with a `source_id`
+(`probe:<pack/name>`, `thread:<url>`, `prior:<n>`, `sibling:#<M>`,
+`check:<name>`, `rule:<path>`, `base-drift`, `deep-skip`, `operator`, ...),
+whether it is exempt from the budget, and the budget for the run's mode. An
+`overflow:` line means the mandatory rows alone exceed the budget; the
+ledger then holds those rows and no others.
+
+Dispatch one `general-purpose` agent with
 `prompts/questions.md`, substituting `{{EVIDENCE}}`, `{{WORK}}`,
 `{{MAX_QUESTIONS}}`, `{{THREADS}}`, `{{OPERATOR}}` (the contents of
-`<run>/operator.md`) and `{{MODE}}` (the resolved mode). `{{MAX_QUESTIONS}}` is `8` under
-`--light`, `14` by default; under `--deep` delete the "Ask at most
-{{MAX_QUESTIONS}} questions;" clause instead, so the count is unbounded. The
-cap is a budget, not a target, and UNAVAILABLE rows count toward it.
+`<run>/operator.md`), `{{MODE}}` (the resolved mode) and `{{MANIFEST}}` (the
+contents of `work/questions-manifest.json`). `{{MAX_QUESTIONS}}` is the
+manifest's `budget`: `8` under `--light`, `14` by default; under `--deep`
+(`budget: null`) delete the "Ask at most {{MAX_QUESTIONS}} questions;"
+clause instead, so the count is unbounded. The cap is a budget, not a
+target, and UNAVAILABLE rows count toward it. Each manifest row gets a
+ledger row whose Question cell ends with its source, ``[`<source_id>`]``;
+`check.mjs`'s `manifest` gate refuses a ledger that leaves one out, cites a
+source the manifest does not list, or spends more than the budget.
 
 On a re-review, `{{THREADS}}` starts with the `prior-context.mjs write`
 lines in every mode (see Re-review). Otherwise it is `(none)` unless
@@ -922,8 +951,9 @@ the verdict they add up to, from `postable.mjs`'s classification:
    justifies REQUEST_CHANGES on its own;
 3. else a posted Question with `could_block: true` (one that records no
    boolean counts as true): COMMENT;
-4. else another person's standing objection that `post.md` does not settle
-   (`objections.mjs`): COMMENT;
+4. else another person's standing objection that no valid
+   `work/settlements.json` record settles (`objections.mjs`
+   `settledByRecords`, the same records `post.mjs stage` reads): COMMENT;
 5. else APPROVE.
 
 Reviewer-only findings, and every other held-back finding, never decide it.
@@ -942,7 +972,32 @@ ledger footer `Questions asked: N.` must equal the row count, no Decision
 may be empty, not every row may be Unresolved, the triage header counts must
 match its table, and a Blocking finding must cite at least one RAN/READ
 claim, no ASSUMED claim, and no claim id missing from `work/claims.jsonl`.
-The `verdict` gate holds `summary.md`'s verdict to the computed one (above).
+The `verdict` gate holds `summary.md`'s verdict to the computed one (above),
+classifying against `recheck/evidence/pr/context.json` when a recheck wrote
+one, as `post.mjs stage` does.
+
+What the model wrote is reconciled with what the scripts wrote. `triage`:
+when `work/candidates.md` exists, each candidate (its position is the `#`)
+has exactly one row with a disposition from the five (or a pass-through's
+`question`), the footer counts the table, every confirmed, revised or
+question candidate's ledger row is cited by a finding, and every finding
+rests on a confirmed, revised or already-raised candidate. `findings`:
+every finding has a known tag, cites ledger rows and claims that exist, and
+claim ids are unique; a finding that is not a Question needs a claim that is
+not ASSUMED, and one about behavior read but not run is a Question.
+`observe`: a recording a RAN claim cites is observe.sh's own (its id, the
+head under review, an output that still hashes to `out_sha256`; any exit
+code), and a probe a RAN behavior claim cites is one the manifest lists as
+RAN or FAILED with its output intact. `passthrough` (light and fast runs):
+`triage.md` and `findings.json` are exactly what `passthrough.mjs` writes,
+and a light run has no Blocking finding. `manifest`: see phase 2. `refute`:
+every row left in `refutations.md` has a verdict from the set, names a
+candidate, and cites evidence for a `falls`; `state.mjs <run> output
+refute` moves any other row to `work/refutations.json` (the original stays
+in `refutations.raw.md`), so a citation-free `falls` never reaches triage.
+`prior-only`: the run's mode matches `prior-context.mjs plan`, and each
+earlier blocker has exactly one row in the Since the last review table, by
+its whole title, read from its Status column.
 A run with `events.jsonl` gets a fourth gate, `outputs:`: every phase the
 run entered recorded an `output`, or was recorded as skipped. A `--fast`
 run gets a last line, `fast: PRELIMINARY — not postable`, and a non-zero

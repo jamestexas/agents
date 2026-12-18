@@ -179,13 +179,20 @@ test('inputsDigest changes with the findings and with the thread state, not with
   assert.notEqual(inputsDigest({ findingsText: null, context: ctx() }), a);
 });
 
-test('runInputs: classifies the run and counts objections the body does not settle', () => {
+test('runInputs: classifies the run and counts objections no settlement record settles', () => {
   const objecting = [{ path: 'svc/x.go', line: 1, state: 'open', resolved: false, comments: [{ author: 'octo-peer', url: 'https://example.test/t1' }] }];
   const unsettled = runInputs(runDir({ findings: [f()], threads: objecting, post: 'Looks good.' }));
   assert.equal(unsettled.classified.length, 1);
   assert.deepEqual(unsettled.objections.map((o) => o.login), ['octo-peer']);
   assert.equal(expectedVerdict(unsettled).verdict, 'COMMENT');
-  const settled = runInputs(runDir({ findings: [f()], threads: objecting, post: 'Looks good.\nSettles @octo-peer: the file is in the list now' }));
+  // A hand-written Settles line no longer counts: only a settlement record
+  // whose evidence belongs to the objection settles it, as at stage.
+  const lineOnly = runInputs(runDir({ findings: [f()], threads: objecting, post: 'Looks good.\nSettles @octo-peer: the file is in the list now' }));
+  assert.deepEqual(lineOnly.objections.map((o) => o.login), ['octo-peer']);
+  const replied = [{ ...objecting[0], comments: [...objecting[0].comments, { author: 'octo-author', url: 'https://example.test/t1r', body: 'added it' }] }];
+  const dir = runDir({ findings: [f()], threads: replied, post: 'Looks good.' });
+  fs.writeFileSync(path.join(dir, 'work', 'settlements.json'), JSON.stringify([{ login: 'octo-peer', objection_id: 'https://example.test/t1', evidence: { kind: 'thread', ref: 'https://example.test/t1r' } }]));
+  const settled = runInputs(dir);
   assert.deepEqual(settled.objections, []);
   assert.equal(expectedVerdict(settled).verdict, 'APPROVE');
   assert.match(settled.inputs_digest, /^sha256:/);

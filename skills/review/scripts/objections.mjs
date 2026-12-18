@@ -58,10 +58,10 @@
 // `Settles @login: ...` lines from the records, so the body says exactly
 // what the records hold, and checkSettleLines compares a body against them.
 //
-// post.mjs should switch from settledIn(body, ...) to settledByRecords
-// (readSettlements(run), objections, index, opts) plus checkSettleLines(body,
-// settlements), and pass { records: true } to refusals. settledIn stays for
-// existing callers (post.mjs, followup.mjs) until then.
+// post.mjs stage and verdict.mjs runInputs (so check.mjs and state.mjs
+// finish) settle objections by records: settledByRecords over
+// readSettlements(run), with checkSettleLines holding the body to them.
+// settledIn remains for followup.mjs's draft gate.
 //
 //   objections.mjs evidence <context.json>   print the objections.json
 //                                            evidence/pr/ keeps (exit 127

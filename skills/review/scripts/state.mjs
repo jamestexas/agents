@@ -18,7 +18,13 @@
 //          Either way, starting over packs the ended run's log, evidence/,
 //          work/ and note into runs/<stamp>.tar.gz and adds a line to
 //          runs/history.jsonl.
-//   init   mode=<light|default|deep> [viewer=<login>]
+//   init   [mode=<fast|light|default|deep|prior-only>] [flags=<--flag>] [viewer=<login>]
+//          flags= is the invocation's mode flags (none: auto-light applies).
+//          The mode must be the one mode.mjs resolves from those flags and
+//          the evidence, or exit 1; with no mode= it is that one (or an open
+//          run's non-default `init --pending` mode, checked the same way).
+//          state.json records mode_reason, mode_auto and mode_flags.
+//          prior-only is held to prior-context.mjs's plan by check.mjs.
 //          evidence/target.json + evidence/manifest.json (+ core/pr-shas.out,
 //          pr/context.json for title and author) -> a fresh state.json.
 //          viewer is the operator's login (`gh api user` when not given);
@@ -47,7 +53,11 @@
 //   output <phase>       record that questions|settle|refute|triage|teach left
 //                        its file (ledger.md, candidates.md, refutations.md,
 //                        findings.json, summary.md) and how many rows it has;
-//                        zero candidates makes refute and triage skipped
+//                        zero candidates makes refute and triage skipped.
+//                        For refute, rows with no valid verdict, no candidate,
+//                        or a `falls` with no citation are moved out of
+//                        refutations.md (kept in refutations.raw.md and listed
+//                        in refutations.json) before they are counted
 //   posted url=<u> state=<s>   phase "posted"
 //   abandon|fail [reason=<r>]  end the run from any open phase; the SessionEnd
 //                        hook (abandon-session.mjs) abandons a dead session's
@@ -75,7 +85,9 @@ import path from 'node:path';
 import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES } from './runstate.mjs';
+import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES, PHASE_OUTPUTS, reviewRefutations } from './runstate.mjs';
+import { resolveMode, readEvidence } from './mode.mjs';
+import { parseCandidates } from './passthrough.mjs';
 import { removeRunWorktree } from './worktree.mjs';
 import { SHAPES, diffStat } from './taxonomy.mjs';
 import { isBot } from './bots.mjs';
@@ -270,8 +282,8 @@ const takeOverStale = ({ repo, pr, mode, fresh }) => {
     : (() => { const h = ghHead(repo, pr); return h === null ? 'the current head could not be read' : h !== s.head ? `the head moved from ${s.head.slice(0, 8)} to ${h.slice(0, 8)}` : null; })();
   if (why === null) {
     for (const p of plan.backfill) {
-      const [rel, count] = PHASE_OUTPUT[p];
-      append('output', { phase: p, file: rel, rows: count(fs.readFileSync(path.join(run, rel), 'utf8')) });
+      const { file, count } = PHASE_OUTPUTS[p];
+      append('output', { phase: p, file, rows: count(fs.readFileSync(path.join(run, file), 'utf8')) });
     }
     const o = owner();
     append('resume', { phase: s.phase, idle_m, ...(o ? { owner: o } : {}) });
@@ -292,22 +304,59 @@ function ghHead(repo, pr) {
 }
 const priorEnded = () => { const es = readEvents(); return es.length > 0 && fold(es).ended != null; };
 
-// A row of a markdown table body: a `|` line that is neither the header (the
-// line above a separator) nor the separator itself.
-const bodyRows = (t) => {
-  const lines = t.split('\n');
-  const sep = (l) => /^\|[\s:|-]+\|?\s*$/.test(l ?? '');
-  return lines.filter((l, i) => l.startsWith('|') && !sep(l) && !sep(lines[i + 1])).length;
-};
-// What each phase leaves behind, and how to count it. A phase is complete
-// when this file exists; the row count is what the next phase is gated on.
-const PHASE_OUTPUT = {
-  questions: ['work/ledger.md', (t) => t.split('\n').filter((l) => /^\|\s*\d+\s*\|/.test(l)).length],
-  settle: ['work/candidates.md', (t) => t.split('\n').filter((l) => l.trim()).length],
-  refute: ['work/refutations.md', bodyRows],
-  triage: ['work/findings.json', (t) => { try { const a = JSON.parse(t); return Array.isArray(a) ? a.length : 0; } catch { return 0; } }],
-  teach: ['work/summary.md', (t) => (t.trim() ? 1 : 0)],
-};
+// A file of the run a citation names: evidence-relative unless it starts
+// with work/ or evidence/.
+const runFileExists = (rel) => fs.existsSync(path.join(run, /^(work|evidence)\//.test(rel) ? rel : path.join('evidence', rel)));
+
+// The refutations triage may read. Refute's own file is kept as
+// work/refutations.raw.md; rows that carry no verdict from the set, name no
+// candidate, or say `falls` with no citation are listed in
+// work/refutations.json's `rejected` (with the accepted ones), and
+// refutations.md is rewritten without them, so a citation-free `falls` never
+// reaches triage as a successful refutation. A re-run reads the raw file
+// again while refutations.md is still the one written here; a refutations.md
+// refute wrote since replaces it. Without candidates.md there is nothing to
+// check a row against, so the file is left as it is.
+function sortRefutations(text) {
+  const candidatesText = readIf(work('candidates.md'));
+  if (candidatesText === null) { console.error('state.mjs output refute: work/candidates.md missing; refutations.md is not checked'); return text; }
+  let candidates;
+  try { candidates = parseCandidates(candidatesText); } catch (err) { console.error(`state.mjs output refute: ${err.message}`); process.exit(1); }
+  const prev = jsonIf(work('refutations.json'));
+  const raw = prev?.written === text && readIf(work('refutations.raw.md')) !== null ? readIf(work('refutations.raw.md')) : text;
+  fs.writeFileSync(work('refutations.raw.md'), raw);
+  const { accepted, rejected } = reviewRefutations(raw, candidates, { exists: runFileExists });
+  for (const r of rejected) console.error(`state.mjs output refute: discarded "${r.finding}": ${r.reason}`);
+  const drop = new Set(rejected.map((r) => r.line));
+  const kept = raw.split('\n').filter((l) => !drop.has(l)).join('\n');
+  fs.writeFileSync(work('refutations.md'), kept);
+  fs.writeFileSync(work('refutations.json'), `${JSON.stringify({ accepted, rejected, written: kept }, null, 2)}\n`);
+  return kept;
+}
+
+// The run's mode, checked against what mode.mjs resolves from the
+// invocation's mode flags (flags=, e.g. `flags=--light`; none means none
+// were given) and the phase-1 evidence. A mode= that differs is refused, so
+// a caller cannot pick a mode the rules do not give: auto-light applies
+// unless a flag says otherwise. With no mode=, an open run's non-default
+// mode from `init --pending` is kept and checked the same way, else the
+// resolved mode is taken. prior-only comes from prior-context.mjs's plan,
+// not from flags; check.mjs's prior-only gate holds it to that plan.
+// Returns {mode, reason, auto, flags}; exits 2 on flags mode.mjs refuses and
+// 1 on a mode it does not give.
+function chooseMode({ mode, flagsArg, prior }) {
+  const flags = String(flagsArg ?? '').split(/[\s,]+/).filter(Boolean);
+  let resolved;
+  try { resolved = resolveMode({ flags, evidence: readEvidence(run) }); } catch (err) { console.error(`state.mjs init: ${err.message}`); process.exit(2); }
+  const pending = prior && prior.ended == null && prior.mode !== 'default' ? prior.mode : null;
+  const want = mode ?? pending ?? resolved.mode;
+  if (want === 'prior-only') return { mode: want, reason: 'prior-only: prior-context.mjs plan', auto: false, flags };
+  if (want !== resolved.mode) {
+    console.error(`state.mjs init: mode ${want} is not what mode.mjs resolves (${resolved.mode}: ${resolved.reason}); pass the invocation's mode flags as flags=--<flag>, or the mode mode.mjs prints`);
+    process.exit(1);
+  }
+  return { mode: want, reason: resolved.reason, auto: resolved.auto, flags };
+}
 
 // The resume plan, on stdout, for the orchestrator that took the run over.
 const printResume = (p) => {
@@ -342,7 +391,7 @@ const ops = {
       append('init-pending', data);
       return;
     }
-    const { mode, viewer: viewerArg } = kv(['mode', 'viewer']);
+    const { mode, viewer: viewerArg, flags: flagsArg } = kv(['mode', 'viewer', 'flags']);
     let models;
     try { models = resolveAll(); } catch (err) { console.error(`state.mjs init: ${err.message}`); process.exit(2); }
     const target = jsonIf(ev('target.json'));
@@ -354,6 +403,7 @@ const ops = {
     const context = jsonIf(ev('pr/context.json'));
     const ctx = context?.pr ?? null;
     let prior = readEvents().length ? fold(readEvents()) : null;
+    const chosen = chooseMode({ mode, flagsArg, prior });
     const viewer = viewerArg ?? ghViewer();
     const prNum = /^\d+$/.test(String(target.pr ?? '')) ? Number(target.pr) : null;
     // Evidence ran before init; its span is the manifest's, not "now".
@@ -361,14 +411,15 @@ const ops = {
     const data = {
       repo: target.repo ?? null, pr: prNum,
       title: shas?.title ?? ctx?.title ?? null, author: shas?.author?.login ?? ctx?.author ?? null,
-      mode: mode ?? prior?.mode ?? 'default', head: target.head ?? null, base: target.base ?? null,
+      mode: chosen.mode, mode_reason: chosen.reason, mode_auto: chosen.auto, mode_flags: chosen.flags,
+      head: target.head ?? null, base: target.base ?? null,
       probes: { total: probes.length, ran: count('RAN'), failed: count('FAILED'), unavailable: count('UNAVAILABLE') },
       viewer, evidence_started: starts[0] ?? null, models,
       ...(target.pinned ? { pinned: target.pinned, live_head: target.live_head ?? null } : {}),
       ...(context ? { review_state: reviewState(context, viewer, target.head ?? null) } : {}),
     };
     if (replayed('init', data)) return;
-    if (prior === null || prior.ended != null) { startOver(); prior = null; data.mode = mode ?? 'default'; }
+    if (prior === null || prior.ended != null) { startOver(); prior = null; }
     if (prior && prior.phase !== 'pending') transition(prior, 'evidence');
     append('init', data);
   },
@@ -428,13 +479,14 @@ const ops = {
   output() {
     const name = rest.shift();
     kv([]);
-    const spec = PHASE_OUTPUT[name];
-    if (!spec) { console.error(`state.mjs output: no output is defined for ${name}; known: ${Object.keys(PHASE_OUTPUT).join(', ')}`); process.exit(2); }
+    const spec = PHASE_OUTPUTS[name];
+    if (!spec) { console.error(`state.mjs output: no output is defined for ${name}; known: ${Object.keys(PHASE_OUTPUTS).join(', ')}`); process.exit(2); }
     current();
-    const [rel, count] = spec;
-    const text = readIf(path.join(run, rel));
-    if (text === null) { console.error(`state.mjs output ${name}: ${rel} does not exist`); process.exit(1); }
-    append('output', { phase: name, file: rel, rows: count(text) });
+    const { file, count } = spec;
+    let text = readIf(path.join(run, file));
+    if (text === null) { console.error(`state.mjs output ${name}: ${file} does not exist`); process.exit(1); }
+    if (name === 'refute') text = sortRefutations(text);
+    append('output', { phase: name, file, rows: count(text) });
   },
 
   abandon() { terminal('abandon', 'abandoned'); },
