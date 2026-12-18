@@ -52,6 +52,9 @@ import { splitCells } from './cells.mjs';
 import { fold } from './runstate.mjs';
 import { classifyRun, counts, openBlockers } from './postable.mjs';
 import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
+import { REVIEW_GATED as DEFAULT_REVIEW_GATED } from './freshness.mjs';
+
+const REVIEW_GATED = process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : DEFAULT_REVIEW_GATED;
 
 const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
@@ -434,6 +437,41 @@ if (priorState.mode === 'prior-only') {
       if (approving && status !== 'fixed') { bad = true; fail(`"${title}" is ${status}; a prior-only run approves only when every earlier blocker is fixed, so the verdict is COMMENT`); }
     }
     if (!bad) pass(`${blockers.length} Blocking finding(s) ${approving ? 'fixed' : 'listed'}`);
+  });
+}
+
+// 7. checks: only when the run read the PR's checks. Checks never decide the
+// verdict: the verdict is the code's, and post.mjs caps an approval over a
+// failing check mechanically, with freshness's rule for which checks count. So
+// the verdict line may name no check at all, and a body that does not approve
+// may not cite a check that only waits on a review (a codeowners or approval
+// gate, which turns green when the approval lands): holding an approval over
+// one is circular.
+const probeChecks = (() => {
+  for (const name of ['core/pr-checks', 'core/pr-checks-rest']) {
+    const p = path.join(run, 'evidence', 'probes', `${name}.out`);
+    if (!fs.existsSync(p)) continue;
+    const v = tryJSON(fs.readFileSync(p, 'utf8'));
+    // `gh pr checks --json` and rest-fallback give a list of checks; the
+    // pinned probe gives REST pages of {check_runs}.
+    const list = Array.isArray(v) ? v.flatMap((x) => (Array.isArray(x?.check_runs) ? x.check_runs : [x])) : [];
+    const names = list.map((c) => String(c?.name ?? c?.context ?? '')).filter(Boolean);
+    if (names.length) return [...new Set(names)];
+  }
+  return null;
+})();
+if (probeChecks) {
+  gate('checks', (fail, pass) => {
+    const summary = read('summary.md') ?? '';
+    const verdictLine = summary.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const named = probeChecks.filter((n) => verdictLine.includes(n));
+    for (const n of named) fail(`the verdict line names ${n}; checks never decide the verdict (post.mjs caps an approval over a failing check), so decide it on the code`);
+    const verdict = verdictLine.match(/\b(APPROVE|REQUEST_CHANGES|COMMENT|PRELIMINARY)\b/)?.[1];
+    const post = read('post.md');
+    if (post !== null && verdict && verdict !== 'APPROVE') {
+      for (const n of probeChecks.filter((c) => REVIEW_GATED.test(c) && post.includes(c))) fail(`post.md cites ${n}, which waits on a review and turns green when the approval lands; it never holds an approval`);
+    }
+    pass(`${probeChecks.length} check(s) read, none deciding the verdict`);
   });
 }
 

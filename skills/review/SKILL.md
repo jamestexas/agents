@@ -1062,9 +1062,14 @@ writes `work/freshness.json`:
   other axis would notice.
 - **head**: the head moved, so it exits 1. Refuse to post; re-review.
 - **checks**: a check that failed caps the post at COMMENT. The run's verdict
-  is decided on the code alone (phase 6 never caps it), so this is the one
-  place the cap applies: post COMMENT instead of APPROVE, and name the check
-  in the body. A policy with
+  is decided on the code alone (phase 6 never caps it), and the cap is
+  mechanical: `post.mjs stage` applies it from `freshness.json`, whose
+  `failing` list leaves out checks that only wait on a review (a codeowners or
+  approval gate, matched by `REVIEW_GATED` or `FRESHNESS_REVIEW_GATED`; they go
+  to `awaiting_review` and never cap). Do not lower the verdict for a check
+  yourself: `check.mjs`'s `checks` gate fails a verdict line that names any
+  check, and a body that does not approve but cites a review-gated check. A
+  policy with
   `failed_checks: cap_if_automerge` caps only while auto-merge is on (or its
   state is unknown); with it off, `post.mjs` keeps the approval and names the
   failing checks itself if the body does not. Before calling a
