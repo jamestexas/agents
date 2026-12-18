@@ -558,8 +558,12 @@ moves are staged, so git records renames; nothing is committed, which is
 run once per item, a `done` test, and caps. `hud loop tick <name> --dry-run`
 prints the plan and changes nothing; `hud loop run <name>` is what a loop's
 job keeps going; `hud loop status` shows every item by lane with its state
-and why, as of the last pass; `hud loop pending [--json]` lists what waits on
-you across every loop and store, checked now, and `hud loop pending --audit`
+and why, as of the last pass, and a `fallbacks today:` line counting the
+fallbacks recorded in the tree's `fallbacks.jsonl` for that loop and its items
+(nothing when there were none); `hud loop pending [--json]` lists what waits on
+you across every loop and store, checked now, including a `fallback` row for
+each recorded fallback that changed what was posted until you post at that
+head or the pull request merges or closes, and `hud loop pending --audit`
 proves that list against every rendered review run on disk (exit 1 when one
 is hidden). `hud loop stats <name> [--json]` reports the last 24 hours and 7
 days from the loop's act ledger: acts started, done, posted, the verdict

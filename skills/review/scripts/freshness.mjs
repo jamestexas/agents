@@ -26,7 +26,9 @@
 //
 // The state and checks come from the recheck's GraphQL probes (core/pr-shas,
 // core/pr-checks), or from their REST fallbacks (`-rest`, rest-fallback.mjs)
-// when GraphQL refused; freshness.json's `read_over_rest` lists which.
+// when GraphQL refused; freshness.json's `read_over_rest` lists which, and
+// one rest_recheck record goes to $HUD_ROOT/fallbacks.jsonl (fallbacks.mjs)
+// with each GraphQL probe's own reason.
 //
 // Writes <run>/work/freshness.json and prints one line per axis plus one per
 // new activity item. Exit 0 unless the PR is not open, the head moved, or an
@@ -35,6 +37,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBot } from './bots.mjs';
+import { recordFallback } from './fallbacks.mjs';
 
 const FAILING = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 const PASSING = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
@@ -128,7 +131,16 @@ function main() {
     prState: readJSON(ev(recheck, `probes/${shas?.rest ? shas.name : 'core/pr-shas'}.out`))?.data?.repository?.pullRequest?.state ?? null,
     ...(process.env.FRESHNESS_REVIEW_GATED ? { reviewGated: new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') } : {}),
   });
-  if (rest.length) result.read_over_rest = rest;
+  if (rest.length) {
+    result.read_over_rest = rest;
+    const s = readJSON(path.join(run, 'state.json')) ?? {};
+    const probes = Array.isArray(manifest?.probes) ? manifest.probes : [];
+    const why = rest.map((name) => {
+      const primary = probes.find((p) => p.name === name.replace(/-rest$/, ''));
+      return `${primary?.name ?? name}: ${primary?.reason || primary?.err || primary?.status || 'not run'}`;
+    });
+    recordFallback({ kind: 'rest_recheck', pr: s.repo && s.pr ? `${s.repo}#${s.pr}` : null, head: recheckTarget?.head ?? s.head ?? null, from: 'GraphQL', to: 'REST', reason: why.join('; '), changed_outcome: false });
+  }
   fs.mkdirSync(path.join(run, 'work'), { recursive: true });
   fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify(result, null, 2) + '\n');
 

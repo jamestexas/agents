@@ -11,6 +11,7 @@ import path from "node:path";
 
 import { readStores } from "../server.mjs";
 import { isClosed, isFresh, readSnapshot } from "./snapshot.mjs";
+import { appendFallback } from "./fallbacks.mjs";
 import {
   BACKOFF_BASE,
   BACKOFF_MAX,
@@ -1002,6 +1003,9 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
       const rec = p.state.items[d.item.id];
       const t = await triageFor(root, def, d.item, runTriage ? { runTriage } : {});
       rec.triage = { ...t, generation: d.item.generation, at: new Date().toISOString() };
+      // A triage that could not answer runs the act in full: a fallback,
+      // recorded in the tree's fallbacks.jsonl (loop/fallbacks.mjs).
+      if (t.by === "fallback") appendFallback(root, { at: rec.triage.at, source: `loop:${name}`, kind: "triage_fallback", pr: /^[^/\s]+\/[^#\s]+#\d+$/.test(d.item.id) ? d.item.id : null, head: d.item.vars?.head ?? d.item.head ?? null, from: "triage", to: "full mode", reason: t.why, changed_outcome: false });
       appendEvent(root, name, { event: "triage", id: d.item.id, generation: d.item.generation, mode: t.mode, by: t.by, why: t.why, ...(t.cost_usd !== undefined ? { cost_usd: t.cost_usd } : {}) });
       if (t.cost_usd !== undefined) {
         // Triage spends too; it counts in the day's dollars, not as an act.

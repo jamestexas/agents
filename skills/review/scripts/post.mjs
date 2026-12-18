@@ -152,6 +152,7 @@ import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, set
 import { approvalGate, gateConfigured } from './approve-gate.mjs';
 import { runGh } from './gh-run.mjs';
 import { livePr as restLivePr, liveThreads as restLiveThreads, readPull, RestError } from './rest-fallback.mjs';
+import { recordFallback } from './fallbacks.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const readJSON = (p) => { try { return JSON.parse(fs.readFileSync(p, 'utf8')); } catch { return undefined; } };
@@ -326,7 +327,8 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
   const failedCap = fresh.verdict_cap === 'COMMENT' && verdict === 'APPROVE';
   // Asked only when it decides something. Unknown counts as on: the cap is
   // the safe side, and send asks again before posting.
-  const auto = failedCap && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr) : undefined;
+  const prRef = `${s.repo}#${s.pr}`;
+  const auto = failedCap && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr, (why) => recordFallback({ kind: 'rest_recheck', pr: prRef, head: s.head, from: 'GraphQL (gh pr view autoMergeRequest)', to: 'REST', reason: why, changed_outcome: false }, { root })) : undefined;
   const overFailing = failedCap && auto === false;
   const capEvent = failedCap && !overFailing ? 'COMMENT' : verdict;
   const event = rcEvent(policy, capEvent);
@@ -366,7 +368,9 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       finalBody = [out, ...(dropped.length ? ['', ...dropped] : []), ...(unnamedNow.length ? ['', checksSentence] : []), ...(lostSettles.length ? ['', ...lostSettles] : [])].join('\n');
       render = { command: policy.render, status: 'rendered', restored: dropped.length + (unnamedNow.length ? 1 : 0) + lostSettles.length };
     } else {
-      render = { command: policy.render, status: `fell back to the plain body: ${r.timedOut ? 'timed out' : r.status !== 0 ? `exit ${r.status}` : 'empty output'}` };
+      const why = r.timedOut ? 'timed out' : r.status !== 0 ? `exit ${r.status}${r.stderr ? `: ${String(r.stderr).trim().split('\n').pop()}` : ''}` : 'empty output';
+      render = { command: policy.render, status: `fell back to the plain body: ${why}` };
+      recordFallback({ kind: 'render_fallback', pr: prRef, head: s.head, from: 'rendered body', to: 'plain body', reason: `render command ${policy.render}: ${why}`, changed_outcome: true }, { root });
     }
   }
   const out = outgoing(policy, { body: withPrefix(policy.prefix, finalBody), comments });
@@ -436,18 +440,29 @@ function stageFollowup(run, s, { root, runCheck }) {
   };
 }
 
-function defaultAutoMerge(repo, pr) {
+function defaultAutoMerge(repo, pr, noteRest = () => {}) {
   const r = gh(['pr', 'view', String(pr), '-R', repo, '--json', 'autoMergeRequest']);
   const v = r.status === 0 ? readJSONText(r.stdout) : undefined;
   if (v) return Boolean(v.autoMergeRequest);
   // `gh pr view` reads GraphQL; pulls/{n} carries auto_merge too
-  try { return Boolean(readPull(gh, repo, pr).auto_merge); } catch { return null; }
+  const why = lastErr(r);
+  try {
+    const out = Boolean(readPull(gh, repo, pr).auto_merge);
+    noteRest(why);
+    return out;
+  } catch (e) {
+    noteRest(`${why}; over REST: ${e.message}`);
+    return null;
+  }
 }
+
+/** gh's own last line of complaint, never a bare "exit null". */
+const lastErr = (r) => String(r?.stderr ?? '').trim().split('\n').pop() || (r?.status === null || r?.status === undefined ? 'gh did not run' : `exit ${r.status}`);
 
 const RENDER_TIMEOUT_MS = 30_000;
 function defaultRender(command, input) {
   const r = spawnSync('sh', ['-c', command], { encoding: 'utf8', input, timeout: RENDER_TIMEOUT_MS });
-  return { status: r.status, stdout: r.stdout ?? '', timedOut: r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM' };
+  return { status: r.status, stdout: r.stdout ?? '', stderr: r.stderr ?? '', timedOut: r.error?.code === 'ETIMEDOUT' || r.signal === 'SIGTERM' };
 }
 
 function defaultCheck(run) {
@@ -492,8 +507,24 @@ export function rollupChecks(rollup) {
   return [...latest.values()].map(({ c, name }) => ({ name, state: c?.conclusion || c?.state || c?.status || '' }));
 }
 
-/** Posts a staged payload if the live PR is still open at head. */
-export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runGh = gh, record, gate: gateOpts = {} } = {}) {
+/**
+ * Posts a staged payload if the live PR is still open at head. Every fallback
+ * taken on the way is recorded in $HUD_ROOT/fallbacks.jsonl (fallbacks.mjs):
+ * the gate's downgrade or hold, the policy's REQUEST_CHANGES downgrade, and
+ * one rest_recheck for a send whose reads went over REST. A record that
+ * cannot be written changes nothing here.
+ */
+export function send(run, head, opts = {}) {
+  const root = opts.root ?? (process.env.HUD_ROOT || path.join(os.homedir(), 'hud'));
+  const notes = [];
+  const result = sendOnce(run, head, { ...opts, root }, (n) => notes.push(n));
+  const rest = notes.filter((n) => n.kind === 'rest_recheck');
+  for (const n of notes.filter((x) => x.kind !== 'rest_recheck')) recordFallback(n, { root });
+  if (rest.length) recordFallback({ ...rest[0], from: 'GraphQL', to: 'REST', reason: rest.map((n) => `${n.from}: ${n.reason}`).join('; ') }, { root });
+  return result;
+}
+
+function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, fallback) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
@@ -518,9 +549,11 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   if (reasons.length) return { ok: false, reasons };
   const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,isDraft,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
   let now = live.status === 0 ? readJSONText(live.stdout) : undefined;
+  const fb = { pr: `${payload.repo}#${payload.pr}`, head: payload.head };
   if (!now && live.status !== 0) {
     // `gh pr view` reads GraphQL, whose budget is spent apart from REST's:
     // read the same fields over REST (rest-fallback.mjs), in the same shape.
+    fallback({ ...fb, kind: 'rest_recheck', from: 'the live PR (gh pr view)', reason: lastErr(live), changed_outcome: false });
     try {
       now = restLivePr(runGh, payload.repo, payload.pr);
     } catch (e) {
@@ -575,6 +608,7 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     const t = runGh(['api', 'graphql', '-f', `query=${THREADS_QUERY}`, '-F', `o=${payload.repo.split('/')[0]}`, '-F', `r=${payload.repo.split('/')[1]}`, '-F', `n=${payload.pr}`]);
     let threads = t.status === 0 ? fromLiveThreads(readJSONText(t.stdout)) : { error: t.stderr.trim().split('\n').pop() || 'gh failed' };
     if (t.status !== 0) {
+      fallback({ ...fb, kind: 'rest_recheck', from: 'review threads (GraphQL)', reason: lastErr(t), changed_outcome: false });
       // Over REST, every thread's resolved state is unknown: one another
       // person started refuses the approval (objections.mjs thread_unknown);
       // the rest decide as the GraphQL read would.
@@ -619,6 +653,7 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
     // send tries again.
     if (gate.unreadable) {
       try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event: 'held' }, null, 2)}\n`); } catch { /* the result still carries it */ }
+      fallback({ ...fb, kind: 'gate_held', from: 'APPROVE', to: 'held (nothing posted)', reason: gate.reason, changed_outcome: true });
       return { ok: false, held: true, reasons: [`held, not posted: ${gate.reason}`], gate };
     }
     if (!gate.approve) event = 'COMMENT';
@@ -642,6 +677,9 @@ export function send(run, head, { root = process.env.HUD_ROOT || path.join(os.ho
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
   if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...extra };
+  // What went out differs from what was staged: recorded once it is out.
+  if (gate && !gate.approve) fallback({ ...fb, kind: 'gate_downgrade', from: 'APPROVE', to: 'COMMENT', reason: gate.reason, changed_outcome: true });
+  if (downgraded) fallback({ ...fb, kind: 'request_changes_downgrade', from: 'REQUEST_CHANGES', to: 'COMMENT', reason: downgraded, changed_outcome: true });
   record(run, out.html_url, out.state);
   return { ok: true, url: out.html_url, state: out.state, ...extra };
 }

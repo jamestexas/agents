@@ -1241,6 +1241,22 @@ reads `Approved at <head>`, and posts a COMMENT if any `security/...` or
 `ci/.../e2e` run failed or is still running. A REQUEST_CHANGES verdict goes
 out as a COMMENT.
 
+**Every fallback is recorded.** Each fallback the post path takes appends one
+JSON line to `$HUD_ROOT/fallbacks.jsonl` (`scripts/fallbacks.mjs`):
+`{at, source: "review", kind, pr, head, from, to, reason, changed_outcome}`,
+where `reason` is the real error (an HTTP status, `ENOBUFS`), never `exit
+null`, and `changed_outcome` is true when what got posted, or whether anything
+got posted, differs from the path without the fallback. Kinds: `gate_downgrade`
+(an APPROVE posted as a COMMENT by the gate) and `gate_held` (a read error held
+the post), both true; `request_changes_downgrade` (by policy; true, intended,
+still counted); `render_fallback` (the policy's `render` failed and `stage`
+kept the plain body; true); `rest_recheck` (the recheck, `freshness.mjs`, or
+`send` read over REST because GraphQL refused; one per send; false). A record
+that cannot be written is dropped with one line on stderr and never stops a
+post. The HUD reads the file: `hud loop status` counts today's, and `hud loop
+pending` lists each outcome-changing one (other than the intended downgrade)
+until you post at that head or the pull request merges or closes.
+
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one
 per finding of the last run, through `{{THREADS}}` in the questions prompt

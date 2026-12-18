@@ -76,6 +76,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, readSnapshotFile } from "../loop/snapshot.mjs";
+import { loopRecorder } from "../loop/fallbacks.mjs";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 /** How much of a pull request's description an item carries. */
@@ -196,18 +197,28 @@ export const GRAPHQL_RESERVE = 500;
  * Refuses a pass when the account's GraphQL budget is below the reserve.
  * `quota` answers { remaining, limit, reset } (reset in epoch seconds); an
  * answer it cannot get is not a reason to stop, so the pass goes ahead.
+ * Both ways round are fallbacks and go to `fallback` (the loop's ledger):
+ * reserve_check_skipped when no reading came, discovery_skipped_reserve when
+ * the pass is refused.
  */
-export async function checkQuota(reserve, quota) {
+export async function checkQuota(reserve, quota, { fallback = () => {} } = {}) {
   if (!reserve) return;
   let q;
   try {
     q = await quota();
-  } catch {
+  } catch (e) {
+    fallback({ kind: "reserve_check_skipped", from: "reserve check", to: "pass without it", reason: `no GraphQL budget reading: ${e?.message ?? e}`, changed_outcome: false });
     return;
   }
-  if (!q || !Number.isFinite(q.remaining) || q.remaining >= reserve) return;
+  if (!q || !Number.isFinite(q.remaining)) {
+    fallback({ kind: "reserve_check_skipped", from: "reserve check", to: "pass without it", reason: "no GraphQL budget reading could be taken", changed_outcome: false });
+    return;
+  }
+  if (q.remaining >= reserve) return;
   const at = Number.isFinite(q.reset) ? new Date(q.reset * 1000).toISOString().slice(11, 16) : "the next hour";
-  throw new Error(`GitHub GraphQL budget low: ${q.remaining} of ${q.limit ?? "?"} left until ${at} UTC; this pass leaves the rest for you (--graphql-reserve ${reserve})`);
+  const message = `GitHub GraphQL budget low: ${q.remaining} of ${q.limit ?? "?"} left until ${at} UTC; this pass leaves the rest for you (--graphql-reserve ${reserve})`;
+  fallback({ kind: "discovery_skipped_reserve", from: "discovery pass", to: "skipped", reason: message, changed_outcome: false });
+  throw new Error(message);
 }
 
 /** The query that asks GraphQL for its own budget. */
@@ -251,8 +262,11 @@ function ghStdout(args) {
  * reading says. `reads` fresh readings are taken (a failed one is skipped),
  * added to those kept in `file` (when given) whose reset has not passed,
  * and the one with the fewest points left is the answer; null with none.
+ * An answer lower than the reading just taken, or a kept one standing in for
+ * a reading that could not be taken, goes to `fallback` as
+ * graphql_budget_lowest.
  */
-export async function lowestQuota(quota, { file = null, now = Date.now(), reads = 1 } = {}) {
+export async function lowestQuota(quota, { file = null, now = Date.now(), reads = 1, fallback = () => {} } = {}) {
   let kept = [];
   if (file) {
     try {
@@ -264,12 +278,14 @@ export async function lowestQuota(quota, { file = null, now = Date.now(), reads 
   }
   const live = (q) => q && Number.isFinite(q.remaining) && Number.isFinite(q.reset) && q.reset * 1000 > now;
   const fresh = [];
+  let failed = null;
   for (let i = 0; i < reads; i++) {
     try {
       const q = await quota();
       if (q && Number.isFinite(q.remaining)) fresh.push(q);
-    } catch {
+    } catch (e) {
       // A reading it cannot get adds nothing.
+      failed = e?.message ?? String(e);
     }
   }
   const all = [...kept.filter(live), ...fresh];
@@ -281,7 +297,15 @@ export async function lowestQuota(quota, { file = null, now = Date.now(), reads 
     }
   }
   if (!all.length) return null;
-  return all.reduce((lo, q) => (q.remaining < lo.remaining ? q : lo));
+  const lo = all.reduce((low, q) => (q.remaining < low.remaining ? q : low));
+  const reading = (q) => `${q.remaining} of ${q.limit ?? "?"}${Number.isFinite(q.reset) ? ` until ${new Date(q.reset * 1000).toISOString().slice(11, 16)} UTC` : ""}`;
+  const last = fresh.at(-1);
+  if (last && lo.remaining < last.remaining) {
+    fallback({ kind: "graphql_budget_lowest", from: `reading just taken: ${last.remaining}`, to: `${fresh.includes(lo) ? "an earlier reading this pass" : "a kept reading"}: ${lo.remaining}`, reason: `a reading still in force (${reading(lo)}) is lower than the one just taken (${reading(last)}); the lower one stands`, changed_outcome: false });
+  } else if (!last) {
+    fallback({ kind: "graphql_budget_lowest", from: "a fresh reading", to: `a kept reading: ${lo.remaining}`, reason: `no fresh reading${failed ? ` (${failed})` : ""}; a kept one still in force stands (${reading(lo)})`, changed_outcome: false });
+  }
+  return lo;
 }
 
 /** Where a loop's discover keeps its GraphQL readings: beside its wait file. */
@@ -1047,7 +1071,7 @@ const entryOf = (node, at, member) => ({ updatedAt: node.updatedAt ?? null, stat
  * writes the new snapshot (best effort: a snapshot that cannot be written
  * only means the next pass sweeps in full).
  */
-async function snapshotPass({ queries, opts, file, stateFile, deps, at, account }) {
+async function snapshotPass({ queries, opts, file, stateFile, deps, at, account, fallback = () => {} }) {
   const { search, probe, reread, checksMany, members, checks } = deps;
   const iso = new Date(at).toISOString();
   const key = snapshotKey(queries, opts);
@@ -1056,6 +1080,18 @@ async function snapshotPass({ queries, opts, file, stateFile, deps, at, account 
   const prevFull = Date.parse(prev?.full_at ?? "");
   const usable = prev && prev.key === key && Number.isFinite(prevAt) && Number.isFinite(prevFull) && prevAt <= at && prev.queries.length === queries.length && prev.queries.every((x) => Array.isArray(x?.refs));
   const full = !usable || !probe || !reread || at - prevFull >= opts.fullEveryMs;
+  // A full sweep the snapshot forced, not the schedule (and not a caller
+  // with no incremental readers), is a fallback: say why.
+  if (!usable && probe && reread) {
+    const rel = path.join(path.basename(path.dirname(path.dirname(file))), path.basename(path.dirname(file)), path.basename(file));
+    let why;
+    if (!prev) why = fs.existsSync(file) ? `snapshot unreadable (${rel} is not a ${SNAPSHOT_SCHEMA} document)` : `no snapshot yet (${rel} missing)`;
+    else if (prev.key !== key || prev.queries.length !== queries.length || !prev.queries.every((x) => Array.isArray(x?.refs))) why = "the snapshot was read with other queries or flags";
+    else if (!Number.isFinite(prevFull)) why = "the snapshot has no readable full_at";
+    else if (prevAt > at) why = `the snapshot is from the future (at ${prev.at}, now ${iso})`;
+    else why = "the snapshot could not be used";
+    fallback({ kind: "snapshot_full_sweep", from: "incremental", to: "full sweep", reason: why, changed_outcome: false });
+  }
   const prs = {};
   const closed = {};
   for (const [ref, c] of Object.entries(prev?.closed ?? {})) if (isObj(c) && at - Date.parse(c.seen_at ?? c.at ?? "") < KEEP_MS) closed[ref] = c;
@@ -1223,19 +1259,23 @@ export async function main(
     quota = graphqlQuota,
     waitFile = process.env.HUD_LOOP_WAIT_FILE || null,
     now = () => Date.now(),
+    // Where fallbacks are recorded: the tree's fallbacks.jsonl, as
+    // loop:<name>, when the wait file is a loop's (loop/fallbacks.mjs).
+    fallbacks = loopRecorder(waitFile),
   } = {},
 ) {
   const { queries, opts } = parseArgs(argv);
   const quotaFile = quotaFileFor(waitFile);
+  const fallback = (rec) => fallbacks?.({ at: new Date(now()).toISOString(), ...rec });
   // The snapshot sits beside the wait file, so only a loop's discover keeps
   // one; a --pr lookup (the loop's request command) reads what it names.
   const snapFile = waitFile && queries.every((x) => x.q) ? path.join(path.dirname(waitFile), SNAPSHOT_FILE) : null;
   let items;
   try {
-    await checkQuota(opts.graphqlReserve, () => lowestQuota(quota, { file: quotaFile, now: now() }));
+    await checkQuota(opts.graphqlReserve, () => lowestQuota(quota, { file: quotaFile, now: now(), fallback }), { fallback });
     if (snapFile) {
       const deps = { search, probe, reread, checksMany, members, checks };
-      items = await snapshotPass({ queries, opts, file: snapFile, stateFile: path.join(path.dirname(waitFile), "state.json"), deps, at: now(), account: { requests: 0, points: 0 } });
+      items = await snapshotPass({ queries, opts, file: snapFile, stateFile: path.join(path.dirname(waitFile), "state.json"), deps, at: now(), account: { requests: 0, points: 0 }, fallback });
     } else {
       // Each --group resolved once per pass, so an item can say which groups its author is in.
       opts.members = {};
@@ -1249,7 +1289,7 @@ export async function main(
   } catch (e) {
     const at = now();
     // A refusal is the truth; read a few times so a budget at 0 shows itself.
-    const limit = e instanceof GhError ? await nameLimit(e, () => lowestQuota(quota, { file: quotaFile, now: at, reads: 3 }), at) : null;
+    const limit = e instanceof GhError ? await nameLimit(e, () => lowestQuota(quota, { file: quotaFile, now: at, reads: 3, fallback }), at) : null;
     if (!limit) throw e;
     const wait = waitFor(limit, waitFile ? readWait(waitFile) : null, at);
     const reason = describeLimit(limit, e.response.args, wait, at);
