@@ -395,7 +395,11 @@ drift doesn't bury the delta. It is UNAVAILABLE when gc pruned the old head. `wr
 `meta.json` (head, mode, verdict, `posted` url and state) and, when it was
 posted, `post.md` under `evidence/prior/`; legacy artifacts go under
 `evidence/prior/legacy/`. It prints the whole `{{THREADS}}` list:
-- one line per prior finding, marked `posted` or `not posted`;
+- one line per prior finding, marked `posted`, `not posted` or
+  `publication unknown`. A finding is `posted` only when the run has a
+  posted record and the finding was public under that run's own
+  classification (`postable.mjs`); the archive holding a `post.md` proves
+  nothing. `meta.json`'s `publication` says how each was decided;
 - one line per legacy artifact;
 - every unresolved thread, plus each thread resolved with a comment after
   the last run ended (a resolve is not a fix);
