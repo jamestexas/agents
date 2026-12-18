@@ -419,6 +419,54 @@ test('checks: any check named in the verdict line fails (checks never decide the
   assert.match(r.stdout, /checks: the verdict line names unit-tests/);
 });
 
+// A check is cited by its exact name: in backticks, or bare only when the name
+// cannot be an ordinary word (it carries a space, digit or punctuation), or a
+// one-word name followed by "check". The REVIEW_GATED pattern picks which real
+// checks are review-gated; it never searches prose.
+const WORD_CHECK = [{ name: 'build', state: 'SUCCESS' }, { name: 'approved', state: 'FAILURE' }];
+
+test('checks: the English word "approved" in post.md is not a citation of a check named approved', () => {
+  const r = runDir(withChecks(WORD_CHECK, '**Verdict** — COMMENT. Turned on ledger row 1.', 'No person has approved since the doc commit.\n'));
+  assert.doesNotMatch(r.stdout, /checks: post\.md cites/);
+  assert.match(r.stdout, /checks: .*— ok/);
+});
+
+test('checks: a backticked one-word check name, or "<name> check", is a citation', () => {
+  const tick = runDir(withChecks(WORD_CHECK, '**Verdict** — COMMENT. Turned on ledger row 1.', 'Holding while `approved` is red.\n'));
+  assert.match(tick.stdout, /checks: post\.md cites approved/);
+  const named = runDir(withChecks(WORD_CHECK, '**Verdict** — COMMENT. Turned on ledger row 1.', 'Holding while the approved check is red.\n'));
+  assert.match(named.stdout, /checks: post\.md cites approved/);
+});
+
+test('checks: `codeowners-gate` cited on a non-APPROVE post fails', () => {
+  const checks = [{ name: 'build', state: 'SUCCESS' }, { name: 'codeowners-gate', state: 'FAILURE' }];
+  const r = runDir(withChecks(checks, '**Verdict** — COMMENT. Turned on ledger row 1.', 'Not approving while `codeowners-gate` is failing.\n'));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /checks: post\.md cites codeowners-gate,/);
+});
+
+test('checks: a check name inside a longer word is not a citation', () => {
+  const checks = [{ name: 'lint-go', state: 'FAILURE' }, { name: 'approval', state: 'FAILURE' }];
+  const r = runDir(withChecks(checks, '**Verdict** — COMMENT. Turned on ledger row 1.', 'See golint-go-extra and the approvals log.\n'));
+  assert.doesNotMatch(r.stdout, /checks: post\.md cites/);
+});
+
+test('checks: the verdict line names real checks only, never the English word', () => {
+  const prose = runDir(withChecks(WORD_CHECK, '**Verdict** — REQUEST_CHANGES. Nobody has approved this yet; the build order is wrong. Turned on ledger row 1.'));
+  assert.doesNotMatch(prose.stdout, /checks: the verdict line names/);
+  assert.match(prose.stdout, /checks: .*— ok/);
+  const cited = runDir(withChecks(WORD_CHECK, '**Verdict** — REQUEST_CHANGES. `approved` is red. Turned on ledger row 1.'));
+  assert.equal(cited.status, 1, cited.stdout);
+  assert.match(cited.stdout, /checks: the verdict line names approved;/);
+});
+
+test('verdict: a verdict word on the line after **Verdict** is not read, and the gate says where it goes', () => {
+  const dir = withChecks([{ name: 'build', state: 'SUCCESS' }], '**Verdict** —\nREQUEST_CHANGES. Turned on ledger row 1.');
+  const r = runDir(dir);
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /verdict: summary\.md states no verdict.*put the verdict word on the \*\*Verdict\*\* line itself/);
+});
+
 test('checks: no checks probe means the gate does not run', () => {
   const r = run('good');
   assert.doesNotMatch(r.stdout, /^checks:/m);
