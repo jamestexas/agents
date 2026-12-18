@@ -442,7 +442,7 @@ into a new verdict silently, because the author would read that as a
 change in the code.
 
 **Mode.** A re-review does not inherit the earlier run's mode. Auto-light
-checks the files in `since-last-review.out` instead of `git/files`, so a
+checks `git/pack-files`, the files changed since the last review, so a
 docs-only follow-up to a deep review runs light. `--deep` still wins, and
 `--default` turns auto-light off without going deep. The deep-or-not
 questions ("is code reach zero?") are about the delta too. A PR whose last
@@ -587,16 +587,17 @@ the escalation when there is one; the draft; the check lines; and the path of
 ## Mode
 
 `--light`, default, `--deep`; `--default` forces default when auto-light
-would otherwise apply. **Auto-light**: after phase 1, if
-`packs.json` matched only `docs-only`, or `git/files` lists 3 or fewer
-files and none ends in `.go` or `.tf`, run light unless `--deep` or
-`--default` was given;
-say so in the hand-over. On a re-review the file test reads
-`since-last-review.out` instead of `git/files` (see Re-review). Pass the
-resolved mode to `state.mjs init`.
+would otherwise apply. Code resolves the mode: after phase 1 run
+`node $SKILL/scripts/mode.mjs <run> [--fast|--light|--default|--deep]`,
+which prints `{mode, auto, reason}`. **Auto-light**: `packs.json` matched
+only `docs-only`, or `git/pack-files` (the whole PR, or on a re-review the
+files changed since the last review) lists 3 or fewer files and none ends
+in `.go` or `.tf`. Pass `mode` to `state.mjs init`, and put `reason` in the
+hand-over when `auto` is true. Two mode flags are refused.
 
-Light skips refute and triage, so the orchestrator writes their two files
-itself, as pass-throughs, and the gates run unchanged:
+Light skips refute and triage, so `node $SKILL/scripts/passthrough.mjs
+<run> light` writes their two files as pass-throughs (no model is
+dispatched), and the gates run unchanged. The format it writes:
 
 - `work/triage.md`: header `## Triage — N candidates in, N dispositions
   out` where N is the line count of `work/candidates.md`; the skill's table
@@ -615,7 +616,8 @@ No model is dispatched for either file. A light run can never produce a
 Blocking finding; if a candidate reads like one, rerun without `--light`.
 
 **`--fast`** is a first look, not a review: phases 1–3 and the early signal
-run, then the orchestrator stops. It writes `work/summary.md` with the one
+run, then the orchestrator stops. `passthrough.mjs <run> fast` writes
+`work/summary.md` with the one
 line `**Verdict** PRELIMINARY — <N> early signal(s), <M> candidate(s)
 unrefuted` (N from `early.json`, M the line count of `candidates.md`) and a
 TL;DR that says refute and triage did not run; the same pass-through
@@ -774,15 +776,15 @@ untouched, so refute and triage see the same list they would have without
 it, and the rendered artifact carries it as "Early signal (unrefuted)" only
 while it is non-empty.
 
-Under `--fast`, stop after the count line: write the summary, triage and
-findings pass-throughs described under Mode, then go to the render and
+Under `--fast`, stop after the count line: run `passthrough.mjs <run>
+fast` (summary, triage and findings, as described under Mode), then go to the render and
 check commands of phase 6 (no teach agent is dispatched; `teach.md` is
 absent and renders as "not produced").
 
 ## Phase 4 — Refute (one sub-agent, fresh)
 
 Skip under `--light` and `--fast`. **Zero candidates:** if `output settle`
-recorded 0 rows, skip phases 4 and 5. Write the light pass-throughs
+recorded 0 rows, skip phases 4 and 5. Run `passthrough.mjs <run> zero`
 (`triage.md` with `0 candidates in, 0 dispositions out`, `findings.json`
 `[]`), dispatch no model, and go to `state.mjs <run> phase teach`, which
 records refute and triage as skipped (`zero-candidates`) by rule. `phase
@@ -799,7 +801,7 @@ and triage and the blocking gate can cite what refute ran. Then
 
 ## Phase 5 — Triage (one sub-agent)
 
-Skip under `--light` and `--fast` (the orchestrator writes the pass-through
+Skip under `--light` and `--fast` (`passthrough.mjs` writes the pass-through
 `triage.md` and `findings.json` described under Mode). `state.mjs <run> phase triage`. Dispatch
 `prompts/triage.md` with `{{CANDIDATES}}` = `work/candidates.md` (the same
 list refute received). It invokes
