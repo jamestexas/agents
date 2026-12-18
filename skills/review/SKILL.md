@@ -1179,10 +1179,15 @@ ended run, `--post` reviews first and posts at the end, as before.
 
 Read `$HUD_ROOT/review-policy.md`. If absent, print "no posting policy; not
 posting" and stop. Then run `node $SKILL/scripts/posted-at-head.mjs <run>
---record`: a review the operator already posted at this head by hand (the
-web UI, `gh api`) is the decision already made, so it is recorded on the run
-and nothing is posted again. `post.mjs send` checks the same way before it
-sends. Otherwise, re-run `review-evidence.sh --pr ... --core-only
+--record`: a review the operator posted by hand (the web UI, `gh api`) at
+this head **after this run started** (`state.json` `started`) is the
+decision already made, so it is recorded on the run and nothing is posted
+again. A review from before the run started answered an earlier run: a
+fresh run at an unchanged head (`--fresh`, an escalated follow-up) stays
+postable over it, and the script only names it. A run with no readable
+start records nothing, and `send` refuses rather than post over any review
+of yours at the head. `post.mjs send` checks the same way before it sends.
+Otherwise, re-run `review-evidence.sh --pr ... --core-only
 --out <run>/recheck` (core probes only: head, checks and threads, in
 seconds, with no second round of builds and tests), then:
 
