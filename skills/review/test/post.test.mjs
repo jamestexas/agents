@@ -74,8 +74,8 @@ test('diffLines: the right-side lines each file\'s hunks cover, removed lines ex
 });
 
 test('parsePolicy: frontmatter rules; prose-only policy keeps defaults; no file is no policy', () => {
-  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' });
-  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' });
+  assert.deepEqual(parsePolicy(POLICY), { prefix: '[bot] ', discuss_only: ['quiet*', 'other'], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], approve_gate_findings_author: '', approve_gate_findings_heading: '', approve_gate_findings_severities: ['high', 'medium'], approve_gate_findings_preexisting: '', request_changes: 'allow' });
+  assert.deepEqual(parsePolicy('# just prose\n'), { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], approve_gate_findings_author: '', approve_gate_findings_heading: '', approve_gate_findings_severities: ['high', 'medium'], approve_gate_findings_preexisting: '', request_changes: 'allow' });
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: true\n---\n').settles_overrides_changes_requested, true);
   assert.equal(parsePolicy('---\nsettles_overrides_changes_requested: yes\n---\n').settles_overrides_changes_requested, false, 'only true opts in');
   assert.equal(parsePolicy('---\nfailed_checks: cap_if_automerge\n---\n').failed_checks, 'cap_if_automerge');
@@ -837,15 +837,30 @@ test('every GitHub write in the skill\'s scripts is post.mjs send\'s one call', 
 
 const GATED = (extra = '') => POLICY.replace('own: stage', `own: stage\napprove_gate_check: Example gate${extra}`);
 const run_ = (name, over = {}) => ({ name, status: 'completed', conclusion: 'success', output: { title: null }, ...over });
-/** gh that answers pr view/graphql like fakeGh, and check-runs from a sequence of polls. */
-const gateGh = (polls, { fail = false, over = {}, headAfter = () => HEAD } = {}) => {
+/**
+ * gh that answers pr view/graphql like fakeGh, check-runs from a sequence of
+ * polls, and the base branch's required checks (`required`, none by default).
+ */
+const gateGh = (polls, { fail = false, over = {}, headAfter = () => HEAD, required = [] } = {}) => {
   const base = fakeGh(over);
   let i = 0;
   const fn = (args, input) => {
     if (args[0] === 'api' && args[1] === 'repos/owner/repo/pulls/1') {
       base.calls.push({ args, input });
       const sha = headAfter(i);
-      return sha ? { status: 0, stdout: JSON.stringify({ number: 1, state: 'open', head: { sha } }), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' };
+      return sha ? { status: 0, stdout: JSON.stringify({ number: 1, state: 'open', head: { sha }, base: { ref: 'main' } }), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 502: bad gateway' };
+    }
+    if (args[0] === 'api' && args[1] === 'repos/owner/repo/branches/main') {
+      base.calls.push({ args, input });
+      return { status: 0, stdout: JSON.stringify({ name: 'main', protected: required.length > 0, protection: { required_status_checks: { contexts: required } } }), stderr: '' };
+    }
+    if (args.some((a) => String(a).startsWith('repos/owner/repo/rules/branches/main'))) {
+      base.calls.push({ args, input });
+      return { status: 0, stdout: '[[]]', stderr: '' };
+    }
+    if (args.some((a) => String(a).startsWith(`repos/owner/repo/commits/${HEAD}/status`))) {
+      base.calls.push({ args, input });
+      return { status: 0, stdout: JSON.stringify([{ state: 'pending', statuses: [] }]), stderr: '' };
     }
     const p = args.find((a) => typeof a === 'string' && a.includes('/check-runs'));
     if (p) {
@@ -911,10 +926,10 @@ test('gate: waits for the gated check to appear and complete, then approves (no 
   assert.ok(!read.args.includes('graphql'));
 });
 
-test('gate: missing or pending at the deadline downgrades to COMMENT, body kept, reason recorded', () => {
-  for (const [polls, why] of [[[[]], /Example gate.*missing/], [[[run_('Example gate', { status: 'queued', conclusion: null })]], /Example gate.*pending/]]) {
+test('gate: pending at the deadline downgrades to COMMENT, body kept, reason recorded', () => {
+  for (const [polls, why] of [[[[run_('Example gate', { status: 'queued', conclusion: null })]], /Example gate.*pending/], [[[run_('Example gate')]], /required e2e has not reported/]]) {
     const c = clock();
-    const gh = gateGh(polls);
+    const gh = gateGh(polls, { required: ['e2e'] });
     const run = staged({ policy: GATED('\napprove_gate_wait_min: 2'), findings: [finding()] });
     const r = sendTo(run, HEAD, { runGh: gh, record: () => {}, gate: { now: c.now, sleep: c.sleep, intervalMs: 30_000 } });
     assert.equal(r.ok, true, JSON.stringify(r.reasons));
@@ -994,13 +1009,18 @@ test('gate: the head moving during the wait downgrades to COMMENT, reason record
   assert.equal(r.gate.approve, false);
   assert.equal(r.gate.reason, `head moved during gate wait (${HEAD} -> def456)`);
   assert.match(fs.readFileSync(path.join(run, 'work', 'post.gate.json'), 'utf8'), /head moved during gate wait/);
-  const reread = gh.calls.filter((x) => x.args[1] === 'repos/owner/repo/pulls/1');
+  // the gate reads the PR once for its base branch, after its first look;
+  // the head is re-read once more, after the wait
+  const lastLook = gh.calls.findLastIndex((x) => x.args.some((a) => String(a).includes('/check-runs')));
+  const reread = gh.calls.filter((x, k) => k > lastLook && x.args[1] === 'repos/owner/repo/pulls/1');
   assert.equal(reread.length, 1, 'the head is re-read over REST once, after the wait');
   assert.ok(!reread[0].args.includes('graphql'));
 });
 
 test('gate: an unreadable head after the wait holds the post; an unmoved head approves', () => {
-  const gh = gateGh([[run_('Example gate')]], { headAfter: () => null });
+  // the gate's base read succeeds; the head re-read after the gate fails
+  let reads = 0;
+  const gh = gateGh([[run_('Example gate')]], { headAfter: () => (++reads >= 2 ? null : HEAD) });
   const r = sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
   assert.equal(r.ok, false);
   assert.equal(r.held, true);
@@ -1092,21 +1112,42 @@ test('request_changes: comment leaves APPROVE and COMMENT alone', () => {
 
 const sentBody = (gh) => JSON.parse(gh.calls.find((c) => c.args.includes('--input')).input).body;
 
-test('gate downgrade: the posted body leads, after the prefix, with a line saying it is not an approval', () => {
-  const gh = gateGh([[]]);
+test('gate downgrade: the posted body leads, after the prefix, with a line naming the check that held it', () => {
+  const gh = gateGh([[run_('Example gate'), run_('unit tests', { conclusion: 'failure' })]], { required: ['unit tests'] });
   sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
   assert.equal(sentEvent(gh), 'COMMENT');
   const body = sentBody(gh);
-  assert.match(body, /^\[bot\] \*\*Approval waits on required checks\*\* \(posted as a comment\)\.\n\n/);
+  assert.match(body, /^\[bot\] \*\*Approval held: unit tests is failing\*\* \(posted as a comment\)\.\n\n/);
   assert.match(body, /TL;DR: fine\./, 'the review itself is kept');
 });
 
 test('gate downgrade with a marker: the note leads and the marker is still the last line', () => {
-  const gh = gateGh([[]]);
+  const gh = gateGh([[run_('Example gate', { status: 'in_progress', conclusion: null })]]);
   sendTo(staged({ policy: GATED('\napprove_gate_wait_min: 1\nbot_marker: "<!-- octo-cat-bot v=1 -->"') }), HEAD, { runGh: gh, record: () => {}, gate: clock() });
   const body = sentBody(gh);
-  assert.match(body, /^\[bot\] \*\*Approval waits on required checks\*\* \(posted as a comment\)/);
+  assert.match(body, /^\[bot\] \*\*Approval held: Example gate is pending\*\* \(posted as a comment\)/);
   assert.equal(body.trimEnd().split('\n').pop(), '<!-- octo-cat-bot v=1 -->');
+});
+
+test('gate downgrade over an open finding: the body leads with the check, the severity and the link; never the required-checks line', () => {
+  const url = 'https://github.com/owner/repo/pull/1#discussion_r9';
+  const node = (severity) => ({ isResolved: false, isOutdated: false, path: 'svc/a.go', line: 11, comments: { nodes: [{ author: { login: 'octo-reviewer', __typename: 'Bot' }, body: `**reviewer/team-a** · ${severity}\n\nunbounded retry`, url, createdAt: '2026-01-01T00:00:00Z' }] } });
+  const policy = POLICY.replace('own: stage', ['own: stage', 'approve_gate_block_checks: ["reviewer/*"]', 'approve_gate_findings_author: octo-reviewer[bot]', String.raw`approve_gate_findings_heading: ^\*\*(?<check>[^*]+)\*\* · (?<severity>\w+)`].join('\n'));
+  const held = gateGh([[run_('codeowners-gate', { status: 'in_progress', conclusion: null }), run_('reviewer/team-a', { conclusion: 'neutral' })]], { required: ['codeowners-gate'], over: { threads: [node('medium')] } });
+  sendTo(staged({ policy }), HEAD, { runGh: held, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(held), 'COMMENT');
+  assert.match(sentBody(held), new RegExp(`^\\[bot\\] \\*\\*Approval held: reviewer/team-a has an open medium finding\\*\\* \\(${url.replace(/[.?/]/g, '\\$&')}\\), posted as a comment\\.\\n\\n`));
+  assert.doesNotMatch(sentBody(held), /required checks/);
+  const low = gateGh([[run_('codeowners-gate', { status: 'in_progress', conclusion: null }), run_('reviewer/team-a', { conclusion: 'neutral' })]], { required: ['codeowners-gate'], over: { threads: [node('low')] } });
+  sendTo(staged({ policy }), HEAD, { runGh: low, record: () => {}, gate: clock() });
+  assert.equal(sentEvent(low), 'APPROVE', 'only codeowners-gate pending and a low finding: the approval goes out');
+});
+
+test('gate: the head moving during the wait leads with that, not with a check', () => {
+  const c = clock();
+  const gh = gateGh([[], [run_('Example gate')]], { headAfter: (polls) => (polls >= 2 ? 'def456' : HEAD) });
+  sendTo(staged({ policy: GATED() }), HEAD, { runGh: gh, record: () => {}, gate: { now: c.now, sleep: c.sleep, intervalMs: 1000 } });
+  assert.match(sentBody(gh), /^\[bot\] \*\*Approval held: the head moved during the gate wait\*\* \(posted as a comment\)\./);
 });
 
 test('request_changes: comment: the posted body says it is not a change request', () => {

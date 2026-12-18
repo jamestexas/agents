@@ -142,7 +142,8 @@
 //   approve_gate_check: [Example gate]
 //                                # optional: names or globs; an APPROVE waits
 //                                # until a matching check run on the head has
-//                                # completed (approve-gate.mjs)
+//                                # completed (approve-gate.mjs); none by
+//                                # the deadline does not hold it
 //   approve_gate_wait_min: 10    # how long send waits for them (minutes)
 //   approve_gate_skip_title: "Approved at {head}"
 //                                # a gated run with this output.title (with
@@ -150,18 +151,27 @@
 //   approve_gate_block_checks: ["security/*"]
 //                                # a matching run that is not success, or
 //                                # still pending at the deadline, holds the
-//                                # approval back
+//                                # approval back; with a findings author set,
+//                                # only while that author has an open
+//                                # blocking finding for it
+//   approve_gate_findings_author: "octo-reviewer[bot]"
+//   approve_gate_findings_heading: ^\*\*(?<check>[^*]+)\*\* · (?<severity>\w+)
+//                                # taken whole (no trailing comment)
+//   approve_gate_findings_severities: [high, medium]
+//   approve_gate_findings_preexisting: pre-?existing
 //   request_changes: allow       # comment: a REQUEST_CHANGES verdict is posted
 //                                # as a COMMENT (same body and findings); any
 //                                # other value is treated as comment, warned
 //   ---
 //
 // The approval gate never refuses and never blocks: when it holds an APPROVE
-// back (a gated check missing or pending at the deadline, approved already at
-// the head, a blocking check not success, check runs unreadable, or the head
+// back (a required check failing, or pending at the deadline; a gated check
+// pending at the deadline; approved already at the head; a block check not
+// success, with an open finding when a findings author is set; or the head
 // moved off the staged one by the end of the wait, re-read over REST), send
-// posts the same body and findings as a COMMENT, prints `gate: ...` and writes
-// the reason to work/post.gate.json. Globs: `*` stays within a `/` segment,
+// posts the same body and findings as a COMMENT led by the gate's lead line,
+// which names the check, prints `gate: ...` and writes the reason to
+// work/post.gate.json. A read that fails holds the post instead. Globs: `*` stays within a `/` segment,
 // `**` spans segments, a bare name is exact. Check runs are read over REST.
 //
 // Every body leaves through outgoing(): stage builds the payload with it and
@@ -202,13 +212,16 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], request_changes: 'allow' };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], approve_gate_findings_author: '', approve_gate_findings_heading: '', approve_gate_findings_severities: ['high', 'medium'], approve_gate_findings_preexisting: '', request_changes: 'allow' };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
     // bot_marker is taken whole: an HTML-comment marker holds no YAML comment.
     const bm = line.match(/^bot_marker:\s*(.*?)\s*$/);
     if (bm) { policy.bot_marker = bm[1].replace(/^(["'])(.*)\1$/, '$2'); continue; }
+    // The findings regexes are taken whole too: a regex may hold a `#`.
+    const rx = line.match(/^(approve_gate_findings_heading|approve_gate_findings_preexisting):\s*(.*?)\s*$/);
+    if (rx) { policy[rx[1]] = rx[2].replace(/^(["'])(.*)\1$/, '$2'); continue; }
     const m = line.match(/^(\w+):\s*(.*?)\s*(#.*)?$/);
     if (!m) continue;
     const [, key, raw] = m;
@@ -226,6 +239,8 @@ export function parsePolicy(text) {
     else if (key === 'approve_gate_check') policy.approve_gate_check = names(raw);
     else if (key === 'approve_gate_block_checks') policy.approve_gate_block_checks = names(raw);
     else if (key === 'approve_gate_skip_title') policy.approve_gate_skip_title = unquote(raw);
+    else if (key === 'approve_gate_findings_author') policy.approve_gate_findings_author = unquote(raw);
+    else if (key === 'approve_gate_findings_severities') { const v = names(raw).map((x) => x.toLowerCase()); if (v.length) policy.approve_gate_findings_severities = v; }
     else if (key === 'request_changes') {
       // allow (default) or comment; anything else fails closed to comment.
       const v = unquote(raw).toLowerCase();
@@ -778,13 +793,13 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ch
   let event = payload.event;
   let gate;
   if (event === 'APPROVE' && gateConfigured(policy)) {
-    gate = approvalGate(policy, { runGh, repo: payload.repo, head: now.headRefOid, ...gateOpts });
+    gate = approvalGate(policy, { runGh, repo: payload.repo, pr: payload.pr, head: now.headRefOid, reviewGated: process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : REVIEW_GATED, ...gateOpts });
     // The wait can be minutes: before approving, ask again over REST whether
     // the head is still the one staged. Moved or unreadable, a COMMENT.
     if (gate.approve) {
       try {
         const sha = readPull(runGh, payload.repo, payload.pr).head?.sha;
-        if (sha !== payload.head) gate = { ...gate, approve: false, reason: `head moved during gate wait (${payload.head} -> ${sha ?? 'unknown'})` };
+        if (sha !== payload.head) gate = { ...gate, approve: false, reason: `head moved during gate wait (${payload.head} -> ${sha ?? 'unknown'})`, lead: '**Approval held: the head moved during the gate wait** (posted as a comment).' };
       } catch (e) {
         if (!(e instanceof RestError)) throw e;
         gate = { ...gate, approve: false, unreadable: true, reason: `could not re-read the head after the gate: ${e.message}` };
@@ -812,9 +827,11 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ch
   const extra = { ...(gate ? { gate } : {}), ...(downgraded ? { downgraded } : {}), ...(warnings.length ? { warnings } : {}) };
   // A downgraded verdict says so where the author reads first, so a COMMENT
   // never reads as the approval (or change request) its body was written as.
-  // The note is generic on purpose: the reason, with its check names and
-  // errors, stays in the run's files.
-  const note = gate && !gate.approve ? NOTES.gate : downgraded ? NOTES.request_changes : null;
+  // The gate's note is its lead line, which names the check and its state or
+  // its finding (approve-gate.mjs), never a generic "required checks" that
+  // would claim a red check where none is; the full reason stays in the run's
+  // files.
+  const note = gate && !gate.approve ? (gate.lead ?? NOTES.gate) : downgraded ? NOTES.request_changes : null;
   const body = note ? withNote(policy?.prefix ?? '', payload.body, note) : payload.body;
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
