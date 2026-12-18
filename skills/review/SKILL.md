@@ -1398,46 +1398,84 @@ of them set, nothing changes.
   `comment`, with a warning. APPROVE and COMMENT are untouched; a follow-up
   is always a COMMENT already.
 - The approval gate, so an approval never lands before the checks that should
-  precede it have posted. `send` runs it just before posting an APPROVE,
-  against the head it has just re-read, reading check runs over REST only
-  (`commits/{sha}/check-runs`, every page):
+  precede it have posted, over a required check that is red, or over a block
+  check with an open finding. `send` runs it just before posting an APPROVE,
+  against the head it has just re-read. Check runs, required checks and
+  commit statuses are read over REST only (`commits/{sha}/check-runs`,
+  `branches/{base}` and `rules/branches/{base}`, `commits/{sha}/status`):
   - `approve_gate_check`: a check-run name, or a list of names or globs. Wait
-    until a matching run exists on the head and has completed.
+    until a matching run exists on the head and has completed. One still
+    running at the deadline holds the approval; one with no run at all by
+    then does not (nothing is coming to wait for).
   - `approve_gate_wait_min`: how long to wait, in minutes (default 10; only
     read when a gate key is set).
   - `approve_gate_skip_title`: a template that may hold `{head}`. A gated run
     whose `output.title` equals it filled in means the approval exists
     already.
-  - `approve_gate_block_checks`: names or globs. A matching run that completed
-    with any conclusion but success, or is still pending at the deadline,
-    holds the approval back.
+  - `approve_gate_block_checks`: names or globs. A matching run that is not
+    success blocks. With no findings author set, it blocks on its own (failed
+    at once, pending at the deadline), as before. With one set, it blocks only
+    while that author has an open finding for it (below).
+  - `approve_gate_findings_author`: the login whose inline comments are
+    findings (`octo-reviewer[bot]`; the `[bot]` suffix is optional). Unset
+    (default), no threads are read.
+  - `approve_gate_findings_heading`: a regex with the named groups `check`
+    and `severity`, matched (case ignored) against a finding's first line,
+    such as `^\*\*(?<check>[^*]+)\*\* · (?<severity>\w+)` for
+    `**reviewer/team-a** · medium`. Taken whole: no trailing `#` comment.
+  - `approve_gate_findings_severities`: the severities that block (default
+    `[high, medium]`).
+  - `approve_gate_findings_preexisting`: a regex (case ignored); a finding
+    whose body matches it is pre-existing and never blocks. Unset, none is.
+
+  The decision, in order. Approved already at the head: COMMENT. Then the
+  PR's required checks (classic branch protection on the base plus its
+  rulesets), skipping any that waits on a review: its name matches
+  `REVIEW_GATED` (`codeowners-gate`), or its run's title says it waits on a
+  review or approval. That is the check this approval satisfies, so it never
+  holds one. Any other required check failing is a COMMENT at once; pending,
+  or never reported, at the deadline, a COMMENT. Then each block check that is
+  not success: with a findings author set, it blocks when that author has an
+  inline finding whose heading names that check, at a blocking severity, not
+  resolved, not outdated, and not pre-existing; neutral with only low
+  findings approves. Then a gated check still running at the deadline: a
+  COMMENT. Otherwise APPROVE.
 
   Globs: `*` stays within one `/` segment, a `**` segment matches zero or
   more segments, anything else is literal, so a bare name is exact. Held back
   never means silence and never REQUEST_CHANGES: the same body and findings
   go out as a COMMENT, `send` prints `gate: APPROVE posted as COMMENT:
-  <reason>`, and `work/post.gate.json` records it: a gated check missing or
-  pending at the deadline, approved already at the head, a blocking check not
-  success, or a head that moved off the staged one during the wait (re-read
-  over REST once the gate has passed: `head moved during gate wait (<old> ->
-  <new>)`). A COMMENT or REQUEST_CHANGES verdict is never gated.
+  <reason>`, and `work/post.gate.json` records it. A head that moved off the
+  staged one during the wait (re-read over REST once the gate has passed:
+  `head moved during gate wait (<old> -> <new>)`) is a COMMENT too. A COMMENT
+  or REQUEST_CHANGES verdict is never gated.
 
-  A read that fails (the check runs, or the head after the wait) is not a gate
-  that did not clear: `send` holds the post instead. Nothing goes out, the run
-  stays rendered, `send` exits 1 with `gate: held, nothing posted ...`, and
+  A read that fails is not a gate that did not clear: `send` holds the post
+  instead. That covers the check runs, the required checks, commit statuses,
+  the head after the wait, the review threads (GraphQL first, since only it
+  has resolved and outdated, then REST), a candidate finding read over REST,
+  whose resolution REST cannot tell, and a findings heading that does not
+  compile or lacks its groups. Nothing goes out, the run stays rendered,
+  `send` exits 1 with `gate: held, nothing posted ...`, and
   `work/post.gate.json` records `event: held, unreadable: true`. Send again
   once GitHub answers.
 
   A downgraded review says so in its first paragraph, after the policy
-  `prefix`: `**Approval waits on required checks** (posted as a comment).` (or
+  `prefix`. The gate's line names the check and its state or its finding:
+  `**Approval held: unit tests is failing** (posted as a comment).`,
+  `**Approval held: e2e has not reported** ...`, `**Approval held:
+  reviewer/team-a has an open medium finding** (<link>), posted as a
+  comment.`, `**Approval held: the head moved during the gate wait** ...`. It
+  never says "required checks" when no required check is red. The others are
   `**Changes requested** (posted as a comment).` under `request_changes:
   comment`, `**Approval withheld: a check failed at this commit**` for a
-  failed-check cap, `**Approval withheld: a follow-up never approves**` for a
-  settled follow-up), so a COMMENT never reads as the approval its body was
-  written as, and a change request still reads as one. The note is generic; the reason stays in the run's
-  files. Every `gh` call goes through `scripts/gh-run.mjs`, whose 64 MiB
-  buffer reads a commit with many check runs whole, and which names a spawn
-  error (`ENOBUFS`, `ETIMEDOUT`) rather than reporting `exit null`.
+  failed-check cap, and `**Approval withheld: a follow-up never approves**`
+  for a settled follow-up. So a COMMENT never reads as the approval its body
+  was written as, and a change request still reads as one; the full reason
+  stays in the run's files. Every `gh` call goes through
+  `scripts/gh-run.mjs`, whose 64 MiB buffer reads a commit with many check
+  runs whole, and which names a spawn error (`ENOBUFS`, `ETIMEDOUT`) rather
+  than reporting `exit null`.
 
 ```yaml
 ---
@@ -1447,15 +1485,21 @@ request_changes: comment
 approve_gate_check: [Example gate]
 approve_gate_wait_min: 10
 approve_gate_skip_title: "Approved at {head}"
-approve_gate_block_checks: ["security/*", "ci/**/e2e"]
+approve_gate_block_checks: ["reviewer/*", "Security Scan"]
+approve_gate_findings_author: octo-reviewer[bot]
+approve_gate_findings_heading: ^\*\*(?<check>[^*]+)\*\* · (?<severity>\w+)
+approve_gate_findings_severities: [high, medium]
+approve_gate_findings_preexisting: pre-?existing
 ---
 ```
 
 With that policy, approving `o/r#123` waits up to ten minutes for a completed
-"Example gate" run on the head, posts a COMMENT instead if that run's title
-reads `Approved at <head>`, and posts a COMMENT if any `security/...` or
-`ci/.../e2e` run failed or is still running. A REQUEST_CHANGES verdict goes
-out as a COMMENT.
+"Example gate" run on the head, and posts a COMMENT instead if that run's
+title reads `Approved at <head>`, if a required check other than
+`codeowners-gate` failed or has not passed by then, or if a `reviewer/...` or
+"Security Scan" run is not success while `octo-reviewer[bot]` has an open high
+or medium finding headed with its name. A neutral `reviewer/team-a` with only
+low findings approves. A REQUEST_CHANGES verdict goes out as a COMMENT.
 
 **Every fallback is recorded.** Each fallback the post path takes appends one
 JSON line to `$HUD_ROOT/fallbacks.jsonl` (`scripts/fallbacks.mjs`):

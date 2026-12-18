@@ -77,6 +77,9 @@ const fnGh = ({ runs = [], graphql = null, prFails = false, post = { html_url: '
     if (p.endsWith('/check-runs')) return { status: 0, stdout: JSON.stringify([{ total_count: runs.length, check_runs: runs }]), stderr: '' };
     if (p === 'repos/o/r/pulls/123') return { status: 0, stdout: JSON.stringify({ number: 123, state: 'open', draft: false, merged_at: null, head: { sha: HEAD, ref: 'feat' }, base: { sha: 'b'.repeat(40), ref: 'main', repo: { default_branch: 'main' } }, user: { login: 'someone', type: 'User' }, auto_merge: null }), stderr: '' };
     if (p === 'repos/o/r/pulls/123/reviews' || p === 'repos/o/r/pulls/123/comments') return { status: 0, stdout: '[[]]', stderr: '' };
+    // the base branch's required checks (approve-gate.mjs): none
+    if (p === 'repos/o/r/branches/main') return { status: 0, stdout: JSON.stringify({ name: 'main', protected: false }), stderr: '' };
+    if (p === 'repos/o/r/rules/branches/main') return { status: 0, stdout: '[[]]', stderr: '' };
     if (p.endsWith('/status')) return { status: 0, stdout: JSON.stringify([{ state: 'success', statuses: [] }]), stderr: '' };
     if (p === 'repos/o/r/actions/runs') return { status: 0, stdout: JSON.stringify([{ total_count: 0, workflow_runs: [] }]), stderr: '' };
     return { status: 1, stdout: '', stderr: `HTTP 404 ${p}` };
@@ -96,6 +99,9 @@ function pathGh(mode) {
 const args = process.argv.slice(2);
 if (args[0] === 'pr') process.stdout.write(${JSON.stringify(prView())});
 else if (args[1] === 'graphql') process.stdout.write(${JSON.stringify(threadsReply)});
+else if (args.includes('repos/o/r/pulls/123')) process.stdout.write(JSON.stringify({ number: 123, head: { sha: ${JSON.stringify(HEAD)} }, base: { ref: 'main' } }));
+else if (args.includes('repos/o/r/branches/main')) process.stdout.write(JSON.stringify({ name: 'main', protected: false }));
+else if (args.some((a) => a.startsWith('repos/o/r/rules/branches/main'))) process.stdout.write('[[]]');
 else if (args.some((a) => a.includes('check-runs')) && ${JSON.stringify(mode)} === 'http') { process.stderr.write('gh: HTTP 503: Service Unavailable (https://api.github.com/x)\\n'); process.exitCode = 1; }
 else if (args.some((a) => a.includes('check-runs'))) process.stdout.write(JSON.stringify([{ total_count: 1, check_runs: [{ name: 'Example gate', status: 'completed', conclusion: 'success', output: { title: 'x'.repeat(2 * 1024 * 1024) } }] }]));
 else { process.stderr.write('unexpected ' + args.join(' ') + '\\n'); process.exitCode = 1; }
@@ -143,7 +149,7 @@ test('gate: a fake gh printing past a forced small buffer holds the post, record
 
 test('gate: a downgrade to COMMENT writes gate_downgrade with changed_outcome true', () => {
   const { run, root } = staged({ policy: GATED });
-  const gh = fnGh({ runs: [] });
+  const gh = fnGh({ runs: [{ name: 'Example gate', status: 'in_progress', conclusion: null, output: { title: null } }] });
   const r = send(run, HEAD, { root, runGh: gh, record: () => {}, gate: clock() });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   const recs = ledger(root);
@@ -152,7 +158,7 @@ test('gate: a downgrade to COMMENT writes gate_downgrade with changed_outcome tr
   assert.equal(recs[0].from, 'APPROVE');
   assert.equal(recs[0].to, 'COMMENT');
   assert.equal(recs[0].changed_outcome, true);
-  assert.match(recs[0].reason, /Example gate.*missing/);
+  assert.match(recs[0].reason, /Example gate.*pending/);
 });
 
 test('a gate that passes, and a plain post, write nothing', () => {
