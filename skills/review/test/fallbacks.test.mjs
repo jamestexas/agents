@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { send, stage } from '../scripts/post.mjs';
 import { runGh } from '../scripts/gh-run.mjs';
 import { FALLBACKS_FILE, recordFallback } from '../scripts/fallbacks.mjs';
+import { expectedVerdict, runInputs } from '../scripts/verdict.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HEAD = 'abc123';
@@ -25,12 +26,18 @@ function staged({ policy = POLICY, verdict = 'APPROVE', render = null } = {}) {
   fs.cpSync(path.join(here, 'fixtures', 'good'), run, { recursive: true });
   fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ repo: 'o/r', pr: 123, head: HEAD, phase: 'rendered', verdict, mode: 'default', viewer: 'octo-cat', posted: null }));
   fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify({ state: { value: 'OPEN', open: true }, head: { then: HEAD, now: HEAD, moved: false }, verdict_cap: null }));
-  fs.writeFileSync(path.join(run, 'work', 'findings.json'), '[]');
+  // The findings the verdict stands on (stage and send recompute it).
+  const findings = verdict === 'REQUEST_CHANGES' ? [{ tag: 'Blocking', title: 'nil deref on retry', file_line: 'svc/a.go:41', blast: 'every retry', rows: [1], claims: ['c1'] }]
+    : verdict === 'COMMENT' ? [{ tag: 'Question', title: 'is the retry reachable', file_line: 'svc/a.go:40', blast: 'retries', rows: [2], claims: ['c2'], could_block: true }] : [];
+  fs.writeFileSync(path.join(run, 'work', 'findings.json'), JSON.stringify(findings));
   fs.writeFileSync(path.join(run, 'work', 'post.md'), 'TL;DR: fine.');
   fs.mkdirSync(path.join(run, 'evidence', 'git'), { recursive: true });
   fs.writeFileSync(path.join(run, 'evidence', 'git', 'diff.patch'), PATCH);
   fs.mkdirSync(path.join(run, 'evidence', 'pr'), { recursive: true });
   fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author: 'someone' }, reviews: { status: 'empty', items: [] }, threads: { status: 'ok', items: [] } }));
+  // What `state.mjs finish` writes: the verdict and the digest of its inputs.
+  const inputs = runInputs(run);
+  fs.writeFileSync(path.join(run, 'work', 'verdict.json'), JSON.stringify({ verdict, expected: expectedVerdict({ ...inputs, classified: inputs.classified ?? [] }).verdict, inputs_digest: inputs.inputs_digest }));
   const root = path.join(base, 'hud');
   fs.mkdirSync(root);
   fs.writeFileSync(path.join(root, 'review-policy.md'), render ? policy.replace('own: stage', `own: stage\nrender: ${render}`) : policy);

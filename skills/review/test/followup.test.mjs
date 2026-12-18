@@ -290,6 +290,10 @@ function liveGh(sent, { reviews = [], isDraft = false } = {}) {
   };
 }
 
+// send runs followup.mjs check again; these directories carry no
+// followup.md, so it is stubbed with the draft's verdict as check reports it.
+const drafted = (verdict) => () => ({ ok: true, lines: [], verdict, escalates: verdict === 'FULL REVIEW' });
+
 const staged = (t, o) => {
   const p = postable(t, o);
   const r = stage(p.run, { root: p.root, runCheck: () => true });
@@ -333,7 +337,7 @@ test('post.mjs stage: by default a follow-up is held to followup.mjs check, not 
 test('post.mjs send: posts a follow-up over your own earlier review at this head, as a COMMENT, and records it', (t) => {
   const p = staged(t);
   const sent = [];
-  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent) });
+  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent), checkFollowup: drafted('COMMENT') });
   assert.equal(r.ok, true, r.ok ? '' : r.reasons.join('\n'));
   const post = sent.find((a) => String(a[1]).endsWith('/reviews'));
   assert.ok(post, 'the review was sent');
@@ -346,7 +350,7 @@ test('post.mjs send: posts a follow-up over your own earlier review at this head
 test('post.mjs send: a review of yours after the one followed up is a duplicate; nothing is sent', (t) => {
   const p = staged(t);
   const sent = [];
-  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent, { reviews: [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-06-04T00:00:00Z', commit: { oid: HEAD } }] }), record: () => {} });
+  const r = send(p.run, HEAD, { root: p.root, runGh: liveGh(sent, { reviews: [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-06-04T00:00:00Z', commit: { oid: HEAD } }] }), record: () => {}, checkFollowup: drafted('COMMENT') });
   assert.equal(r.ok, false);
   assert.match(r.reasons[0], /you already posted APPROVED at this head/);
   assert.ok(!sent.some((a) => String(a[1]).endsWith('/reviews')), 'nothing was sent');

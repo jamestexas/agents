@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { diffLines, parsePolicy, rollupChecks, send, stage, withMarker } from '../scripts/post.mjs';
 import { matchName } from '../scripts/approve-gate.mjs';
+import { expectedVerdict, runInputs } from '../scripts/verdict.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const HEAD = 'abc123';
@@ -26,22 +27,40 @@ const PATCH = [
 ].join('\n');
 const POLICY = '---\nprefix: "[bot] "\ndiscuss_only: [quiet*, other]\nown: stage\n---\n\n# prose for the model\n';
 
-function runDir({ state = {}, fresh = {}, findings = [], body = 'TL;DR: fine.', author = 'someone', policy = POLICY, context = {}, recheck = null } = {}) {
+// The findings a verdict stands on when a test does not give its own: the
+// verdict is recomputed at stage and send, so a COMMENT needs a Question
+// that could block, a REQUEST_CHANGES a posted Blocking finding (both off
+// the diff, so they add a body bullet and no inline comment).
+const QUESTION = { tag: 'Question', title: 'is the retry reachable', file_line: 'svc/a.go:40', blast: 'retries', rows: [2], claims: ['c2'], could_block: true };
+const BLOCKER = { tag: 'Blocking', title: 'nil deref on retry', file_line: 'svc/a.go:41', blast: 'every retry', rows: [1], claims: ['c1'] };
+const findingsFor = (verdict) => (verdict === 'COMMENT' ? [QUESTION] : verdict === 'REQUEST_CHANGES' ? [BLOCKER] : []);
+// A commit of the PR's, for settlement records to cite.
+const SHA = `abc1234${'0'.repeat(33)}`;
+
+function runDir({ state = {}, fresh = {}, findings, body = 'TL;DR: fine.', author = 'someone', policy = POLICY, context = {}, recheck = null, settlements = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-post-'));
   const run = path.join(base, 'run');
   fs.cpSync(path.join(here, 'fixtures', 'good'), run, { recursive: true });
-  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify({ repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'APPROVE', mode: 'default', viewer: 'me', posted: null, ...state }));
+  const st = { repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'APPROVE', mode: 'default', viewer: 'me', posted: null, ...state };
+  fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify(st));
   fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify({ state: { value: 'OPEN', open: true }, head: { then: HEAD, now: HEAD, moved: false }, verdict_cap: null, ...fresh }));
-  fs.writeFileSync(path.join(run, 'work', 'findings.json'), JSON.stringify(findings));
+  fs.writeFileSync(path.join(run, 'work', 'findings.json'), JSON.stringify(findings ?? findingsFor(st.verdict)));
   if (body !== null) fs.writeFileSync(path.join(run, 'work', 'post.md'), body);
+  if (settlements) fs.writeFileSync(path.join(run, 'work', 'settlements.json'), JSON.stringify(settlements));
   fs.mkdirSync(path.join(run, 'evidence', 'git'), { recursive: true });
   fs.writeFileSync(path.join(run, 'evidence', 'git', 'diff.patch'), PATCH);
+  fs.mkdirSync(path.join(run, 'evidence', 'probes', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(run, 'evidence', 'probes', 'core', 'commits.out'), `${SHA} add the nil check\n`);
   fs.mkdirSync(path.join(run, 'evidence', 'pr'), { recursive: true });
   fs.writeFileSync(path.join(run, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, reviews: { status: 'empty', items: [] }, threads: { status: 'ok', items: [] }, ...context }));
   if (recheck) {
     fs.mkdirSync(path.join(run, 'recheck', 'evidence', 'pr'), { recursive: true });
     fs.writeFileSync(path.join(run, 'recheck', 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author }, reviews: { status: 'empty', items: [] }, threads: { status: 'ok', items: [] }, ...recheck }));
   }
+  // What `state.mjs finish` writes: the verdict and the digest of its inputs.
+  const inputs = runInputs(run);
+  const e = expectedVerdict({ ...inputs, classified: inputs.classified ?? [], mode: st.mode });
+  fs.writeFileSync(path.join(run, 'work', 'verdict.json'), JSON.stringify({ verdict: st.verdict, expected: e.verdict, reasons: e.reasons, inputs_digest: inputs.inputs_digest }));
   const root = path.join(base, 'hud');
   fs.mkdirSync(root);
   if (policy !== null) fs.writeFileSync(path.join(root, 'review-policy.md'), policy);
@@ -423,24 +442,31 @@ const thread = (over = {}, first = {}) => ({ path: 'svc/a.go', line: 11, state: 
 const reviewsOf = (...items) => ({ reviews: { status: 'ok', items } });
 // The policy key that lets a Settles line go over another person's changes-requested.
 const OPT_IN = POLICY.replace('own: stage', 'own: stage\nsettles_overrides_changes_requested: true');
+// Settlement records (work/settlements.json): the judgment that a commit
+// settles the objection, with the reference post.mjs checks. The body's
+// Settles line is the one the records generate.
+const CR_RECORD = { login: 'octo-reviewer', objection_id: 'https://example.test/rv/1', evidence: { kind: 'commit', ref: 'abc1234' }, why: 'the nil check is in' };
+const T_RECORD = { ...CR_RECORD, objection_id: 'https://example.test/t/1' };
+const SETTLES_LINE = 'Settles @octo-reviewer: the nil check is in (abc1234)';
+const byRecords = (who) => new RegExp(`${who}'s changes-requested stands; add a record to work/settlements\\.json for each of ${who}'s objections`);
 
 test('stage: an APPROVE over another reviewer\'s changes-requested (older head) is refused; opted in, a Settles line passes', () => {
   const refused = stage(runDir({ context: reviewsOf(cr()) }).run, { root: runDir().root, runCheck: ok });
   assert.equal(refused.ok, false);
-  assert.match(refused.reasons.join('\n'), /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`, or post COMMENT\/REQUEST_CHANGES/);
-  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.' });
+  assert.match(refused.reasons.join('\n'), byRecords('octo-reviewer'));
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), settlements: [CR_RECORD], body: `TL;DR: fine.\n\n${SETTLES_LINE}` });
   const r = stage(run, { root, runCheck: ok });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   assert.deepEqual(r.payload.objections, [{ login: 'octo-reviewer', kind: 'changes_requested', url: 'https://example.test/rv/1' }]);
 });
 
-test('stage: a login merely mentioned, or a longer login that starts the same, does not settle', () => {
-  for (const body of ['TL;DR: fine. octo-reviewer asked for a nil check.', 'TL;DR: fine.\nSettles @octo-reviewer-two: other.', 'TL;DR: fine.\nSettles @octo-reviewer:', 'TL;DR: fine. Settles @octo-reviewer: mid-line.']) {
-    const { run, root } = runDir({ context: reviewsOf(cr()), body });
+test('stage: a login merely mentioned, a longer login, or a Settles line with no record does not settle', () => {
+  for (const body of ['TL;DR: fine. octo-reviewer asked for a nil check.', 'TL;DR: fine.\nSettles @octo-reviewer-two: other.', 'TL;DR: fine.\nSettles @octo-reviewer:', 'TL;DR: fine. Settles @octo-reviewer: mid-line.', `TL;DR: fine.\n${SETTLES_LINE}`]) {
+    const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), body });
     assert.equal(stage(run, { root, runCheck: ok }).ok, false, body);
   }
-  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), body: 'TL;DR: fine.\n- settles @Octo-Reviewer : fixed in abc.' });
-  assert.equal(stage(run, { root, runCheck: ok }).ok, true, 'a bullet, any case, spaces before the colon');
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr()), settlements: [CR_RECORD], body: `TL;DR: fine.\n- ${SETTLES_LINE}` });
+  assert.equal(stage(run, { root, runCheck: ok }).ok, true, 'the generated line, as a bullet too');
 });
 
 test('stage: a later APPROVED or DISMISSED clears it; a later COMMENTED does not; bots and the author never count', () => {
@@ -461,7 +487,7 @@ test('stage: an unresolved thread another person started is an objection; resolv
   const run1 = runDir({ context: { threads: { status: 'ok', items: [thread(), thread({}, { url: 'https://example.test/t/2' })] } } });
   const r = stage(run1.run, { root: run1.root, runCheck: ok });
   assert.equal(r.ok, false);
-  assert.match(r.reasons.join('\n'), /octo-reviewer's 2 open thread\(s\) stand; settle it/);
+  assert.match(r.reasons.join('\n'), /octo-reviewer's 2 open thread\(s\) stand; add a record to work\/settlements\.json/);
   for (const t of [thread({ state: 'resolved', resolved: true }), thread({ outdated: true }), thread({}, { author: 'someone' }), thread({}, { author: 'scanner[bot]' })]) {
     const { run, root } = runDir({ context: { threads: { status: 'ok', items: [t] } } });
     assert.equal(stage(run, { root, runCheck: ok }).ok, true, JSON.stringify(t));
@@ -492,13 +518,15 @@ test('stage: COMMENT and REQUEST_CHANGES are never refused by the objection rule
 });
 
 test('stage: a render that drops the Settles line gets it added back', () => {
-  const { run, root } = runDir({ policy: RENDER.replace('own: stage', 'own: stage\nsettles_overrides_changes_requested: true'), context: reviewsOf(cr()), body: 'TL;DR: fine.\n\nSettles @octo-reviewer: fixed in abc1234.' });
+  const { run, root } = runDir({ policy: RENDER.replace('own: stage', 'own: stage\nsettles_overrides_changes_requested: true'), context: reviewsOf(cr()), settlements: [CR_RECORD], body: `TL;DR: fine.\n\n${SETTLES_LINE}` });
   const p = stage(run, { root, runCheck: ok, runRender: () => ({ status: 0, stdout: 'Themed.' }) }).payload;
-  assert.match(p.body, /^\[bot\] Themed\.\n\nSettles @octo-reviewer: fixed in abc1234\.$/);
+  assert.equal(p.body, `[bot] Themed.\n\n${SETTLES_LINE}`);
   assert.equal(p.render.restored, 1);
 });
 
-const liveCR = (over = {}) => ({ author: { login: 'octo-reviewer' }, state: 'CHANGES_REQUESTED', submittedAt: '2000-01-01T00:00:00Z', commit: { oid: 'older1' }, ...over });
+// The same review cr() describes, as `gh pr view --json reviews` gives it:
+// no url, so send knows it by login and submission time.
+const liveCR = (over = {}) => ({ author: { login: 'octo-reviewer' }, state: 'CHANGES_REQUESTED', submittedAt: '2026-01-01T00:00:00Z', commit: { oid: 'older1' }, ...over });
 const liveThread = (over = {}) => ({ isResolved: false, isOutdated: false, path: 'svc/a.go', line: 11, comments: { nodes: [{ author: { login: 'octo-reviewer', __typename: 'User' }, url: 'https://example.test/t/1', createdAt: '2000-01-01T00:00:00Z' }] }, ...over });
 
 test('send: a changes-requested that landed after staging is refused, even with the login named loosely', () => {
@@ -507,26 +535,26 @@ test('send: a changes-requested that landed after staging is refused, even with 
   const gh = fakeGh({ reviews: [liveCR({ submittedAt: later })] });
   const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
   assert.equal(r.ok, false);
-  assert.match(r.reasons.join('\n'), /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`/);
+  assert.match(r.reasons.join('\n'), byRecords('octo-reviewer'));
   assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
 });
 
 test('send: an older live changes-requested, unsettled, is refused; opted in and settled (behind the prefix) it posts', () => {
   const r = sendTo(staged(), HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
   assert.match(r.reasons.join('\n'), /octo-reviewer's changes-requested stands/);
-  const settled = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: 'Settles @octo-reviewer: fixed in abc1234.\n\nTL;DR: fine.' });
+  const settled = staged({ policy: OPT_IN, context: reviewsOf(cr()), settlements: [CR_RECORD], body: `${SETTLES_LINE}\n\nTL;DR: fine.` });
   const ok2 = sendTo(settled, HEAD, { runGh: fakeGh({ reviews: [liveCR()] }), record: () => {} });
   assert.equal(ok2.ok, true, JSON.stringify(ok2.reasons));
 });
 
 // ---- a Settles line over another person's changes-requested needs the policy's opt-in
 
-const SETTLED = 'TL;DR: fine.\n\nSettles @octo-reviewer: the nil check is in abc1234.';
+const SETTLED = `TL;DR: fine.\n\n${SETTLES_LINE}`;
 const heldBy = /octo-reviewer's changes-requested stands, and a Settles line does not approve over another person's changes-requested.*post COMMENT or REQUEST_CHANGES.*ask octo-reviewer to re-review or dismiss their review.*settles_overrides_changes_requested: true/;
 
 test('stage: by default an APPROVE with a Settles line over another person\'s changes-requested is refused, naming them and the ways on', () => {
   for (const c of [cr({ commit: HEAD }), cr()]) {
-    const { run, root } = runDir({ context: reviewsOf(c), body: SETTLED });
+    const { run, root } = runDir({ context: reviewsOf(c), settlements: [CR_RECORD], body: SETTLED });
     const r = stage(run, { root, runCheck: ok });
     assert.equal(r.ok, false, `at ${c.commit}`);
     assert.match(r.reasons.join('\n'), heldBy);
@@ -534,13 +562,13 @@ test('stage: by default an APPROVE with a Settles line over another person\'s ch
 });
 
 test('stage: with settles_overrides_changes_requested: true the Settles line goes over it, as before', () => {
-  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr({ commit: HEAD })), body: SETTLED });
+  const { run, root } = runDir({ policy: OPT_IN, context: reviewsOf(cr({ commit: HEAD })), settlements: [CR_RECORD], body: SETTLED });
   const r = stage(run, { root, runCheck: ok });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
 });
 
 test('stage: by default a Settles line still settles another person\'s open thread', () => {
-  const { run, root } = runDir({ context: { threads: { status: 'ok', items: [thread()] } }, body: SETTLED });
+  const { run, root } = runDir({ context: { threads: { status: 'ok', items: [thread()] } }, settlements: [T_RECORD], body: SETTLED });
   const r = stage(run, { root, runCheck: ok });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   assert.deepEqual(r.payload.objections.map((o) => o.kind), ['thread']);
@@ -548,7 +576,7 @@ test('stage: by default a Settles line still settles another person\'s open thre
 
 test('stage: COMMENT and REQUEST_CHANGES with a Settles line over a changes-requested are never refused by the opt-in rule', () => {
   for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
-    const { run, root } = runDir({ state: { verdict }, context: reviewsOf(cr({ commit: HEAD })), body: SETTLED });
+    const { run, root } = runDir({ state: { verdict }, context: reviewsOf(cr({ commit: HEAD })), settlements: [CR_RECORD], body: SETTLED });
     const r = stage(run, { root, runCheck: ok });
     assert.equal(r.ok, true, `${verdict}: ${JSON.stringify(r.reasons)}`);
   }
@@ -556,30 +584,30 @@ test('stage: COMMENT and REQUEST_CHANGES with a Settles line over a changes-requ
 
 test('send: by default an APPROVE with a Settles line over a live changes-requested is refused; nothing is posted', () => {
   // staged opted in, then the policy no longer opts in: send reads the policy as it is now
-  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: SETTLED });
+  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), settlements: [CR_RECORD], body: SETTLED });
   fs.writeFileSync(path.join(rootOf.get(run), 'review-policy.md'), POLICY);
   const gh = fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] });
   const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
   assert.equal(r.ok, false);
   assert.match(r.reasons.join('\n'), heldBy);
   assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
-  // a changes-requested that landed after staging, over a body that settles by line
-  const late = staged({ body: SETTLED });
-  const r2 = sendTo(late, HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
-  assert.match(r2.reasons.join('\n'), heldBy);
+  // a changes-requested that landed after staging: no record names it
+  const late = staged();
+  const r2 = sendTo(late, HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD }, submittedAt: '2026-02-01T00:00:00Z' })] }), record: () => {} });
+  assert.match(r2.reasons.join('\n'), byRecords('octo-reviewer'));
 });
 
 test('send: opted in, an APPROVE with a Settles line over a live changes-requested posts', () => {
-  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), body: SETTLED });
+  const run = staged({ policy: OPT_IN, context: reviewsOf(cr()), settlements: [CR_RECORD], body: SETTLED });
   const r = sendTo(run, HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
 });
 
 test('send: by default a Settles line still settles a live open thread; a COMMENT over a changes-requested posts', () => {
-  const r = sendTo(staged({ body: SETTLED }), HEAD, { runGh: fakeGh({ threads: [liveThread()] }), record: () => {} });
+  const r = sendTo(staged({ context: { threads: { status: 'ok', items: [thread()] } }, settlements: [T_RECORD], body: SETTLED }), HEAD, { runGh: fakeGh({ threads: [liveThread()] }), record: () => {} });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   for (const verdict of ['COMMENT', 'REQUEST_CHANGES']) {
-    const c = sendTo(staged({ state: { verdict }, body: SETTLED }), HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
+    const c = sendTo(staged({ state: { verdict }, context: reviewsOf(cr()), settlements: [CR_RECORD], body: SETTLED }), HEAD, { runGh: fakeGh({ reviews: [liveCR({ commit: { oid: HEAD } })] }), record: () => {} });
     assert.equal(c.ok, true, `${verdict}: ${JSON.stringify(c.reasons)}`);
   }
 });
@@ -653,8 +681,8 @@ test('send over REST: a live changes-requested and a failing check refuse the ap
 
 test('send over REST: a thread another person started refuses an APPROVE, Settles line or not; a COMMENT posts', () => {
   const reviewComments = [restComment(1, 'octo-reviewer'), restComment(2, 'someone', { in_reply_to_id: 1 })];
-  for (const body of ['TL;DR: fine.', 'TL;DR: fine.\n\nSettles @octo-reviewer: answered in the thread']) {
-    const r = sendTo(staged({ body }), HEAD, { runGh: limitedGh({ reviewComments }), record: () => {} });
+  for (const over of [{}, { context: { threads: { status: 'ok', items: [thread()] } }, settlements: [T_RECORD], body: SETTLED }]) {
+    const r = sendTo(staged(over), HEAD, { runGh: limitedGh({ reviewComments }), record: () => {} });
     assert.equal(r.ok, false);
     assert.match(r.reasons.join('\n'), /octo-reviewer started 1 review thread\(s\) whose resolved state could not be read/);
   }
@@ -743,7 +771,7 @@ test('bot_marker: stage then send ends every posted body with the marker exactly
 test('bot_marker: a follow-up comment ends with the marker once', () => {
   const { run } = stagedFollowup();
   const gh = fakeGh({ post: { html_url: 'https://example.test/r/2', state: 'COMMENTED' } });
-  const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
+  const r = sendTo(run, HEAD, { runGh: gh, record: () => {}, checkFollowup: () => ({ ok: true, lines: [], verdict: 'COMMENT', escalates: false }) });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   const bodies = postedBodies(gh);
   assert.equal(bodies.length, 1);
@@ -751,7 +779,7 @@ test('bot_marker: a follow-up comment ends with the marker once', () => {
 });
 
 test('bot_marker: the REST fallback path posts the marker too', () => {
-  const run = staged({ policy: MARKED, state: { verdict: 'COMMENT' }, findings: [finding()] });
+  const run = staged({ policy: MARKED, state: { verdict: 'COMMENT' }, findings: [finding(), QUESTION] });
   const gh = limitedGh();
   const r = sendTo(run, HEAD, { runGh: gh, record: () => {} });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
@@ -1004,7 +1032,7 @@ test('parsePolicy: request_changes defaults to allow; an unknown value fails clo
 });
 
 test('request_changes: comment: stage previews COMMENT and send posts COMMENT, body and findings kept, reason recorded', () => {
-  const run = staged({ policy: RC('comment'), state: { verdict: 'REQUEST_CHANGES' }, findings: [finding()] });
+  const run = staged({ policy: RC('comment'), state: { verdict: 'REQUEST_CHANGES' }, findings: [finding(), BLOCKER] });
   const payload = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.payload.json'), 'utf8'));
   assert.equal(payload.event, 'COMMENT');
   assert.equal(payload.downgraded, 'policy request_changes: comment');
@@ -1039,7 +1067,7 @@ test('request_changes: an unknown value posts COMMENT and warns', () => {
 
 test('request_changes unset or allow: REQUEST_CHANGES posts byte for byte as before', () => {
   for (const policy of [POLICY, RC('allow')]) {
-    const run = staged({ policy, state: { verdict: 'REQUEST_CHANGES' }, findings: [finding()] });
+    const run = staged({ policy, state: { verdict: 'REQUEST_CHANGES' }, findings: [finding(), BLOCKER] });
     const payload = JSON.parse(fs.readFileSync(path.join(run, 'work', 'post.payload.json'), 'utf8'));
     assert.equal(payload.event, 'REQUEST_CHANGES');
     assert.ok(!('downgraded' in payload), 'no new payload key');

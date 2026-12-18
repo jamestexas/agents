@@ -7,11 +7,14 @@
 //                                 write work/post.payload.json, print it
 //   post.mjs <run> send <head>    post the staged payload, if the live PR is
 //                                 still open at <head>; record it in state.json
+//   post.mjs <run> settles        print the Settles lines work/settlements.json
+//                                 generates, for work/post.md to carry verbatim
 //
 // What the model still writes is the body, work/post.md: the summary's
 // TL;DR, verdict and next steps in the policy's shape, with any new activity
-// on the PR already weighed. Everything here is a check on it, not a
-// judgement of it.
+// on the PR already weighed; and its judgments, in files: the findings, and
+// the settlement records. Everything here computes what follows from them
+// (post-gates.mjs) and refuses a mismatch; none of it is a judgement.
 //
 // stage refuses, naming every reason, when:
 //   - the run has not rendered, or was a --fast first look (PRELIMINARY), or
@@ -21,35 +24,61 @@
 //   - check.mjs fails;
 //   - work/freshness.json is missing, or says the PR closed or the head moved;
 //   - there is no posting policy, or the PR's author is discuss-only in it;
-//   - work/post.md is missing or empty;
+//   - work/post.md is missing or empty, or states a verdict on its
+//     **Verdict** line (verdict.mjs parseVerdict) other than the run's;
+//   - the verdict, recomputed, is not the run's (post-gates.mjs
+//     verdictRefusals): work/verdict.json missing, disagreeing with
+//     state.json, or stale (its inputs_digest is not the digest of
+//     findings.json and the PR context now); or expectedVerdict over the
+//     newest PR read (the recheck's context when there is one, else the
+//     run's) gives another verdict. An APPROVE the findings allow but an
+//     objection holds is left to the objection refusals below;
+//   - a finding that would post has a thread on its lines that the snapshot
+//     did not hold (postable.mjs reclassify), and the finding neither names
+//     it in raised_in nor lists it in not_raised_in: the reviewer re-triages;
 //   - a person (not a bot) reviewed or opened a thread since the run read the
-//     PR, and work/post.md does not name them: the operator okayed the review
-//     they saw, so what came in after goes back to them and into the body;
+//     PR, and the body does not name them (logins.mjs: bounded, any case),
+//     checked on work/post.md and again on the final, rendered body: the
+//     operator okayed the review they saw, so what came in after goes back
+//     to them and into the body;
+//   - work/settlements.json does not validate (objections.mjs
+//     validateSettlements: each record's evidence must exist in the run's
+//     evidence index and belong to that objection), or the body's Settles
+//     lines are not exactly the ones the records generate (checkSettleLines),
+//     whatever the verdict: the lines are public;
 //   - the verdict is APPROVE and another person (not the operator, not the
-//     author, not a bot) holds a standing objection that work/post.md does
-//     not settle: their latest review that took a position is
+//     author, not a bot) holds a standing objection no valid settlement
+//     record settles: their latest review that took a position is
 //     CHANGES_REQUESTED (at any head; COMMENTED does not clear it), or a
-//     thread they started is unresolved and not outdated. A line
-//     `Settles @<login>: <why>` settles every objection of that login, except
-//     a changes-requested, which it goes over only when the policy sets
-//     `settles_overrides_changes_requested: true`; one refusal per login
-//     otherwise. Read from the recheck's PR context when
-//     there is one, else the run's; unreadable threads refuse the approval
-//     too. Skipped when a failed check caps the approval at COMMENT anyway.
-//     See scripts/objections.mjs.
+//     thread they started is unresolved and not outdated. Each objection
+//     needs its own record; a changes-requested is gone over only when the
+//     policy sets `settles_overrides_changes_requested: true`; one refusal
+//     per login otherwise. Read from the recheck's PR context when there is
+//     one, else the run's; unreadable threads refuse the approval too.
+//     Skipped when a failed check caps the approval at COMMENT anyway. See
+//     scripts/objections.mjs;
+//   - the final body or an inline comment carries what stays in the run: a
+//     reviewer-only finding's title, a claim id, a ledger row, a run file's
+//     name or an internal heading (post-gates.mjs publicLeaks).
 // The event is the run's verdict, capped at COMMENT when freshness saw a
 // failed check, unless the policy says `failed_checks: cap_if_automerge` and
 // auto-merge is off on the PR: then nothing merges on the approval alone, the
-// approval stands, and the body names the failing checks. Each posted finding becomes an inline comment on its first
+// approval stands, and the body names the failing checks (post-gates.mjs
+// failedCheckDecision). A COMMENT made from an approval this way opens, after
+// the prefix, with `**Approval withheld: a check failed at this commit**`.
+// Each posted finding becomes an inline comment on its first
 // line when that line is in the diff, and a bullet in the body otherwise:
 // GitHub refuses a review whose comment sits off the diff.
 //
 // A follow-up directory (state.json mode `followup`, from followup.mjs) is
 // staged by its own rules: followup.mjs check instead of check.mjs, refused
-// for FULL REVIEW or a moved head, and always a COMMENT with no inline
-// comments (an APPROVE verdict is posted as a comment and says so). send
-// lets it through over the operator's own review at this head, the one it
-// follows up, and records it in the follow-up's state.json.
+// for FULL REVIEW (recorded, or the draft's as check reads it now), a draft
+// whose verdict changed since finish, or a moved head, and always a COMMENT
+// with no inline comments (an APPROVE verdict is posted as a comment that
+// opens with `**Approval withheld: a follow-up never approves**`). send runs
+// followup.mjs check again with the same refusals, lets it through over the
+// operator's own review at this head, the one it follows up, and records it
+// in the follow-up's state.json.
 //
 // send refuses any APPROVE while the live PR is a draft.
 //
@@ -63,14 +92,23 @@
 // send also asks again what stage asked, against the policy as it is now and
 // the live PR, so a payload staged earlier cannot carry a post past a rule
 // that has since come to apply: no policy, or the author discuss-only in it,
-// or the operator's own PR under `own: stage`; a person who reviewed since the
-// run read the PR and whom the staged body does not name; and, for an
-// approval, a check failing now that the payload did not weigh (stage would
-// cap it, or name it with auto-merge off), and another person's standing
-// objection on the live PR (its reviews, and its review threads over GraphQL)
-// that the staged body does not settle with a `Settles @<login>:` line, so a
-// changes-requested that landed after staging is caught however loosely the
-// body names them. Threads that cannot be read refuse an approval, never a
+// or the operator's own PR under `own: stage`; the verdict recomputed from
+// the run's files (as stage does), and the payload's inputs_digest and event
+// against the run's; the staged body's Settles lines against the records,
+// and its content against the public-content gate; a person who reviewed
+// since the run read the PR, or one the payload's new activity lists, whom
+// the staged body does not name; and, for an approval, the failed-check
+// decision made again with the policy as it is now and auto-merge as the
+// live PR reads, a check failing now that the payload did not weigh (stage
+// would cap it, or name it with auto-merge off), and another person's
+// standing objection on the live PR (its reviews, and its review threads
+// over GraphQL) that no settlement record settles, so a changes-requested
+// that landed after staging is caught. The live read carries each thread's
+// first comment only, so records are validated against the staged run's
+// evidence index and matched to live objections by objectionId (a live
+// changes-requested read without a url is the staged one by the same login
+// submitted at the same moment); a record whose objection no longer stands
+// is set aside. Threads that cannot be read refuse an approval, never a
 // COMMENT or REQUEST_CHANGES. When GraphQL refuses (`gh pr view` reads it
 // too), the live PR and its threads are read over REST (rest-fallback.mjs) in
 // the same shape; REST has no thread resolution, so another person's thread
@@ -90,10 +128,10 @@
 //                                # the failing checks in the body
 //   render: node ~/bin/theme.mjs # optional: rewrites the body (below)
 //   settles_overrides_changes_requested: false
-//                                # true: a `Settles @<login>:` line lets an
-//                                # APPROVE go over that person's standing
+//                                # true: a settlement record lets an APPROVE
+//                                # go over that person's standing
 //                                # CHANGES_REQUESTED review. false (default):
-//                                # it settles their open threads only, and the
+//                                # records settle open threads only, and the
 //                                # approval is refused until they re-review or
 //                                # their review is dismissed
 //   bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
@@ -146,9 +184,12 @@ import { fileURLToPath } from 'node:url';
 import { classifyChecks, REVIEW_GATED } from './freshness.mjs';
 import { check as followupCheck } from './followup.mjs';
 import { postedAtHead } from './posted-at-head.mjs';
-import { classify, lineRange } from './postable.mjs';
+import { classify, lineRange, runEvidenceIndex } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
-import { fromContext, fromLiveReviews, fromLiveThreads, refusals, settledIn, settleLines, standingObjections, THREADS_QUERY } from './objections.mjs';
+import { checkSettleLines, fromContext, fromLiveReviews, fromLiveThreads, readSettlements, refusals, settlementLines, standingObjections, THREADS_QUERY, validateSettlements } from './objections.mjs';
+import { parseVerdict, VERDICTS } from './verdict.mjs';
+import { mentions, missingMentions } from './logins.mjs';
+import { contexts, failedCheckDecision, knownClaimIds, lineRefusals, NOTES, objectionsIn, recheckRefusals, recordsForLive, reviewLeaks, settleRefusals, verdictRefusals, withNote, withStagedIds } from './post-gates.mjs';
 import { approvalGate, gateConfigured } from './approve-gate.mjs';
 import { runGh } from './gh-run.mjs';
 import { livePr as restLivePr, liveThreads as restLiveThreads, readPull, RestError } from './rest-fallback.mjs';
@@ -253,7 +294,8 @@ export function outgoing(policy, review) {
   if (!marker) return review;
   return { ...review, body: withMarker(marker, review.body), ...(Array.isArray(review.comments) ? { comments: review.comments.map((c) => ({ ...c, body: withMarker(marker, c.body) })) } : {}) };
 }
-const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUEST_CHANGES' };
+// The verdicts a review posts: verdict.mjs's vocabulary, less PRELIMINARY (never posted).
+const EVENTS = new Set(VERDICTS.filter((v) => v !== 'PRELIMINARY'));
 
 /**
  * The payload for a run, or the reasons it may not be posted.
@@ -262,7 +304,7 @@ const EVENTS = { APPROVE: 'APPROVE', COMMENT: 'COMMENT', REQUEST_CHANGES: 'REQUE
 export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), runCheck, autoMerge = defaultAutoMerge, runRender = defaultRender } = {}) {
   const reasons = [];
   const s = readJSON(path.join(run, 'state.json')) ?? {};
-  if (s.mode === 'followup') return stageFollowup(run, s, { root, runCheck: runCheck ?? ((d) => followupCheck(d).ok) });
+  if (s.mode === 'followup') return stageFollowup(run, s, { root, runCheck: runCheck ?? followupCheck });
   runCheck ??= defaultCheck;
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the run has not rendered (phase ${s.phase ?? 'unknown'})`);
   if (s.verdict === 'PRELIMINARY' || s.mode === 'fast') reasons.push('a --fast first look (PRELIMINARY) is never posted');
@@ -287,56 +329,88 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
 
   const body = readText(path.join(run, 'work', 'post.md'))?.trim();
   if (!body) reasons.push('no work/post.md: the body is written before staging');
+  const prefix = policy?.prefix ?? '';
+  const unprefixed = (b) => (prefix && String(b).startsWith(prefix) ? String(b).slice(prefix.length) : String(b));
 
   // What another person reviewed or asked since the run read the PR. The
   // operator okayed the review they saw, so the body must show this was
-  // weighed: it names each such reviewer. Plain PR comments and bots do not
-  // count; they rarely change a verdict and would make every post a roll call.
+  // weighed: it names each such reviewer (logins.mjs: bounded, any case, so
+  // @annette does not name ann). Plain PR comments and bots do not count;
+  // they rarely change a verdict and would make every post a roll call.
   const newActivity = (fresh?.activity ?? []).filter((a) => (a.kind === 'review' || a.kind === 'thread') && !isBot(a));
+  const required = [...new Set(newActivity.map((a) => a.author).filter(Boolean))];
   if (body) {
     const by = new Map();
     for (const a of newActivity) by.set(a.author, (by.get(a.author) ?? 0) + 1);
-    for (const [who, n] of by) {
-      if (!body.includes(who)) reasons.push(`${who} posted ${n} item(s) since the review, and work/post.md does not name them; show them to the operator, then weigh them in the body`);
+    for (const who of missingMentions(body, required, { at: false })) {
+      reasons.push(`${who} posted ${by.get(who)} item(s) since the review, and work/post.md does not name them; show them to the operator, then weigh them in the body`);
     }
   }
 
-  const verdict = EVENTS[s.verdict];
+  const verdict = EVENTS.has(s.verdict) ? s.verdict : undefined;
   if (!verdict && s.verdict !== 'PRELIMINARY') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
+  // A body whose own verdict line says something else (verdict.mjs's parser).
+  const said = body ? parseVerdict(body) : null;
+  if (verdict && said && said !== verdict) reasons.push(`work/post.md states ${said} on its **Verdict** line, but the run's verdict is ${verdict}; the body is written for the verdict, never the other way round`);
 
-  // Another reviewer's standing objection: an approval goes over it only when
-  // the body names it and says why it is settled. The recheck's context is
-  // the newer read of the PR when there is one. A cap that will turn this
-  // approval into a COMMENT whatever happens makes the question moot.
+  // The verdict, recomputed: verdict.json present, current and agreeing with
+  // state.json, and the one the findings give over the newest PR read.
+  const settlesChangesRequested = policy?.settles_overrides_changes_requested === true;
+  const { settlements, error: settleError } = readSettlements(run);
+  if (settleError) reasons.push(settleError);
+  const index = runEvidenceIndex(run);
+  const { recheck: recheckContext } = contexts(run);
+  const ctx = recheckContext ?? context;
+  const findings = readJSON(path.join(run, 'work', 'findings.json'));
+  let inputsDigest = null;
+  if (verdict && s.mode !== 'prior-only' && s.mode !== 'fast') {
+    const v = verdictRefusals(run, { state: s, settlements, index, settlesChangesRequested });
+    reasons.push(...v.reasons);
+    inputsDigest = v.inputs_digest;
+  }
+  // A thread opened on a finding's lines after the snapshot: the reviewer
+  // decides whether it raises the same point; nothing posts it silently.
+  reasons.push(...recheckRefusals(findings, context, recheckContext));
+
+  // Settlement records: validated against the standing objections and the
+  // evidence index whatever the verdict, since the lines they generate are
+  // public; and the body's Settles lines exactly the generated ones.
+  const standing = objectionsIn(ctx, { viewer: s.viewer ?? null, head: s.head ?? null });
+  const settled = settleRefusals({ body: body ?? null, where: 'work/post.md', settlements, objections: standing, index, settlesChangesRequested });
+  reasons.push(...settled.reasons);
+
+  // Another reviewer's standing objection: an approval goes over it only by
+  // a valid settlement record. The recheck's context is the newer read of
+  // the PR when there is one. A cap that will turn this approval into a
+  // COMMENT whatever happens makes the question moot.
   const surelyCapped = fresh?.verdict_cap === 'COMMENT' && policy?.failed_checks === 'cap';
   let objections = null;
   if (verdict === 'APPROVE' && !surelyCapped) {
-    const recheckContext = readJSON(path.join(run, 'recheck', 'evidence', 'pr', 'context.json'));
-    const ctx = recheckContext ?? context;
     if (!ctx) reasons.push('no PR context to check other reviewers\' objections against; not approving blind');
     else {
-      const c = fromContext(ctx);
-      if (!c.threadsKnown) reasons.push(`could not read review threads (${ctx.threads?.status ?? 'missing'}); not approving blind`);
-      objections = standingObjections({ reviews: c.reviews, threads: c.threads, viewer: s.viewer ?? null, author: c.author ?? author, head: s.head ?? null });
-      if (body) reasons.push(...refusals(settledIn(body, objections, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true }).unsettled));
+      if (!fromContext(ctx).threadsKnown) reasons.push(`could not read review threads (${ctx.threads?.status ?? 'missing'}); not approving blind`);
+      objections = standing;
+      reasons.push(...refusals(settled.unsettled, { records: true }));
     }
   }
   if (reasons.length) return { ok: false, reasons };
 
   const failing = Array.isArray(fresh.checks?.failing) ? fresh.checks.failing : [];
-  const failedCap = fresh.verdict_cap === 'COMMENT' && verdict === 'APPROVE';
+  const failed = fresh.verdict_cap === 'COMMENT';
   // Asked only when it decides something. Unknown counts as on: the cap is
   // the safe side, and send asks again before posting.
   const prRef = `${s.repo}#${s.pr}`;
-  const auto = failedCap && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr, (why) => recordFallback({ kind: 'rest_recheck', pr: prRef, head: s.head, from: 'GraphQL (gh pr view autoMergeRequest)', to: 'REST', reason: why, changed_outcome: false }, { root })) : undefined;
-  const overFailing = failedCap && auto === false;
-  const capEvent = failedCap && !overFailing ? 'COMMENT' : verdict;
+  const auto = failed && verdict === 'APPROVE' && policy.failed_checks === 'cap_if_automerge' ? autoMerge(s.repo, s.pr, (why) => recordFallback({ kind: 'rest_recheck', pr: prRef, head: s.head, from: 'GraphQL (gh pr view autoMergeRequest)', to: 'REST', reason: why, changed_outcome: false }, { root })) : undefined;
+  const decision = failedCheckDecision({ verdict, failed, policy, autoMerge: auto });
+  const overFailing = decision.overFailing;
+  const capEvent = decision.event;
   const event = rcEvent(policy, capEvent);
   const downgraded = event !== capEvent ? { downgraded: RC_DOWNGRADE } : {};
   const lines = diffLines(readText(path.join(run, 'evidence', 'git', 'diff.patch')));
   const texts = readJSON(path.join(run, 'work', 'post.comments.json')) ?? {};
-  const findings = readJSON(path.join(run, 'work', 'findings.json'));
-  const posted = Array.isArray(findings) ? classify(findings, context).filter((f) => f.disposition === 'post') : [];
+  // Classified as the verdict was: against the newest read of the PR.
+  const classified = Array.isArray(findings) ? classify(findings, ctx) : [];
+  const posted = classified.filter((f) => f.disposition === 'post');
   const comments = [];
   const offDiff = [];
   for (const f of posted) {
@@ -362,9 +436,8 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       // What the render dropped that the post must still say goes back in.
       const dropped = posted.filter((f) => offDiff.some((l) => l.includes(f.title)) && !out.includes(f.title)).map((f) => offDiff.find((l) => l.includes(f.title)));
       const unnamedNow = overFailing ? failing.filter((c) => !out.includes(c)) : [];
-      // A settle line the approval stands on, if the render lost it.
-      const settles = event === 'APPROVE' && objections?.length ? settleLines(body, [...new Set(objections.map((o) => o.login))]) : [];
-      const lostSettles = settles.filter((l) => !settledIn(out, [{ login: l.match(/Settles\s+@([\w-]+)/i)?.[1] ?? '' }]).settled.length);
+      // A generated Settles line the render lost.
+      const lostSettles = checkSettleLines(unprefixed(out), settlements).missing;
       finalBody = [out, ...(dropped.length ? ['', ...dropped] : []), ...(unnamedNow.length ? ['', checksSentence] : []), ...(lostSettles.length ? ['', ...lostSettles] : [])].join('\n');
       render = { command: policy.render, status: 'rendered', restored: dropped.length + (unnamedNow.length ? 1 : 0) + lostSettles.length };
     } else {
@@ -373,17 +446,32 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       recordFallback({ kind: 'render_fallback', pr: prRef, head: s.head, from: 'rendered body', to: 'plain body', reason: `render command ${policy.render}: ${why}`, changed_outcome: true }, { root });
     }
   }
-  const out = outgoing(policy, { body: withPrefix(policy.prefix, finalBody), comments });
+  // The final body is checked, not just the draft: what a render printed
+  // (or a custom inline comment) is what the author reads.
+  const where = render?.status === 'rendered' ? 'the rendered body' : 'work/post.md';
+  const late = [
+    ...(render?.status === 'rendered' ? lineRefusals(unprefixed(finalBody), settlements, where) : []),
+    ...missingMentions(finalBody, required, { at: false }).map((who) => `${where === 'work/post.md' ? 'the body' : where} does not name ${who}, who posted since the review; the post must show it was weighed`),
+    ...reviewLeaks({ body: finalBody, comments, bodyWhere: where }, publicKnown(run, findings, classified)),
+  ];
+  if (late.length) return { ok: false, reasons: late };
+  // A COMMENT made from an approval says so first (after the prefix).
+  const withPrefixed = withPrefix(policy.prefix, finalBody);
+  const opened = capEvent !== verdict ? withNote(policy.prefix, withPrefixed, NOTES.failed_check) : withPrefixed;
+  const out = outgoing(policy, { body: opened, comments });
   return {
     ok: true,
     payload: {
       repo: s.repo, pr: Number(s.pr), head: s.head, author, own_pr: own, stage_only: own && policy.own !== 'send',
+      // The run's verdict and the digest of the inputs it was computed from:
+      // send refuses a payload whose run has moved on since.
+      verdict, inputs_digest: inputsDigest,
       event, ...downgraded, capped: capEvent !== verdict ? `${verdict} capped at COMMENT: a check failed${auto === null ? ' (auto-merge state unknown)' : auto ? ' and auto-merge is on' : ''}` : null,
       approved_over_failing: overFailing ? failing : null,
       render,
       auto_merge: auto ?? null,
       new_activity: newActivity,
-      // Other reviewers' objections this approval settles by name (null: not an approval).
+      // Other reviewers' objections this approval settles (null: not an approval).
       objections: objections ? objections.map((o) => ({ login: o.login, kind: o.kind, url: o.url ?? null })) : null,
       // When the run read the PR: send weighs reviews after it the same way.
       since: fresh.since ?? null,
@@ -391,6 +479,14 @@ export function stage(run, { root = process.env.HUD_ROOT || path.join(os.homedir
       viewer: s.viewer ?? null,
       body: out.body, comments: out.comments,
     },
+  };
+}
+
+/** What the public-content gate knows to keep out: reviewer-only titles and claim ids. */
+function publicKnown(run, findings, classified) {
+  return {
+    reviewerTitles: classified.filter((f) => f.disposition === 'reviewer').map((f) => f.title).filter(Boolean),
+    claimIds: knownClaimIds(run, findings),
   };
 }
 
@@ -409,12 +505,10 @@ function stageFollowup(run, s, { root, runCheck }) {
   const reasons = [];
   if (s.phase !== 'rendered' && s.phase !== 'posted') reasons.push(`the follow-up has not finished (phase ${s.phase ?? 'unknown'}); run followup.mjs finish`);
   if (s.posted) reasons.push(`the follow-up was already posted: ${s.posted.url ?? 'see state.json'}`);
-  if (!runCheck(run)) reasons.push('followup.mjs check fails; fix the draft before posting');
+  reasons.push(...followupRefusals(s, runCheck(run)));
   const doc = readJSON(path.join(run, 'evidence', 'followup.json'));
   if (!doc) reasons.push('no evidence/followup.json; run followup.mjs gather first');
   else if (!doc.same_head) reasons.push('the head moved since your review: a follow-up is never posted over new code; run a full review');
-  if (s.verdict === 'FULL REVIEW') reasons.push('the follow-up escalates to a full review: run one; the follow-up itself is not posted');
-  else if (s.verdict !== 'APPROVE' && s.verdict !== 'COMMENT') reasons.push(`no verdict to post (${s.verdict ?? 'none'})`);
   const policy = parsePolicy(readText(path.join(root, 'review-policy.md')));
   const author = doc?.author ?? null;
   const viewer = s.viewer ?? doc?.viewer ?? null;
@@ -435,9 +529,29 @@ function stageFollowup(run, s, { root, runCheck }) {
       since: s.since ?? doc.since ?? null,
       staged_at: new Date().toISOString(),
       viewer,
-      ...outgoing(policy, { body: withPrefix(policy.prefix, body), comments: [] }),
+      // An APPROVE posted as a comment says so first, after the prefix.
+      ...outgoing(policy, { body: s.verdict === 'APPROVE' ? withNote(policy.prefix, withPrefix(policy.prefix, body), NOTES.followup) : withPrefix(policy.prefix, body), comments: [] }),
     },
   };
+}
+
+/**
+ * A follow-up's recorded verdict against followup.mjs check as it reads now
+ * ({ok, verdict, escalates}): FULL REVIEW is never posted, from the record or
+ * from the draft, and a draft whose verdict changed since finish is not the
+ * one that was finished. A bare boolean (an injected check) answers `ok` only.
+ */
+function followupRefusals(s, result) {
+  const c = result && typeof result === 'object' ? result : { ok: Boolean(result) };
+  const out = [];
+  if (!c.ok) out.push('followup.mjs check fails; fix the draft before posting');
+  if (s.verdict === 'FULL REVIEW' || s.escalates === true || c.escalates === true) {
+    out.push('the follow-up escalates to a full review: run one; the follow-up itself is not posted');
+    return out;
+  }
+  if (s.verdict !== 'APPROVE' && s.verdict !== 'COMMENT') out.push(`no verdict to post (${s.verdict ?? 'none'})`);
+  if ('verdict' in c && c.verdict !== s.verdict) out.push(`the follow-up draft now gives ${c.verdict ?? 'no verdict'}, but finish recorded ${s.verdict ?? 'none'}; run followup.mjs finish again`);
+  return out;
 }
 
 function defaultAutoMerge(repo, pr, noteRest = () => {}) {
@@ -471,17 +585,6 @@ function defaultCheck(run) {
 
 const gh = (args, input) => runGh(args, { input });
 
-const DOWNGRADE_NOTE = {
-  APPROVE: '**Approval waits on required checks** (posted as a comment).',
-  REQUEST_CHANGES: '**Changes requested** (posted as a comment).',
-};
-
-/** body with note as its first paragraph, after the policy prefix when the body starts with it. */
-function withNote(prefix, body, note) {
-  const text = String(body ?? '');
-  if (prefix && text.startsWith(prefix)) return `${prefix}${note}\n\n${text.slice(prefix.length).replace(/^\s+/, '')}`;
-  return `${note}\n\n${text}`;
-}
 
 /**
  * The live PR's checks as {name, state}, from `gh pr view --json
@@ -524,7 +627,7 @@ export function send(run, head, opts = {}) {
   return result;
 }
 
-function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, fallback) {
+function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, checkFollowup = followupCheck }, fallback) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
@@ -545,6 +648,30 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, 
   else {
     if (author && policy.discuss_only.some((p) => glob(p, author))) reasons.push(`${author} is discuss-only in the policy: present the review, never post it`);
     if (!payload.stage_only && author && viewer && author === viewer && policy.own !== 'send') reasons.push('the operator\'s own PR: staged, not posted');
+  }
+  // Everything stage computed from the run's files, computed again: a
+  // payload whose run moved on since staging is not posted.
+  const prefix = policy?.prefix ?? '';
+  const stagedBody = String(payload.body ?? '');
+  const unprefixed = prefix && stagedBody.startsWith(prefix) ? stagedBody.slice(prefix.length) : stagedBody;
+  const settlesChangesRequested = policy?.settles_overrides_changes_requested === true;
+  const { settlements, error: settleError } = readSettlements(run);
+  const index = runEvidenceIndex(run);
+  if (followup) reasons.push(...followupRefusals(s, checkFollowup(run)));
+  else {
+    const v = verdictRefusals(run, { state: s, settlements, index, settlesChangesRequested });
+    reasons.push(...v.reasons);
+    if (payload.inputs_digest !== v.inputs_digest) reasons.push('the staged payload was built from other inputs (findings.json or the PR context changed since staging); stage again');
+    const from = payload.downgraded ? 'REQUEST_CHANGES' : payload.capped ? 'APPROVE' : payload.event;
+    if (from !== s.verdict || (payload.verdict !== undefined && payload.verdict !== s.verdict)) reasons.push(`the staged payload carries ${payload.event}, but the run's verdict is ${s.verdict ?? 'none'}; stage again`);
+    if (settleError) reasons.push(settleError);
+    reasons.push(...lineRefusals(unprefixed, settlements, 'the staged body'));
+    const { context, recheck } = contexts(run);
+    const findings = readJSON(path.join(run, 'work', 'findings.json'));
+    const classified = Array.isArray(findings) ? classify(findings, recheck ?? context) : [];
+    reasons.push(...reviewLeaks({ body: stagedBody, comments: Array.isArray(payload.comments) ? payload.comments : [], bodyWhere: 'the staged body' }, publicKnown(run, findings, classified)));
+    const staged = [...new Set((Array.isArray(payload.new_activity) ? payload.new_activity : []).map((a) => a?.author).filter(Boolean))];
+    for (const who of missingMentions(stagedBody, staged, { at: false })) reasons.push(`the staged body does not name ${who}, who posted since the review; stage again and weigh it`);
   }
   if (reasons.length) return { ok: false, reasons };
   const live = runGh(['pr', 'view', String(payload.pr), '-R', payload.repo, '--json', 'state,isDraft,headRefOid,autoMergeRequest,reviews,statusCheckRollup']);
@@ -580,6 +707,17 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, 
     return { ok: false, reasons: [`you already posted ${mine.state} at this head: ${url}; recorded it on the run, nothing sent`] };
   }
   if (payload.approved_over_failing && now.autoMergeRequest !== null) reasons.push('auto-merge is on now (or unreadable), and this approval was staged over failing checks; stage again');
+  // The failed-check decision stage made, made again with the policy as it
+  // is now and auto-merge as the live PR reads (unknown counts as on).
+  if (!followup && s.verdict === 'APPROVE') {
+    const fresh = readJSON(path.join(run, 'work', 'freshness.json'));
+    const failed = Boolean(payload.capped) || Boolean(payload.approved_over_failing) || fresh?.verdict_cap === 'COMMENT';
+    const liveAuto = now.autoMergeRequest === null ? false : now.autoMergeRequest ? true : null;
+    const d = failedCheckDecision({ verdict: 'APPROVE', failed, policy, autoMerge: liveAuto });
+    const stagedEvent = payload.capped ? 'COMMENT' : 'APPROVE';
+    // Auto-merge coming on is said just above.
+    if (d.event !== stagedEvent && !(payload.approved_over_failing && liveAuto !== false)) reasons.push(`the failed-check policy as it is now (failed_checks: ${policy?.failed_checks ?? 'cap'}) gives ${d.event}, but ${stagedEvent} was staged; stage again`);
+  }
   // A check failing now that the staged approval did not weigh: stage would
   // cap the approval at COMMENT, or, with auto-merge off under
   // cap_if_automerge, name the check in the body. Either way, not this payload.
@@ -597,7 +735,7 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, 
   // One since the run read the PR must be named in the body, as stage requires;
   // a payload staged from an older freshness look may not have seen it.
   if (payload.since) {
-    const unnamed = new Set(humans.filter((r) => r.submittedAt > payload.since && !late.has(r.author.login) && !String(payload.body ?? '').includes(r.author.login)).map((r) => r.author.login));
+    const unnamed = new Set(humans.filter((r) => r.submittedAt > payload.since && !late.has(r.author.login) && !mentions(stagedBody, r.author.login, { at: false })).map((r) => r.author.login));
     for (const who of unnamed) reasons.push(`${who} reviewed since the review, and the staged body does not name them; stage again and weigh it`);
   }
   // Another reviewer's standing objection, read from the live PR: a
@@ -621,10 +759,14 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, 
     }
     if (threads.error) reasons.push(`could not read review threads (${threads.error}); not approving blind`);
     else {
-      const objections = standingObjections({ reviews: fromLiveReviews(now.reviews), threads: threads.threads, viewer, author, head: payload.head });
-      const prefix = policy?.prefix ?? '';
-      const body = String(payload.body ?? '');
-      reasons.push(...refusals(settledIn(prefix && body.startsWith(prefix) ? body.slice(prefix.length) : body, objections, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true }).unsettled));
+      // The live read carries each thread's first comment only, so records
+      // are validated against the staged run's evidence index, and matched
+      // to the live objections by objectionId.
+      const { context, recheck } = contexts(run);
+      const known = objectionsIn(recheck ?? context, { viewer, head: payload.head });
+      const objections = withStagedIds(standingObjections({ reviews: fromLiveReviews(now.reviews), threads: threads.threads, viewer, author, head: payload.head }), known);
+      const settled = settleRefusals({ body: null, where: 'the staged body', settlements: recordsForLive(settlements, objections), objections, index, settlesChangesRequested });
+      reasons.push(...settled.reasons, ...refusals(settled.unsettled, { records: true }));
     }
   }
   if (reasons.length) return { ok: false, reasons };
@@ -672,7 +814,7 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {} }, 
   // never reads as the approval (or change request) its body was written as.
   // The note is generic on purpose: the reason, with its check names and
   // errors, stays in the run's files.
-  const note = gate && !gate.approve ? DOWNGRADE_NOTE.APPROVE : downgraded ? DOWNGRADE_NOTE.REQUEST_CHANGES : null;
+  const note = gate && !gate.approve ? NOTES.gate : downgraded ? NOTES.request_changes : null;
   const body = note ? withNote(policy?.prefix ?? '', payload.body, note) : payload.body;
   const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })));
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
@@ -712,10 +854,11 @@ function main(argv) {
     return 0;
   }
   const [run, verb, head] = argv;
-  if (!run || !['stage', 'send'].includes(verb)) {
-    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> | post.mjs mark < body');
+  if (!run || !['stage', 'send', 'settles'].includes(verb)) {
+    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> | post.mjs <run> settles | post.mjs mark < body');
     return 2;
   }
+  if (verb === 'settles') return printSettles(run);
   const r = verb === 'stage' ? stage(run) : send(run, head);
   if (!r.ok) {
     if (r.held) console.error(`gate: held, nothing posted; the run stays rendered, send again later: ${r.gate.reason}`);
@@ -742,6 +885,24 @@ function main(argv) {
   if (r.downgraded) console.log(`REQUEST_CHANGES posted as COMMENT: ${r.downgraded}`);
   if (r.gate) console.log(r.gate.approve ? `gate: passed at ${r.gate.head}` : `gate: APPROVE posted as COMMENT: ${r.gate.reason}`);
   console.log(`posted ${r.state}: ${r.url}`);
+  return 0;
+}
+
+/**
+ * `post.mjs <run> settles`: the Settles lines work/settlements.json
+ * generates, for the body to carry verbatim. A record that does not validate
+ * (against the standing objections of the newest PR read and the run's
+ * evidence index) is named on stderr, and nothing is printed.
+ */
+function printSettles(run) {
+  const { settlements, error } = readSettlements(run);
+  if (error) { console.error(error); return 1; }
+  const s = readJSON(path.join(run, 'state.json')) ?? {};
+  const { context, recheck } = contexts(run);
+  const v = validateSettlements(settlements, objectionsIn(recheck ?? context, { viewer: s.viewer ?? null, head: s.head ?? null }), runEvidenceIndex(run));
+  for (const e of v.errors) console.error(`record ${e.index} (${e.login ?? 'no login'}, ${e.objection_id ?? 'no objection_id'}): ${e.reason}`);
+  if (!v.ok) return 1;
+  for (const l of settlementLines(settlements)) console.log(l);
   return 0;
 }
 

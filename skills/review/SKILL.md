@@ -589,11 +589,16 @@ a later stage can compare it with the recorded verdict.
 operator's go: `post.mjs <dir> stage`, then `send <head>`. It is always a
 COMMENT. A follow-up re-reads replies, not code, so it never approves or
 requests changes: an APPROVE verdict (every point settled) is posted as a
-comment and `stage` says so, and the approval stays the operator's to give by
+comment that opens with `**Approval withheld: a follow-up never approves**
+(posted as a comment).`, and the approval stays the operator's to give by
 hand. `stage` holds a follow-up to `followup.mjs check`, not `check.mjs`, and
-refuses FULL REVIEW, a moved head, or no `post.md`. `send` lets it through
-over the operator's own review at this head (the one it follows up), and
-refuses it if the operator posted again since. A posted follow-up is
+refuses FULL REVIEW (recorded by `finish`, or the draft's verdict as `check`
+reads it now: an escalation is never posted as a follow-up, even after the
+draft changed), a draft whose verdict differs from the one `finish`
+recorded (run `finish` again), a moved head, or no `post.md`. `send` runs
+`check` again with the same refusals, lets it through over the operator's
+own review at this head (the one it follows up), and refuses it if the
+operator posted again since. A posted follow-up is
 recorded in its `state.json` at phase `posted`. `followup.mjs still-waiting
 <dir>` (a loop's `done.awaiting.check`) reads it as handled once it is
 posted, the operator posts a review at this head after the draft, the PR
@@ -1203,24 +1208,46 @@ approval with who raised it and the route to approval. An open blocker raised
 in someone else's thread is named there with its link and not repeated as an
 inline comment.
 
-An APPROVE goes over another reviewer's standing objection only by name.
-Read `evidence/pr/objections.json` (and, after a recheck,
+An APPROVE goes over another reviewer's standing objection only by a
+**settlement record**: you judge that something settles it; the script
+checks that the thing exists and belongs to that objection. Read
+`evidence/pr/objections.json` (and, after a recheck,
 `<run>/recheck/evidence/pr/objections.json`, the newer read), skip the
-operator's own login, and give each other login listed one line of its own
-in `post.md`: `Settles @<login>: <why it no longer blocks>` (the commit that
-fixed it, the answer in its thread). That line is posted publicly and the
-`@` mentions them, so word it for them. If an objection is not settled,
-the verdict is not APPROVE: post COMMENT or REQUEST_CHANGES and name it as
-an open blocker. `stage` and `send` refuse an approval that leaves a login
-unsettled; naming them elsewhere in the body does not count.
+operator's own login, and write one record per objection (not per login) to
+`<run>/work/settlements.json`:
 
-A Settles line settles another person's open threads. It does not, by
-itself, go over their **changes-requested** review: approving over someone's
-block is a choice the operator makes once, in the policy, with
+```json
+[{ "login": "octo-reviewer",
+   "objection_id": "<the objection's url: its thread's first comment, or its review>",
+   "evidence": { "kind": "thread|review|comment|commit", "ref": "<url or sha>" },
+   "why": "the nil check landed" }]
+```
+
+The evidence must be in the run's evidence (`evidence/pr/context.json`, the
+recheck's, `objections.json`, the PR's commits) and belong to the objection:
+a reply in that objection's own thread, a review by that login, a
+conversation comment by them or mentioning them, or one of the PR's commits.
+Then run `node $SKILL/scripts/post.mjs <run> settles`: it validates the
+records and prints the public `Settles @<login>: <why> (<ref>)` lines. Put
+those lines in `post.md` verbatim (a leading `- ` is fine). They are
+**generated output**: `stage` refuses a body whose Settles lines are not
+exactly the ones the records generate (a hand-written line no record
+supports, or a generated one left out), whatever the verdict, and a record
+that does not validate. The line is posted publicly and the `@` mentions
+them, so word the `why` for them. If an objection is not settled, the
+verdict is not APPROVE: post COMMENT or REQUEST_CHANGES and name it as an
+open blocker. `stage` and `send` refuse an approval that leaves an objection
+without a valid record; naming the person elsewhere in the body does not
+count.
+
+A record settles another person's open thread. It does not, by itself, go
+over their **changes-requested** review: approving over someone's block is a
+choice the operator makes once, in the policy, with
 `settles_overrides_changes_requested: true` in the frontmatter (default
-false). Without it, `stage` and `send` refuse that approval even with the
-line, naming the person and the ways on: post COMMENT or REQUEST_CHANGES,
-ask them to re-review or dismiss their review, or set the key. "Standing"
+false). Without it, `stage` and `send` refuse that approval even with a
+valid record, naming the person and the ways on: post COMMENT or
+REQUEST_CHANGES, ask them to re-review or dismiss their review, or set the
+key. "Standing"
 is unchanged: their latest review that took a position is CHANGES_REQUESTED,
 at any head, since GitHub keeps it across pushes until they review again or
 it is dismissed. The rule guards an APPROVE only; COMMENT and
@@ -1228,6 +1255,29 @@ REQUEST_CHANGES are never refused by it, and a follow-up (always a COMMENT)
 is not held to it. To word a finding's inline comment yourself, put it in
 `<run>/work/post.comments.json` keyed by the finding's title; otherwise its
 tag, title and blast are used.
+
+**A thread opened after the snapshot on a finding's lines** is a decision
+for you, never posted past silently. When the recheck reads a thread the
+review's context did not hold, on the lines of a finding that would post,
+`stage` refuses and names the thread. Re-triage that finding: set its
+`raised_in` to the thread's url if it raises the same point (the finding is
+then already raised: not posted inline, and an open Blocking one holds the
+verdict at COMMENT), or keep `raised_in: false` and list the url in
+`not_raised_in` if you read it and it raises something else. Then run
+`state.mjs <run> finish` again, since the findings changed.
+
+**The verdict is recomputed.** `stage` and `send` do not take the verdict
+on trust. They recompute it with `verdict.mjs` from `work/findings.json`
+over the newest read of the PR (the recheck's context when there is one,
+else the run's), counting each objection no valid settlement record
+settles, and refuse when it differs from `state.json`'s verdict. They also
+refuse when `work/verdict.json` (written by `state.mjs finish`) is missing,
+disagrees with `state.json`, or is stale: its `inputs_digest` no longer
+matches `findings.json` and the PR context. A `post.md` whose own
+`**Verdict**` line states another verdict is refused too. The fix is never
+to edit the verdict: re-triage, then run `finish` again. `send` also refuses
+a payload staged from other inputs, or whose event is not the run's
+verdict: stage again.
 
 Everything after the body is `post.mjs`, with no model in it:
 
@@ -1240,35 +1290,57 @@ node $SKILL/scripts/post.mjs <run> send <head>    # posts it, records it
 `stage` refuses, naming each reason, when the run has not rendered, was a
 `--fast` look, was already posted, fails `check.mjs`, has no
 `work/freshness.json` or one that says the PR closed or the head moved, has
-no policy file, the author is discuss-only in it, or a person reviewed or
-opened a thread since the snapshot and the body does not name them, or the
+no policy file, the author is discuss-only in it, the recomputed verdict or
+`work/verdict.json` disagrees (above), a finding would post over a thread
+opened since the snapshot (above), or a person reviewed or opened a thread
+since the snapshot and the body does not name them (matched by login,
+bounded and in any case, so `@annette` does not name `ann`; checked on
+`post.md` and again on the rendered body), or the settlement records do not
+validate or the body's Settles lines are not the ones they generate, or the
 verdict is APPROVE and another person's standing objection (a latest
 changes-requested at any head, or an open thread they started; read from the
-recheck's context when there is one) has no `Settles @<login>: <why>` line in
-the body, or is a changes-requested and the policy does not set
+recheck's context when there is one) has no valid record, or is a
+changes-requested and the policy does not set
 `settles_overrides_changes_requested: true`, one refusal per login, or the
-review threads could not be read. It caps APPROVE at
+review threads could not be read. The final body and every inline comment
+(a `post.comments.json` text, a render's output) must also keep the run's
+own material out: `stage` and `send` refuse a reviewer-only finding's title,
+a claim id, a ledger row (`row N`), a run file's name (`ledger.md`,
+`findings.json`, ...) or an internal heading (`For you only`, `Decision
+ledger`, `Unverified`, ...) in any of them. It caps APPROVE at
 COMMENT when freshness saw a failed check (under `cap_if_automerge`, only
-while auto-merge is on or unknown), prefixes the body and every
+while auto-merge is on or unknown), and the capped body opens, after the
+prefix, with `**Approval withheld: a check failed at this commit** (posted
+as a comment).`; it prefixes the body and every
 comment, puts each posted finding (never the reviewer-only or already-raised
 ones) inline when its lines are in the diff and in the body otherwise, and
 writes `work/post.payload.json`. With `render` set in the policy, `stage`
 pipes the payload to that command and posts what it prints as the body; the
 event, the inline comments and every check stay `post.mjs`'s, and a failed
-render keeps the plain body. Show the operator what it printed. `send`
+render keeps the plain body; a render that drops a generated Settles line
+gets it back, and one that adds a Settles line no record supports, or drops
+a person the body must name, is refused. Show the operator what it printed.
+`send`
 posts that payload only if it was staged for `<head>` and the live PR is
 still open at `<head>`, never for the operator's own PR (staged only, by
 policy) or for an approval staged over failing checks once auto-merge has
 come on, or once a person has reviewed since it was staged (stage again and
 weigh it), and records the URL with `state.mjs <run> posted`. It also asks
 again what `stage` asked, against the policy as it is now and the live PR:
-no policy, a discuss-only author, the operator's own PR, a person who
-reviewed since the snapshot and whom the staged body does not name, and, for
-an approval, a check failing now that the payload did not weigh, and
-another person's standing objection on the live PR (reviews from `gh pr
-view`, threads from GraphQL; both over REST when GraphQL refuses, as above)
-that the staged body does not settle, which
-catches a changes-requested that landed after staging; threads it cannot
+no policy, a discuss-only author, the operator's own PR, the recomputed
+verdict, the staged body's Settles lines and public content, a person who
+reviewed since the snapshot (or one the payload's new activity lists) and
+whom the staged body does not name, and, for an approval, the failed-check
+decision with the policy as it is now (an approval staged over failing
+checks under `cap_if_automerge` is refused once the policy says `cap`), a
+check failing now that the payload did not weigh, and another person's
+standing objection on the live PR (reviews from `gh pr view`, threads from
+GraphQL; both over REST when GraphQL refuses, as above) that no settlement
+record settles, which catches a changes-requested that landed after
+staging. The live thread read carries first comments only, so records are
+validated against the staged run's evidence and matched to live objections
+by `objection_id`; a record whose objection has since cleared is set aside.
+Threads it cannot
 read, or whose resolution it cannot read, refuse an approval, never a
 COMMENT or REQUEST_CHANGES. So a
 caller that never previewed is held to every check a preview makes. The checkable
@@ -1331,8 +1403,10 @@ of them set, nothing changes.
   A downgraded review says so in its first paragraph, after the policy
   `prefix`: `**Approval waits on required checks** (posted as a comment).` (or
   `**Changes requested** (posted as a comment).` under `request_changes:
-  comment`), so a COMMENT never reads as the approval its body was written as,
-  and a change request still reads as one. The note is generic; the reason stays in the run's
+  comment`, `**Approval withheld: a check failed at this commit**` for a
+  failed-check cap, `**Approval withheld: a follow-up never approves**` for a
+  settled follow-up), so a COMMENT never reads as the approval its body was
+  written as, and a change request still reads as one. The note is generic; the reason stays in the run's
   files. Every `gh` call goes through `scripts/gh-run.mjs`, whose 64 MiB
   buffer reads a commit with many check runs whole, and which names a spawn
   error (`ENOBUFS`, `ETIMEDOUT`) rather than reporting `exit null`.
