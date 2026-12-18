@@ -311,7 +311,9 @@ test("review_post starts the send as a detached job, records it, and answers at 
   const clock = fakeClock();
   const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, spawnJob, clock, sleep: clock.sleep, alive: () => true, settleMs: 2000 });
   assert.equal(r.isError, false, r.text);
-  assert.match(r.text, /^posting; waiting on ci \/ gate, security\/\*/);
+  // The gate waits on the PR's required checks too (bar review-gated ones), so the
+  // policy's names are not the whole list, and the line does not claim they are.
+  assert.match(r.text, /^posting; waiting on the approval gate \(required checks and ci \/ gate, security\/\*\) /);
   assert.match(r.text, /review_post_status/);
   assert.equal(spawnJob.starts.length, 1);
   assert.equal(spawnJob.starts[0].run, RUN(root));
@@ -352,7 +354,7 @@ test("a second review_post while one is running reports that job and starts noth
   const r = call("review_post", { pr: "o/r#7", head: SHA }, opts);
   assert.equal(spawnJob.starts.length, 1, "no second job");
   assert.equal(r.isError, false);
-  assert.match(r.text, /^posting; waiting on ci \/ gate/);
+  assert.match(r.text, /^posting; waiting on the approval gate \(required checks and ci \/ gate, security\/\*\)/);
   assert.match(r.text, /already running \(pid 424242/);
 });
 

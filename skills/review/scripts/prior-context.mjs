@@ -12,13 +12,18 @@
 //                                   line per prior finding, legacy artifact,
 //                                   thread and review (see below)
 //
-//   prior-context.mjs <run> reuse <live head>
+//   prior-context.mjs <run> reuse <live head> [--fresh] [--deep] [--engage]
 //                                   before anything else: exit 0 and print
 //                                   `reuse: <verdict> at <head> ...` when the
 //                                   run in <run> already ended, rendered, at
 //                                   <live head>; exit 1 (`no reuse: why`)
 //                                   otherwise. A head reviewed once is not
-//                                   reviewed again.
+//                                   reviewed again, unless --fresh or --deep
+//                                   is given: then exit 1 with `no reuse:
+//                                   --fresh forces a full run; ...`, the
+//                                   reason state.mjs init records as fresh=.
+//                                   --engage alone does not override; an
+//                                   unknown flag exits 2.
 //   prior-context.mjs <run> plan [--json]
 //                                   after `write`: print `prior-only: why` or
 //                                   `full: why` (see below); with --json, the
@@ -216,7 +221,7 @@ export function planPrior(run) {
   if (probe?.status !== 'RAN') return say('full', `since-last-review is ${probe?.status ?? 'missing'}`);
   const probes = path.join(run, 'evidence', 'probes', 'core');
   const delta = fs.readFileSync(path.join(probes, 'since-last-review.out'), 'utf8');
-  if (/^none: the head has not moved/m.test(delta)) return say('full', 'the head has not moved; reuse the last run instead');
+  if (/^none: the head has not moved/m.test(delta)) return say('full', 'the head has not moved, so there is no delta to check the blockers against');
   if (/^## history rewritten/m.test(delta)) return say('full', 'history was rewritten since the last review, so the delta cannot be trusted');
   const meta = readJSON(path.join(probes, 'since-last-review.meta.json'));
   if (typeof meta?.truncated !== 'boolean') return say('full', 'since-last-review records no truncation flag (since-last-review.meta.json), so the delta may be cut');
@@ -306,11 +311,15 @@ export function gather(run, { engage = false, write = false } = {}) {
   return entries;
 }
 
+// Flags `reuse` reads; the orchestrator passes the invocation's own, so a
+// typo is refused rather than silently reusing a run the operator overrode.
+const REUSE_FLAGS = ['--fresh', '--deep', '--engage'];
+
 function main(argv) {
   const [run, op, ...flags] = argv;
   const engage = flags.includes('--engage');
   if (!run || !['head', 'write', 'reuse', 'plan'].includes(op)) {
-    console.error('usage: prior-context.mjs <run> head | write [--engage] | reuse <live head> | plan [--json]');
+    console.error('usage: prior-context.mjs <run> head | write [--engage] | reuse <live head> [--fresh] [--deep] [--engage] | plan [--json]');
     return 2;
   }
   if (op === 'head') {
@@ -319,7 +328,9 @@ function main(argv) {
     return 0;
   }
   if (op === 'reuse') {
-    const live = flags[0];
+    const [live, ...opts] = flags;
+    const unknown = opts.find((f) => !REUSE_FLAGS.includes(f));
+    if (unknown) { console.error(`prior-context.mjs reuse: unknown flag ${unknown}; give ${REUSE_FLAGS.join(', ')}`); return 2; }
     const s = readJSON(path.join(run, 'state.json'));
     const no = (why) => { process.stdout.write(`no reuse: ${why}\n`); return 1; };
     if (!live) return no('no live head given');
@@ -328,6 +339,11 @@ function main(argv) {
     if (!['rendered', 'posted'].includes(s.phase)) return no(`the run here ended ${s.phase ?? 'unrendered'}`);
     if (s.mode === 'fast' || s.verdict === 'PRELIMINARY') return no('the run here was a --fast first look');
     if (s.head !== live) return no(`the run here saw ${s.head}, the head is now ${live}`);
+    // The run here covers this head. Only an explicit override runs it again:
+    // --fresh (the operator, or a HUD loop's escalated follow-up), or --deep.
+    // --engage is a reading of the threads, not a request for new code review.
+    const override = ['--fresh', '--deep'].find((f) => opts.includes(f));
+    if (override) return no(`${override} forces a full run; the run here already covers ${live} (${s.verdict ?? 'no verdict'})`);
     process.stdout.write(`reuse: ${s.verdict} at ${s.head}, ended ${s.ended}${s.posted?.url ? `, posted ${s.posted.url}` : ', not posted'}\n`);
     return 0;
   }

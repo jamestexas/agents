@@ -99,6 +99,26 @@ test('init takes title and author from core/pr-shas.out when present', () => {
   assert.equal(s.mode, 'default');
 });
 
+// /review --fresh: a full run at a head an ended run already covers. state.json
+// says so, with the reason prior-context.mjs reuse printed, so the HUD and a
+// later reader can tell a deliberate re-run from a missed reuse.
+test('init fresh=<reason> records fresh: true and the reason; without it neither key appears', () => {
+  const dir = copyGood();
+  const r = run(dir, ['init', 'fresh=--fresh forces a full run; the run here already covers abc123 (APPROVE)']);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  const s = read(dir);
+  assert.equal(s.fresh, true);
+  assert.equal(s.fresh_reason, '--fresh forces a full run; the run here already covers abc123 (APPROVE)');
+  const plain = copyGood();
+  assert.equal(run(plain, ['init']).status, 0);
+  assert.equal('fresh' in read(plain), false);
+  assert.equal('fresh_reason' in read(plain), false);
+  const empty = copyGood();
+  const e = run(empty, ['init', 'fresh=']);
+  assert.equal(e.status, 2, 'an empty reason is refused');
+  assert.match(e.stderr, /fresh= needs a reason/);
+});
+
 test('phase closes the open phase and opens the named one', () => {
   const dir = copyGood();
   run(dir, ['init']);

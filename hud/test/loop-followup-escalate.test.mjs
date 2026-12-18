@@ -67,19 +67,21 @@ const RAW = {
 /**
  * An act that writes the mark its mode leaves: a full review rewrites the
  * review's mark at the head; a follow-up writes the follow-up's. Each records
- * {mode}, HUD_REVIEW_MODE and the budget it was given.
+ * {mode}, HUD_REVIEW_MODE, the budget it was given and the review skill's
+ * prompt as the real act fills it (`/review {url} {mode}`).
  */
 const ACT = {
   cmd: [
     "node",
     "-e",
-    "const fs=require('fs');const [n,mode,budget]=process.argv.slice(1);fs.mkdirSync('out',{recursive:true});" +
+    "const fs=require('fs');const [n,mode,budget,prompt]=process.argv.slice(1);fs.mkdirSync('out',{recursive:true});" +
       "if(mode==='followup')fs.writeFileSync('out/'+n+'.followup.json',JSON.stringify({followup:process.env.HUD_LOOP_GENERATION,mode,phase:'rendered',verdict:'COMMENT'}));" +
-      "else fs.writeFileSync('out/'+n+'.json',JSON.stringify({head:'h1',phase:'rendered',verdict:'COMMENT',mode,env:process.env.HUD_REVIEW_MODE,budget}));" +
+      "else fs.writeFileSync('out/'+n+'.json',JSON.stringify({head:'h1',phase:'rendered',verdict:'COMMENT',mode,env:process.env.HUD_REVIEW_MODE,budget,prompt}));" +
       "console.log(JSON.stringify({total_cost_usd:3}))",
     "{number}",
     "{mode}",
     "{budget}",
+    "/review {url} {mode}",
   ],
   timeout: "1m",
   cost_field: "total_cost_usd",
@@ -114,6 +116,15 @@ async function tickAndSettle(root, found, opts = {}) {
 const readState = (root) => JSON.parse(fs.readFileSync(path.join(root, "loops/example/state.json"), "utf8"));
 const mark = (root) => JSON.parse(fs.readFileSync(path.join(root, "out/9.json"), "utf8"));
 
+// The act string a full review at an already-reviewed head dispatches. --engage
+// alone is reused by /review at an unchanged head ("the PR head is still ...");
+// --fresh is what makes it run.
+const FULL_REVIEW_PROMPT = "/review https://github.com/o/r/pull/9 --engage --fresh";
+
+test("a full review at an already-reviewed head runs in --engage --fresh, so /review does not reuse the last run", () => {
+  assert.equal(FULL_REVIEW_MODE, "--engage --fresh");
+});
+
 // ------------------------------------------------------------ an escalated follow-up
 
 test("a follow-up that escalated to FULL REVIEW is dispatched as a full review on the next tick, out of the follow-up lane", async (t) => {
@@ -124,6 +135,7 @@ test("a follow-up that escalated to FULL REVIEW is dispatched as a full review o
   assert.deepEqual(p.dispatch.map((d) => [d.item.id, d.mode, d.lane]), [["o/r#9", FULL_REVIEW_MODE, "other"]]);
   const m = mark(root);
   assert.deepEqual([m.mode, m.env, m.budget], [FULL_REVIEW_MODE, FULL_REVIEW_MODE, "20"], "{mode} and HUD_REVIEW_MODE name the full review; the follow-up lane's small budget does not apply");
+  assert.equal(m.prompt, FULL_REVIEW_PROMPT, "the escalated dispatch asks /review for a fresh run at the unchanged head");
   const rec = readState(root).items["o/r#9"];
   assert.equal(rec.status, "held", "the full review rendered and waits on you");
   assert.equal(rec.reason, `rendered COMMENT at ${HEAD}, not posted`);
@@ -219,7 +231,7 @@ test("a request overrides the already-reviewed-head skip, once: a full review at
   assert.equal(plain.skip, "you reviewed this head", "nobody asked: still skipped");
   const asked = toItem(pr(), "me", 0, { ...FOLLOW, requested: true, requestAt: "2026-06-10T00:00:00.000Z" });
   assert.equal(asked.skip, undefined);
-  assert.equal(asked.mode, FULL_REVIEW_MODE);
+  assert.equal(asked.mode, "--engage --fresh");
   assert.equal(asked.generation, `${HEAD}:again:2026-06-10T00:00:00.000Z`);
   assert.equal(asked.rerun, true);
   assert.match(asked.attention, /asked again at a head you reviewed/);
@@ -239,6 +251,8 @@ test("a requested re-review runs once through the loop, then the head reads revi
   const p = await tickAndSettle(root, [asked]);
   assert.deepEqual(p.dispatch.map((d) => [d.item.id, d.mode]), [["o/r#9", FULL_REVIEW_MODE]], "the old mark at this head does not make it done");
   assert.equal(mark(root).mode, FULL_REVIEW_MODE);
+  assert.equal(mark(root).prompt, FULL_REVIEW_PROMPT, "the hand request at a reviewed head asks /review for a fresh run");
+  assert.equal(mark(root).env, "--engage --fresh");
   const again = await tickAndSettle(root, [asked]);
   assert.equal(again.dispatch.length, 0, "the same request is not run twice");
   const plain = await tickAndSettle(root, [toItem(pr(), "me", 0, FOLLOW)]);

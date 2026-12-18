@@ -52,7 +52,7 @@
 // --request-source (HUD_LOOP_REQUEST_SOURCE, which the loop sets) says who
 // asked, slack or hand; holds treat both the same.
 // A hand request (not a Slack ask) for a head you already reviewed, with
-// nothing new to follow up, is not skipped: it is a full review (mode FULL_REVIEW_MODE, `rerun`), at
+// nothing new to follow up, is not skipped: it is a full review (mode FULL_REVIEW_MODE, `--engage --fresh`, `rerun`), at
 // the generation `<head>:again:<when asked>` (HUD_LOOP_REQUEST_AT, which the
 // loop sets), so one request runs it once and the loop's done test, which the
 // old review's mark would satisfy, is not what decides it.

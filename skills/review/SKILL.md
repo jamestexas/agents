@@ -13,7 +13,7 @@ description: >
   PR review, own or peer's; replaces the hand-composed explain-work +
   structural-pr-review chain.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,Skill,mcp__modmap__*,mcp__mache__*"
-argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--followup] [--again] [--at <sha> [--as-of <time>] [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
+argument-hint: "<PR number | owner/repo#N | path> [more PRs ...] [--fast|--light|--default|--deep] [--engage] [--fresh] [--followup] [--again] [--at <sha> [--as-of <time>] [--out <dir>]] [--post] [--beads] [--ask-file <path>] [operator questions and context ...]"
 context: fork
 agent: pr-reviewer
 ---
@@ -348,20 +348,34 @@ or the folder has a legacy artifact (`structural-review.md`,
 by script like everything else in phase 1, never recalled from this
 conversation.
 
-**Same head: no new run.** Before anything else, check whether the run
-already in `<run>` covers the live head:
+**Same head: no new run, unless `--fresh`.** Before anything else, check
+whether the run already in `<run>` covers the live head. The script decides,
+not you: pass it every one of `--fresh`, `--deep` and `--engage` the
+invocation carries.
 
 ```bash
 HEAD=$(gh pr view <N> -R <owner/repo> --json headRefOid --jq .headRefOid)
-node $SKILL/scripts/prior-context.mjs <run> reuse "$HEAD" && exit   # prints `reuse: <verdict> at <head> ...`
+REUSE=$(node $SKILL/scripts/prior-context.mjs <run> reuse "$HEAD" [--fresh] [--deep] [--engage])   # exit 0: reuse; 1: run; 2: bad flag
 ```
 
-When it prints `reuse:`, hand that run back as the result (its verdict,
-`review.md`, whether it was posted) and say no new review ran because the
-head has not moved. New threads or reviews since are weighed at post time,
-by `post.mjs`'s activity gate, not by reviewing the same code again, or, when
-the operator already posted, by a follow-up (`--followup`, below).
-`--deep` or an explicit request for a fresh review overrides this.
+When it exits 0 and prints `reuse:`, hand that run back as the result (its
+verdict, `review.md`, whether it was posted) and say no new review ran
+because the head has not moved. New threads or reviews since are weighed at
+post time, by `post.mjs`'s activity gate, not by reviewing the same code
+again, or, when the operator already posted, by a follow-up (`--followup`,
+below). `--engage` alone does not override this.
+
+When it exits 1, run. **`--fresh`** (or `--deep`) at a covered head prints
+`no reuse: --fresh forces a full run; the run here already covers <head>
+(<verdict>)`: that is a full run, never a reuse, and you pass that line,
+less its `no reuse: ` prefix, to the evidence-time `state.mjs init` as
+`fresh=<reason>`, which records `fresh: true` and `fresh_reason` in
+`state.json`. `--fresh` combines with `--engage` (a full re-review that also
+settles every thread) and with any mode flag; it is not a mode flag, so it
+never goes in `flags=`. An operator who asks in words for a fresh review
+means `--fresh`. A HUD loop's escalated follow-up dispatches
+`--engage --fresh`, because an escalation exists only at a head already
+reviewed.
 
 **Phase 1 order.** Each step needs the one before it:
 
@@ -372,6 +386,9 @@ bash $SKILL/scripts/review-evidence.sh --pr <owner/repo#N> --repo-dir <clone> ${
 PRIOR=$(node $SKILL/scripts/prior-context.mjs <run> write [--engage])                    # evidence/prior/ + the whole {{THREADS}} list
 PLAN=$(node $SKILL/scripts/prior-context.mjs <run> plan)                                 # `prior-only: why` or `full: why`
 ```
+
+The evidence-time `state.mjs <run> init` that follows takes `fresh=<reason>`
+under `--fresh` (above).
 
 **Prior-only.** When `$PLAN` starts `prior-only:`, the operator's posted
 blocking review stands at an older head and someone else has approved this

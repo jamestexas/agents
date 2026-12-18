@@ -217,9 +217,13 @@ export function hasAwaiting(def) {
  * review mark is already on disk: a follow-up that escalated to FULL REVIEW,
  * or a request for a head the operator already reviewed. It fills `{mode}`
  * and HUD_REVIEW_MODE, so the review skill's act (`/review {url} {mode}`)
- * reads `/review <url> --engage`: a full review that settles every thread.
+ * reads `/review <url> --engage --fresh`: a full review that settles every
+ * thread. --fresh because the head is one /review already covered, and
+ * /review reuses that run rather than reviewing it again unless told to;
+ * --engage alone is reused, the act leaves no new mark, and the loop would
+ * count it failed and back off.
  */
-export const FULL_REVIEW_MODE = "--engage";
+export const FULL_REVIEW_MODE = "--engage --fresh";
 /** What status and pending say of an escalated follow-up until its full review runs. */
 export const NEEDS_FULL_REVIEW = "needs a full review: request it";
 

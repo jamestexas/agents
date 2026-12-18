@@ -209,6 +209,36 @@ test('reuse: refused for another head, an unfinished, abandoned, fast or prelimi
   assert.equal(runArgs(raw, 'reuse', 'h1').status, 1);
 });
 
+// --fresh is the operator's (or a HUD loop's) "run it again anyway": the same
+// head is not a reason to stop. It overrides alone and beside --engage; --deep
+// overrides too, as SKILL.md has always said. The reason names what overrode.
+test('reuse: --fresh or --deep forces a full run at the same head, saying why', () => {
+  for (const flags of [['--fresh'], ['--engage', '--fresh'], ['--fresh', '--engage', '--deep'], ['--deep']]) {
+    const { raw } = prFolder();
+    withState(raw, { posted: { url: 'https://example/pull/1#r', state: 'COMMENTED' } });
+    const r = runArgs(raw, 'reuse', 'h1', ...flags);
+    assert.equal(r.status, 1, `${flags.join(' ')}: ${r.stdout}`);
+    const why = flags.includes('--fresh') ? '--fresh' : '--deep';
+    assert.equal(r.stdout, `no reuse: ${why} forces a full run; the run here already covers h1 (APPROVE)\n`);
+  }
+});
+
+test('reuse: --engage alone does not override the same head', () => {
+  const { raw } = prFolder();
+  withState(raw, {});
+  const r = runArgs(raw, 'reuse', 'h1', '--engage');
+  assert.equal(r.status, 0, r.stdout);
+  assert.match(r.stdout, /^reuse: APPROVE at h1/);
+});
+
+test('reuse: an unknown flag is refused, not ignored', () => {
+  const { raw } = prFolder();
+  withState(raw, {});
+  const r = runArgs(raw, 'reuse', 'h1', '--frsh');
+  assert.equal(r.status, 2, r.stdout);
+  assert.match(r.stderr, /unknown flag --frsh/);
+});
+
 // ---- plan: prior-only or a full re-review
 
 const blocking = { tag: 'Blocking', title: 'leaks the count', file_line: 'a.go:10' };
