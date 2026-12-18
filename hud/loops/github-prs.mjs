@@ -157,11 +157,74 @@ const CHECKS = `query($owner: String!, $name: String!, $number: Int!) {
   } } } } }
 }`;
 
-/** Checks that wait on a review: they turn green when the approval lands, so they never hold one. */
-export const REVIEW_GATED = /codeowners|review[- ]?gate|approval|approved/i;
+/**
+ * Where the canonical check and bot rules live: the review skill's plain data
+ * file, read at runtime as JSON (never imported as code: hud/ imports nothing
+ * from outside itself). The review scripts read the same file, so the two
+ * cannot drift. See LOOPS.md, "Check and bot rules".
+ */
+export const CHECKS_FILE = new URL("../../skills/review/data/checks.json", import.meta.url);
 
-const FAILED = new Set(["FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"]);
-const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+/**
+ * The rules this command keeps for a hud installed without the skills beside
+ * it, or a data file it cannot read: today's values of that file. A test pins
+ * them to it, so a change there that is not made here fails.
+ */
+const BUILTIN_RULES = {
+  review_gated: "codeowners|review[- ]?gate|approval|approved",
+  review_gated_flags: "i",
+  failing_states: ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"],
+  passing_states: ["SUCCESS", "NEUTRAL", "SKIPPED"],
+  bot_login_suffixes: ["[bot]", "-app"],
+  bot_login_names: ["reviewbot", "autorev", "depthfirst", "github-actions", "dependabot"],
+};
+
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const strings = (v) => Array.isArray(v) && v.length > 0 && v.every((x) => typeof x === "string" && x) ? v : null;
+const regex = (src, flags) => {
+  try {
+    return typeof src === "string" && src ? new RegExp(src, typeof flags === "string" ? flags : "") : null;
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * The check and bot rules from `file` (CHECKS_FILE by default): `source` is
+ * "file" when it was read and parsed, else "builtin". A field missing or
+ * malformed in a file that parsed keeps its built-in value. Pure but for the
+ * one read.
+ */
+export function loadCheckRules(file = CHECKS_FILE) {
+  let data = null;
+  try {
+    data = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    data = null;
+  }
+  const source = data && typeof data === "object" && !Array.isArray(data) ? "file" : "builtin";
+  const d = source === "file" ? data : {};
+  const b = BUILTIN_RULES;
+  const suffixes = strings(d.bot_login_suffixes) ?? b.bot_login_suffixes;
+  const names = strings(d.bot_login_names) ?? b.bot_login_names;
+  return {
+    source,
+    reviewGated: regex(d.review_gated, d.review_gated_flags ?? b.review_gated_flags) ?? new RegExp(b.review_gated, b.review_gated_flags),
+    failing: new Set(strings(d.failing_states) ?? b.failing_states),
+    passing: new Set(strings(d.passing_states) ?? b.passing_states),
+    // As the review skill's bots.mjs builds it: a suffix at the end, or a
+    // name at the start followed by a word boundary, case ignored.
+    botLogin: new RegExp(`((${suffixes.map(escapeRe).join("|")})$|^(${names.map(escapeRe).join("|")})\\b)`, "i"),
+  };
+}
+
+const CHECK_RULES = loadCheckRules();
+
+/** Checks that wait on a review: they turn green when the approval lands, so they never hold one. */
+export const REVIEW_GATED = CHECK_RULES.reviewGated;
+
+const FAILED = CHECK_RULES.failing;
+const PASSED = CHECK_RULES.passing;
 
 /**
  * Why a head's checks hold its review, or null when they do not: failing
@@ -375,7 +438,13 @@ export function parseArgs(argv, env = process.env) {
   return { queries, opts };
 }
 
-const isBot = (a) => !a || a.__typename === "Bot" || /\[bot\]$/.test(a.login ?? "");
+/**
+ * Whether a GraphQL author is a bot: GitHub's Bot type, or a login the data
+ * file's rule names (the review skill's bots.mjs reads the same rule). An
+ * entry with no author (a deleted account) counts too, here alone: nobody can
+ * be named as having answered, so it never re-arms a follow-up.
+ */
+export const isBot = (a) => !a || a.__typename === "Bot" || CHECK_RULES.botLogin.test(a.login ?? "");
 
 /** Your own submitted reviews (a PENDING draft is not one), oldest first. */
 const myReviews = (reviews, me) =>

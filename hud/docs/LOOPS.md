@@ -300,9 +300,17 @@ of asking GitHub once per row: a pull request it shows merged or closed drops
 out, whatever the row's kind (an awaiting result, a hold, a give-up); an
 awaiting result whose head moved, or that you posted at its head, drops out;
 one open at its head with nothing of yours posted there is checked without
-running `done.awaiting.check`. What the snapshot cannot vouch for (a pull
-request it does not hold, or one it watches but has not re-read since it
-moved) is asked as before. A stale or missing snapshot changes nothing. A
+running `done.awaiting.check`. A follow-up's draft (a mark whose `mode`, or
+whose item's, is `followup`) is answered at a head you already reviewed, so
+there only a review of yours submitted **after** the draft counts as posted:
+the cutoff is the mark's own `ended`, else `started`, else `since`, the rule
+the review skill's `followup.mjs still-waiting` applies. Your original review
+at the same head leaves the follow-up waiting. What the snapshot cannot vouch
+for (a pull request it does not hold, one it watches but has not re-read since
+it moved, or a follow-up whose mark carries none of those dates or whose
+review at the head has no time) is asked through `done.awaiting.check` as
+before. A review run keeps the plain rule: any review of yours at its head,
+as the review skill's `posted-at-head.mjs` decides. A stale or missing snapshot changes nothing. A
 pass likewise forgets a held item, rendered result or not, whose pull request
 the fresh snapshot shows merged or closed, so `hud loop status` stops listing
 it.
@@ -918,7 +926,9 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   checks still run is likely to be pushed to again. The hold lifts on the
   first pass after the checks go green. Checks that wait on a review (a
   codeowners or approval gate, or the names `--review-gated` matches) don't
-  count. **checks** carries the head's rollup state.
+  count. **checks** carries the head's rollup state. Which names wait on a
+  review, and which states fail or pass, follow
+  [Check and bot rules](#check-and-bot-rules).
 - **followup** (`--followup`): a head you already reviewed that someone
   answered since is an item with `mode: "followup"` and a generation of its
   own. See [Follow-ups](#follow-ups).
@@ -966,6 +976,37 @@ node {machinery}/loops/github-prs.mjs --query "<search>" | --pr owner/repo#N [--
   shows the same line. Any discover command may use the file: `{ "until":
   ISO time, "reason": "..." }`; one missing, unreadable or past never stops a
   pass.
+
+#### Check and bot rules
+
+The canonical rule for reading checks and authors is a plain data file in the
+review skill, `skills/review/data/checks.json` (`review.checks/1`): the
+review-gated regex (`review_gated`, compiled with `review_gated_flags`), the
+`failing_states` and `passing_states`, and the bot login rule
+(`bot_login_suffixes`, matched at the end of a login, and `bot_login_names`,
+matched at its start before a word boundary, case ignored). This command
+reads it at runtime as JSON, from `../../skills/review/data/checks.json`
+relative to `hud/loops/`; the review skill's `freshness.mjs` and `bots.mjs`
+read the same file, so the hold and the post read a check, and a bot, the
+same way. Edit the file, not either reader.
+
+- **Override.** `--review-gated <regex>` still replaces the file's
+  review-gated rule for one loop (the review skill's is
+  `FRESHNESS_REVIEW_GATED`).
+- **Standalone.** Where the file is missing or does not parse (a hud
+  installed without the skills beside it) the command uses built-in values,
+  today's values of the file; a field missing or malformed keeps its
+  built-in. A test pins the built-ins to the file.
+- **Bots.** An author is a bot when GitHub types it `Bot` or its login
+  matches the rule. One intended difference from the review skill: an entry
+  with no author at all (a deleted account) counts as a bot here, since
+  nobody can be named as having answered, so it never re-arms a follow-up.
+- **Posted at the head.** Not in the file, and different on purpose by what
+  is asked. Whether a head is one you reviewed (`--followup`, the skip rule)
+  takes any review of yours at it; a review run's result is posted by any
+  review of yours at its head (`posted-at-head.mjs`, and the snapshot); a
+  follow-up's draft only by one submitted after the draft
+  ([What waits on you](#what-waits-on-you)).
 
 #### The PR snapshot
 

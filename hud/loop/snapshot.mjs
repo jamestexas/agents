@@ -106,17 +106,49 @@ export const isClosed = (snap, ref) => CLOSED.has(prState(snap, ref)?.state ?? "
  * the viewer posted a review at that head; { waiting: true } when it is open
  * at that head with no such review and the snapshot's reviews are current;
  * null when the snapshot cannot tell (ask GitHub).
+ *
+ * Two rules for "the viewer posted", by what the row is:
+ * - a review run (no `after`): any submitted review of the viewer's at that
+ *   head, the rule posted-at-head.mjs applies;
+ * - a follow-up (`after` given, from followupCutoff): only a review submitted
+ *   after the follow-up's draft. The review the follow-up answers is at the
+ *   same head by construction, so "any review at the head" would settle every
+ *   follow-up the moment it is drafted. followup.mjs still-waiting's rule.
+ *   An `after` that is not a date, or a review at the head with no time,
+ *   cannot be placed: null, so the configured check decides. Closed and
+ *   moved still settle: neither depends on a date.
  */
-export function waitingFromSnapshot(snap, ref, head) {
+export function waitingFromSnapshot(snap, ref, head, opts = {}) {
   const p = prState(snap, ref);
   if (!p || !head) return null;
   if (CLOSED.has(p.state)) return { waiting: false, why: `the pull request is ${p.state.toLowerCase()} (discovery's snapshot)` };
   if (p.state !== "OPEN") return null;
   if (p.head && p.head !== head) return { waiting: false, why: `its head moved to ${String(p.head).slice(0, 8)}; the review is for ${String(head).slice(0, 8)} (discovery's snapshot)` };
   if (!p.current || !p.viewer) return null;
-  const mine = p.reviews.filter((r) => r?.author?.login === p.viewer && r?.commit?.oid === head && r?.state && r.state !== "PENDING");
-  if (mine.length) return { waiting: false, why: `posted ${mine.at(-1).state} at ${String(head).slice(0, 8)} (discovery's snapshot)` };
+  const atHead = p.reviews.filter((r) => r?.author?.login === p.viewer && r?.commit?.oid === head && r?.state && r.state !== "PENDING");
+  if (!Object.hasOwn(opts, "after")) {
+    if (atHead.length) return { waiting: false, why: `posted ${atHead.at(-1).state} at ${String(head).slice(0, 8)} (discovery's snapshot)` };
+    return { waiting: true };
+  }
+  const cutoff = Date.parse(opts.after ?? "");
+  if (!Number.isFinite(cutoff)) return null;
+  const times = atHead.map((r) => Date.parse(r.submittedAt ?? ""));
+  const later = atHead.filter((_, i) => times[i] > cutoff);
+  if (later.length) return { waiting: false, why: `posted ${later.at(-1).state} at ${String(head).slice(0, 8)} after the follow-up was drafted (discovery's snapshot)` };
+  if (times.some((t) => !Number.isFinite(t))) return null;
   return { waiting: true };
+}
+
+/**
+ * The time a follow-up's draft dates from, read from its own done mark (the
+ * review skill's followup/state.json): `ended` (rendered), else `started`,
+ * else `since` (the operator's review it answers). Null when the mark carries
+ * none of them. The same order followup.mjs still-waiting uses, read as data.
+ */
+export function followupCutoff(data) {
+  if (!isObject(data)) return null;
+  for (const k of ["ended", "started", "since"]) if (typeof data[k] === "string" && data[k]) return data[k];
+  return null;
 }
 
 const hhmm = (ms) => new Date(ms).toISOString().slice(11, 16);

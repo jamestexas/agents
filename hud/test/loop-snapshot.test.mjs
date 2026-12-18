@@ -10,7 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { pending, statusText, tick } from "../loop.mjs";
-import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, isFresh, parseSnapshot, waitingFromSnapshot } from "../loop/snapshot.mjs";
+import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, followupCutoff, isFresh, parseSnapshot, waitingFromSnapshot } from "../loop/snapshot.mjs";
 
 const HEAD = "a".repeat(40);
 const NOW = new Date("2026-12-01T00:05:00Z");
@@ -144,4 +144,79 @@ test("status shows the snapshot's age, what the last pass re-read and reused, an
   assert.match(text, /discovery snapshot: 2m old; last pass incremental: re-read 2, reused 291, 5 requests, 9 points; full sweep 5m ago, next due 01:00 UTC/);
   const none = tree(t, { "loops/reviews.json": LOOP, "loops/reviews/state.json": state({}) });
   assert.doesNotMatch(statusText(none, "reviews", null, NOW), /discovery snapshot/);
+});
+
+// A follow-up drafts an answer at a head the operator already reviewed, so
+// that original review is at the same head by construction: only a review
+// submitted after the draft settles it (followup.mjs stillWaiting's rule).
+const SINCE = "2026-11-30T10:00:00Z";
+const STARTED = "2026-11-30T12:00:00.000Z";
+const ENDED = "2026-11-30T12:05:00.000Z";
+const FOLLOWUP_MARK = "projects/*/prs/PR-{number}/followup/state.json";
+const FOLLOWUP_LOOP = {
+  ...LOOP,
+  done: {
+    ...LOOP.done,
+    modes: { followup: { file: FOLLOWUP_MARK, equals: { head: "{head}", phase: ["rendered", "posted"] }, awaiting: { equals: { phase: "rendered" }, reason: "follow-up drafted ({verdict}) at {head}, not posted", check: ["false"] } } },
+  },
+};
+const followupMark = (n, over = {}) => ({ [`projects/p/prs/PR-${n}/followup/state.json`]: { schema: "review.followup-state/1", mode: "followup", head: HEAD, viewer: "octo-cat", phase: "rendered", verdict: "COMMENT", since: SINCE, started: STARTED, ended: ENDED, ...over } });
+const followupRec = (n) => rec(n, { vars: { id: `owner/repo#${n}`, number: n, head: HEAD, mode: "followup" } });
+const review = (at) => ({ author: { login: "octo-cat" }, state: "COMMENTED", commit: { oid: HEAD }, submittedAt: at });
+
+test("waitingFromSnapshot with a follow-up's cutoff: only a review after it ends the wait; no usable cutoff cannot tell", () => {
+  const s = snapshot({
+    prs: {
+      "owner/repo#1": entry(1, { node: { reviews: { nodes: [review(SINCE)] } } }),
+      "owner/repo#2": entry(2, { node: { reviews: { nodes: [review(SINCE), review("2026-11-30T12:06:00Z")] } } }),
+      "owner/repo#3": entry(3, { node: { reviews: { nodes: [review(SINCE), { ...review(null) }] } } }),
+    },
+    closed: { "owner/repo#5": { state: "MERGED", head: HEAD } },
+  });
+  assert.deepEqual(waitingFromSnapshot(s, "owner/repo#1", HEAD, { after: ENDED }), { waiting: true }, "the original review is before the draft");
+  assert.match(waitingFromSnapshot(s, "owner/repo#2", HEAD, { after: ENDED }).why, /posted COMMENTED .* after the follow-up/);
+  assert.equal(waitingFromSnapshot(s, "owner/repo#3", HEAD, { after: ENDED }), null, "a review at the head with no time cannot be placed");
+  assert.equal(waitingFromSnapshot(s, "owner/repo#1", HEAD, { after: null }), null, "no cutoff: ask the check");
+  assert.equal(waitingFromSnapshot(s, "owner/repo#1", HEAD, { after: "not a date" }), null);
+  assert.match(waitingFromSnapshot(s, "owner/repo#5", HEAD, { after: null }).why, /merged/, "closed needs no date");
+  // A review run keeps posted-at-head.mjs's rule: any operator review at the head.
+  assert.match(waitingFromSnapshot(s, "owner/repo#1", HEAD).why, /posted COMMENTED/);
+});
+
+test("followupCutoff reads the follow-up's own done mark: ended, else started, else since", () => {
+  assert.equal(followupCutoff({ ended: ENDED, started: STARTED, since: SINCE }), ENDED);
+  assert.equal(followupCutoff({ ended: null, started: STARTED, since: SINCE }), STARTED);
+  assert.equal(followupCutoff({ since: SINCE }), SINCE);
+  assert.equal(followupCutoff({}), null);
+  assert.equal(followupCutoff(null), null);
+});
+
+test("pending: a follow-up with only the original review at its head stays; a later review clears it; no dates falls through to the check", async (t) => {
+  const files = (marks, reviews) => ({
+    "loops/reviews.json": FOLLOWUP_LOOP,
+    "loops/reviews/state.json": state({ "owner/repo#1": followupRec(1) }),
+    [`loops/reviews/${SNAPSHOT_FILE}`]: snapshot({ prs: { "owner/repo#1": entry(1, { node: { reviews: { nodes: reviews } } }) } }),
+    ...marks,
+  });
+  {
+    const root = tree(t, files(followupMark(1), [review(SINCE)]));
+    const { ran, runCheck } = recordingCheck();
+    const doc = await pending(root, { runCheck, now: NOW, listStores: () => [] });
+    assert.deepEqual(ran, [], "the snapshot answered: still waiting");
+    assert.deepEqual(doc.items.map((r) => [r.id, r.kind, r.checked]), [["owner/repo#1", "awaiting", true]]);
+  }
+  {
+    const root = tree(t, files(followupMark(1), [review(SINCE), review("2026-11-30T12:30:00Z")]));
+    const { ran, runCheck } = recordingCheck();
+    const doc = await pending(root, { runCheck, now: NOW, listStores: () => [] });
+    assert.deepEqual(ran, []);
+    assert.deepEqual(doc.items, [], "the operator answered after the draft");
+  }
+  {
+    const root = tree(t, files(followupMark(1, { since: undefined, started: undefined, ended: undefined }), [review(SINCE)]));
+    const { ran, runCheck } = recordingCheck();
+    const doc = await pending(root, { runCheck, now: NOW, listStores: () => [] });
+    assert.equal(ran.length, 1, "no cutoff: the configured check decides");
+    assert.deepEqual(doc.items.map((r) => r.id), ["owner/repo#1"]);
+  }
 });

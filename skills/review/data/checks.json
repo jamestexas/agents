@@ -1,0 +1,16 @@
+{
+  "schema": "review.checks/1",
+  "about": "The canonical rule for reading a pull request's checks and authors, shared as plain data: skills/review/scripts (freshness.mjs, bots.mjs) and hud/loops/github-prs.mjs each read this file at runtime and import no code from the other. review_gated is a JavaScript RegExp source compiled with review_gated_flags: a check whose name matches waits on a review and never holds one. failing_states and passing_states are check states or conclusions, upper case. A login is a bot when it ends with one of bot_login_suffixes or begins with one of bot_login_names followed by a word boundary, case ignored. The examples are the names both readers' tests classify.",
+  "review_gated": "codeowners|review[- ]?gate|approval|approved",
+  "review_gated_flags": "i",
+  "failing_states": ["FAILURE", "ERROR", "CANCELLED", "TIMED_OUT", "ACTION_REQUIRED", "STARTUP_FAILURE"],
+  "passing_states": ["SUCCESS", "NEUTRAL", "SKIPPED"],
+  "bot_login_suffixes": ["[bot]", "-app"],
+  "bot_login_names": ["reviewbot", "autorev", "depthfirst", "github-actions", "dependabot"],
+  "examples": {
+    "review_gated": ["CODEOWNERS", "codeowners-check", "review-gate", "Review Gate", "reviewgate", "Approval required", "approved-by-team"],
+    "not_review_gated": ["build", "unit tests", "lint", "reviewdog", "gate", "approve-bot-lint"],
+    "bot": ["helper-bot[bot]", "deploy-app", "Dependabot", "github-actions", "reviewbot-staging", "AUTOREV"],
+    "person": ["octo-cat", "appleseed", "approver", "app-builder", "mybot", "reviewbotanist"]
+  }
+}
