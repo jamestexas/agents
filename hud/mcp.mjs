@@ -14,6 +14,17 @@
 //       names the review and every asking message. A reaction that fails is
 //       reported and recorded, never fails the post; with no source recorded
 //       nothing more happens. Close-out never sends a message.
+//       The send runs as a detached job (post-job.mjs): the approval gate
+//       may wait up to the policy's approve_gate_wait_min, past an MCP
+//       client's ~120s timeout. The call waits a short settle window; a send
+//       that ends inside it answers with its outcome, otherwise the answer is
+//       `posting; waiting on <checks>` (or `posting; still running`) and
+//       review_post_status has the outcome. A second review_post while a job
+//       runs reports that job and starts nothing.
+//   review_post_status { pr: "owner/repo#N" }
+//       what the post job came to: still running, posted (with the url),
+//       held or downgraded by the gate (work/post.gate.json), or failed with
+//       its exit code, stderr tail and gate outcome. Reads only.
 //   review_request { pr: "owner/repo#N", loop?: "<name>", source?: {
 //                    kind: "slack", channel, ts, permalink?, from? } }
 //       asks a loop to review the PR, through the loop's own checks (CI,
@@ -50,12 +61,13 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { addRequest, listLoops, loadDef, treesFor } from './loop.mjs';
 import { recordMissed } from './closeout-missed.mjs';
 import { addSource, closeOut, closeoutText, sourcesFor } from './review-sources.mjs';
 import { readJSON } from './readjson.mjs';
+import { jobFiles, jobStatus, pidAlive, statusText, writeJSONAtomic, JOB_SCHEMA } from './post-job.mjs';
 
 const here = path.dirname(fs.realpathSync(fileURLToPath(import.meta.url)));
 const SCRIPTS = path.resolve(here, '..', 'skills', 'review', 'scripts');
@@ -136,6 +148,11 @@ function missedCloseout({ root, roots, ref, head = null, reviewUrl = null, reaso
 // A --call child prints its result on one line after this mark, so stray
 // output from anything it runs cannot be mistaken for it.
 const CALL_MARK = 'hud-mcp-call ';
+// How long review_post waits for its job before answering "posting; ...":
+// long enough for a send with no gate wait, well inside a client's ~120s.
+const SETTLE_MS = 20_000;
+const POLL_MS = 200;
+const sleepSync = (ms) => { if (ms > 0) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 const FRESH_TIMEOUT = 900_000;
 
 /** Runs one tool call in a fresh process of the checkout's mcp.mjs. */
@@ -162,8 +179,13 @@ export const TOOLS = [
   },
   {
     name: 'review_post',
-    description: 'Post the review that review_preview staged for this pull request, only if the PR is still open at the given head. Pass the full head sha shown by review_preview.',
+    description: 'Post the review that review_preview staged for this pull request, only if the PR is still open at the given head. Pass the full head sha shown by review_preview. The send runs as a background job: a quick one answers with its outcome; one held in the approval gate answers "posting; waiting on <checks>", and review_post_status reports the outcome. Calling again while it runs reports the running job.',
     inputSchema: { type: 'object', properties: { pr: { type: 'string' }, head: { type: 'string', description: 'full 40-character head sha' } }, required: ['pr', 'head'] },
+  },
+  {
+    name: 'review_post_status',
+    description: 'Report what the post review_post started for this pull request came to: still running (and what the approval gate waits on), posted (with the review url), held or downgraded by the approval gate, or failed (exit code, stderr tail, gate outcome). Reads only.',
+    inputSchema: { type: 'object', properties: { pr: { type: 'string', description: 'owner/repo#N' } }, required: ['pr'] },
   },
   {
     name: 'review_request',
@@ -207,7 +229,7 @@ export function call(name, args, opts = {}) {
 }
 
 /** One tool call in this process. Pure apart from the scripts it runs. */
-function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = new Date() } = {}) {
+function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = new Date(), spawnJob, alive = pidAlive, clock = Date.now, sleep = sleepSync, settleMs = SETTLE_MS, pollMs = POLL_MS } = {}) {
   const roots = () => rootsOf(root, listStores);
   if (!REF.test(args?.pr ?? '')) return { text: 'pr must look like owner/repo#N', isError: true };
   if (name === 'review_request') {
@@ -245,27 +267,109 @@ function callHere(name, args, { root = process.env.HUD_ROOT || path.join(os.home
     const staged = node('post.mjs', 'stage');
     return { text: `${fresh.out}\n\n${staged.out}`, isError: staged.status !== 0 };
   }
+  const files = jobFiles(found.run);
+  const report = () => statusText(jobStatus(found.run, { alive }), { ref: args.pr, root, files });
+  if (name === 'review_post_status') return report();
   if (name === 'review_post') {
     if (!SHA.test(args.head ?? '')) return { text: 'head must be the full 40-character sha review_preview showed', isError: true };
+    // One job at a time: a second call while the first runs reports it.
+    const current = jobStatus(found.run, { alive });
+    if (current.state === 'running') {
+      const r = report();
+      const [first, ...rest] = r.text.split('\n');
+      return { text: [first, `already running (pid ${current.job.pid ?? 'starting'}, head ${current.job.head}); no second post started.`, ...rest].join('\n'), isError: false };
+    }
     // post.mjs send makes every check (open, head, policy, new reviews,
     // failing checks, other reviewers' standing objections) on its own, so
-    // this tool is safe without a preview.
-    const sent = node('post.mjs', 'send', args.head);
-    if (sent.status !== 0) return { text: sent.out, isError: true };
+    // this tool is safe without a preview. It runs as a detached job
+    // (post-job.mjs), since the approval gate can wait past the client's
+    // timeout.
+    const started = new Date(clock());
+    fs.rmSync(files.result, { force: true });
+    const job = { schema: JOB_SCHEMA, pr: args.pr, head: args.head, pid: null, started: started.toISOString(), log: files.log, stderr: files.stderr };
+    writeJSONAtomic(files.record, job);
+    // An injected runner stands in for every process this module starts, the
+    // job included: the job then runs here, through it, before this returns.
+    const startJob = spawnJob ?? (exec === sh ? spawnDetached : () => { runPostJob(found.run, { root, run: exec, listStores, now: () => now }); return { pid: process.pid }; });
+    let pid;
+    try {
+      ({ pid } = startJob({ run: found.run, head: args.head, root, env }));
+    } catch (e) {
+      writeJSONAtomic(files.result, { exit: null, ended: new Date(clock()).toISOString(), text: '', isError: true, error: `could not start the post job: ${e.message}` });
+    }
+    writeJSONAtomic(files.record, { ...job, pid: pid ?? null });
+    // Settle window: a send that needs no gate wait answers with its outcome.
+    const deadline = clock() + settleMs;
+    while (jobStatus(found.run, { alive }).state === 'running' && clock() < deadline) sleep(Math.min(pollMs, deadline - clock()));
+    return report();
+  }
+  return { text: `unknown tool ${name}`, isError: true };
+}
+
+/**
+ * The detached job's body (`mcp.mjs --post-job <run>`): post.mjs send at the
+ * recorded head, its stdout and stderr to the job's log files, then the same
+ * close-out an in-place post ran, and the outcome to post.job.result.json.
+ */
+export function runPostJob(runDir, { root = process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), run: exec = sh, listStores, now = () => new Date() } = {}) {
+  const files = jobFiles(runDir);
+  const job = readJSON(files.record);
+  const env = { ...process.env, HUD_ROOT: root };
+  let result;
+  try {
+    if (!job || !SHA.test(job.head ?? '')) throw new Error(`no post job with a head recorded in ${files.record}`);
+    const argv = [path.join(SCRIPTS, 'post.mjs'), runDir, 'send', job.head];
+    const sent = exec === sh ? sendToFiles(argv, env, files) : stubSend(exec, argv, env, files);
+    const done = finishPost({ root, roots: () => rootsOf(root, listStores), ref: job.pr, head: job.head, sent, exec, env, now: now() });
+    result = { exit: sent.status, ...(sent.signal ? { signal: sent.signal } : {}), ended: new Date().toISOString(), text: done.text, isError: done.isError };
+  } catch (e) {
+    result = { exit: null, ended: new Date().toISOString(), text: '', isError: true, error: `the post job failed: ${e.message}` };
+  }
+  writeJSONAtomic(files.result, result);
+  return result;
+}
+
+/** post.mjs send with stdout and stderr streamed to the job's files, no timeout: the gate bounds it. */
+function sendToFiles(argv, env, files) {
+  const out = fs.openSync(files.log, 'w');
+  const err = fs.openSync(files.stderr, 'w');
+  let r;
+  try { r = spawnSync(process.execPath, argv, { env, stdio: ['ignore', out, err] }); } finally { fs.closeSync(out); fs.closeSync(err); }
+  const read = (f) => { try { return fs.readFileSync(f, 'utf8'); } catch { return ''; } };
+  return { status: r.status, signal: r.signal ?? null, out: `${read(files.log)}${read(files.stderr)}`.trim() };
+}
+
+/** The same through an injected runner (tests): its output becomes the log. */
+function stubSend(exec, argv, env, files) {
+  const r = exec(process.execPath, argv, { env });
+  fs.writeFileSync(files.log, `${r.out ?? ''}\n`);
+  fs.writeFileSync(files.stderr, r.status === 0 ? '' : `${r.out ?? ''}\n`);
+  return { status: r.status, signal: null, out: String(r.out ?? '') };
+}
+
+/** After send: its output as the tool text, and the close-out once GitHub took the review. */
+function finishPost({ root, roots, ref, head, sent, exec, env, now }) {
+  if (sent.status !== 0) return { text: sent.out, isError: true };
     // Close-out runs only after GitHub took the review. When it cannot run
     // and someone asked for the review in Slack, say so and leave a mark
     // pending shows, rather than end quietly with the asking messages bare.
-    const posted = /^posted (\S+): (\S+)$/m.exec(sent.out);
-    if (!posted) return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref: args.pr, head: args.head, now, reason: 'post.mjs send succeeded but printed no "posted <state>: <url>" line to close out from' })}`, isError: false };
-    let closed;
-    try {
-      closed = closeOut({ root, roots: roots(), ref: args.pr, head: args.head, state: posted[1], reviewUrl: posted[2], now, run: (argv) => { const r = exec(argv[0], argv.slice(1), { env }); return { status: r.status, out: r.out }; } });
-    } catch (e) {
-      return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref: args.pr, head: args.head, reviewUrl: posted[2], now, reason: `closeOut threw: ${e.message}` })}`, isError: false };
-    }
-    return { text: closed ? `${sent.out}\n\n${closeoutText(closed)}` : sent.out, isError: false };
+  const posted = /^posted (\S+): (\S+)$/m.exec(sent.out);
+  if (!posted) return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref, head, now, reason: 'post.mjs send succeeded but printed no "posted <state>: <url>" line to close out from' })}`, isError: false };
+  let closed;
+  try {
+    closed = closeOut({ root, roots: roots(), ref, head, state: posted[1], reviewUrl: posted[2], now, run: (argv) => { const r = exec(argv[0], argv.slice(1), { env }); return { status: r.status, out: r.out }; } });
+  } catch (e) {
+    return { text: `${sent.out}${missedCloseout({ root, roots: roots(), ref, head, reviewUrl: posted[2], now, reason: `closeOut threw: ${e.message}` })}`, isError: false };
   }
-  return { text: `unknown tool ${name}`, isError: true };
+  return { text: closed ? `${sent.out}\n\n${closeoutText(closed)}` : sent.out, isError: false };
+}
+
+/** Starts `mcp.mjs --post-job <run>` detached from this process, so it outlives the call. */
+function spawnDetached({ run, env }) {
+  const child = spawn(process.execPath, [path.join(here, 'mcp.mjs'), '--post-job', run], { env, detached: true, stdio: 'ignore' });
+  child.unref();
+  if (!child.pid) throw new Error('spawn returned no pid');
+  return { pid: child.pid };
 }
 
 /** One JSON-RPC request to its response, or null for a notification. */
@@ -295,6 +399,11 @@ function main(argv) {
     try { args = JSON.parse(argv[2] ?? '{}'); } catch { args = null; }
     const r = args && typeof args === 'object' ? callHere(argv[1], args) : { text: 'hud mcp --call <tool> <json>: the arguments are not a JSON object', isError: true };
     process.stdout.write(`${CALL_MARK}${JSON.stringify(r)}\n`);
+    return;
+  }
+  // The detached post job review_post starts.
+  if (argv[0] === '--post-job') {
+    runPostJob(argv[1]);
     return;
   }
   const started = machineryIdentity();

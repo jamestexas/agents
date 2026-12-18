@@ -610,7 +610,7 @@ machine opts in with one line. Details: [JOBS.md](JOBS.md).
 
 ## Posting a review from a session
 
-`hud mcp` is a small MCP server (stdio, no dependencies) with three tools for
+`hud mcp` is a small MCP server (stdio, no dependencies) with four tools for
 a session a person supervises:
 
 - `review_preview {pr}` rechecks the live pull request against the HUD's
@@ -624,13 +624,30 @@ a session a person supervises:
   (The start reaction went on when the review loop dispatched the review, and
   an ask that ends with no post is closed out by slack-watch; see
   [Closing out a review asked for in Slack](LOOPS.md#closing-out-a-review-asked-for-in-slack).)
+  The send runs as a detached job, because the approval gate can wait up to
+  the policy's `approve_gate_wait_min` (10 minutes by default) and an MCP
+  client gives up on a call after about 120 seconds. The call waits a short
+  settle window (20 seconds): a send that ends inside it answers with its
+  outcome, as before. Otherwise the answer is `posting; waiting on <checks>`
+  when the staged event is an APPROVE the policy gates, or `posting; still
+  running`, and the job finishes the post and its close-out on its own. A
+  second `review_post` while the job runs reports that job and starts no
+  other. The job is recorded in the run's `work/post.job.json` (pid, start
+  time, and the paths of its stdout log and stderr), and its outcome in
+  `work/post.job.result.json`.
+- `review_post_status {pr}` reports what that job came to: still running
+  (and what it waits on), posted with the review's url, downgraded (the gate
+  posted the APPROVE as a COMMENT) or held (nothing posted, send again later),
+  both read from the run's `work/post.gate.json`, or failed. A failure always
+  says why: the exit code (or `exit none` when the job died without recording
+  one), the tail of its stderr, and the gate outcome. It only reads.
 - `review_request {pr, loop?, source?}` asks a review loop to review the PR
   now, the same as `hud loop request`: through the loop's own checks, not a
   run started beside it. `source` (`{kind: "slack", channel, ts,
   permalink?, from?}`) records where it was asked, so posting can close it
   out there. See [Closing out a review asked for in Slack](LOOPS.md#closing-out-a-review-asked-for-in-slack).
 
-Neither tool writes a body or picks a verdict. Both come from the review's
+None of them writes a body or picks a verdict. Both come from the review's
 run in the tree, so a caller can only publish a review that already exists,
 for the commit it was written about.
 
@@ -638,7 +655,8 @@ for the commit it was written about.
 claude mcp add hud -- hud mcp
 ```
 
-Add it to sessions you supervise. Whether `review_post` asks is your choice:
+Add it to sessions you supervise. `review_post_status` only reads, so it can
+be "allow". Whether `review_post` asks is your choice:
 
 - **"ask"** when you want to sign off each post at the permission prompt.
 - **"allow"** when you rely on the server's own checks. `post.mjs send` makes

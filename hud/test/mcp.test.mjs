@@ -5,9 +5,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { call, findRun, handle, machineryIdentity, staleness, TOOLS } from "../mcp.mjs";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { call, findRun, handle, machineryIdentity, runPostJob, staleness, TOOLS } from "../mcp.mjs";
 
 const SHA = "a".repeat(40);
+const HERE = path.dirname(fileURLToPath(import.meta.url));
 function tree() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "hud-mcp-"));
   const put = (p, s) => {
@@ -166,6 +169,14 @@ function postFixture({ author = "someone", policy = "---\ndiscuss_only: [quiet*]
   fs.writeFileSync(path.join(run, "evidence/pr/context.json"), JSON.stringify({ pr: { author } }));
   fs.writeFileSync(path.join(run, "work/post.payload.json"), JSON.stringify({ repo: "o/r", pr: 7, head: SHA, author, own_pr: false, stage_only: false, event: "APPROVE", approved_over_failing: null, staged_at: "2026-01-02T00:00:00Z", since: "2026-01-01T00:00:00Z", viewer: "me", body: "TL;DR: fine.", comments: [], ...payload }));
   if (policy !== null) fs.writeFileSync(path.join(root, "review-policy.md"), policy);
+  // post.mjs send recomputes the verdict from work/findings.json and checks the
+  // digest of its inputs; verdict.mjs (run as a CLI, never imported) gives both.
+  fs.writeFileSync(path.join(run, "work/findings.json"), "[]");
+  const v = spawnSync(process.execPath, [path.join(HERE, "..", "..", "skills", "review", "scripts", "verdict.mjs"), run], { encoding: "utf8" });
+  const verdict = JSON.parse(v.stdout);
+  fs.writeFileSync(path.join(run, "work/verdict.json"), JSON.stringify(verdict));
+  const staged = JSON.parse(fs.readFileSync(path.join(run, "work/post.payload.json"), "utf8"));
+  fs.writeFileSync(path.join(run, "work/post.payload.json"), JSON.stringify({ inputs_digest: verdict.inputs_digest, verdict: verdict.verdict, ...staged }));
   return root;
 }
 
@@ -233,7 +244,7 @@ test("review_post alone refuses an approval over another reviewer's changes-requ
   const calls = fakeGhPath(t, { reviews: [{ author: { login: "octo-reviewer" }, submittedAt: "2000-01-01T00:00:00Z", state: "CHANGES_REQUESTED", commit: { oid: "old" } }] });
   const r = call("review_post", { pr: "o/r#7", head: SHA }, { root: postFixture(), listStores: () => [] });
   assert.equal(r.isError, true);
-  assert.match(r.text, /octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`/);
+  assert.match(r.text, /refused: octo-reviewer's changes-requested stands; add a record to work\/settlements\.json/);
   assert.equal(posts(calls), 0);
 });
 
@@ -258,5 +269,186 @@ test("review_preview surfaces stage's refusal of an approval over an unsettled o
   };
   const r = call("review_preview", { pr: "o/r#7" }, { root, run: exec });
   assert.equal(r.isError, true);
-  assert.match(r.text, /refused: octo-reviewer's changes-requested stands; settle it in post\.md with `Settles @octo-reviewer: <why>`, or post COMMENT\/REQUEST_CHANGES/);
+  assert.match(r.text, /refused: octo-reviewer's changes-requested stands; add a record to work\/settlements\.json/);
+});
+
+// ------------------------------------------------------------ review_post as a job
+//
+// review_post hands the send to a detached job (work/post.job.json records its
+// pid, start and logs), waits a short settle window for it, and otherwise
+// returns at once; review_post_status reports the outcome. A fake clock and a
+// fake spawner stand in for time and processes; no real wait, no real gh.
+
+const RUN = (root) => path.join(root, "projects/b/prs/PR-7/raw");
+const jobOf = (root) => JSON.parse(fs.readFileSync(path.join(RUN(root), "work/post.job.json"), "utf8"));
+const putJSON = (p, v) => { fs.mkdirSync(path.dirname(p), { recursive: true }); fs.writeFileSync(p, JSON.stringify(v)); };
+
+/** A clock that only moves when slept on. */
+function fakeClock(start = 1_000_000) {
+  let t = start;
+  const clock = () => t;
+  clock.sleep = (ms) => { t += ms; };
+  return clock;
+}
+
+/** A spawner that records each start and leaves the job running (alive) unless told to finish it. */
+function fakeSpawn(finish) {
+  const starts = [];
+  const fn = (job) => { starts.push(job); if (finish) finish(job); return { pid: 424242 }; };
+  fn.starts = starts;
+  return fn;
+}
+
+function gated(root) {
+  fs.writeFileSync(path.join(root, "review-policy.md"), "---\napprove_gate_check: [ci / gate]\napprove_gate_block_checks: [\"security/*\"]\napprove_gate_wait_min: 10\n---\n");
+  putJSON(path.join(RUN(root), "work/post.payload.json"), { repo: "o/r", pr: 7, head: SHA, event: "APPROVE" });
+}
+
+test("review_post starts the send as a detached job, records it, and answers at once while the gate waits", () => {
+  const root = tree();
+  gated(root);
+  const spawnJob = fakeSpawn();
+  const clock = fakeClock();
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, spawnJob, clock, sleep: clock.sleep, alive: () => true, settleMs: 2000 });
+  assert.equal(r.isError, false, r.text);
+  assert.match(r.text, /^posting; waiting on ci \/ gate, security\/\*/);
+  assert.match(r.text, /review_post_status/);
+  assert.equal(spawnJob.starts.length, 1);
+  assert.equal(spawnJob.starts[0].run, RUN(root));
+  assert.equal(spawnJob.starts[0].head, SHA);
+  const job = jobOf(root);
+  assert.equal(job.pid, 424242);
+  assert.equal(job.pr, "o/r#7");
+  assert.equal(job.head, SHA);
+  assert.equal(job.started, new Date(1_000_000).toISOString());
+  assert.equal(job.log, path.join(RUN(root), "work/post.job.log"));
+  assert.equal(job.stderr, path.join(RUN(root), "work/post.job.stderr"));
+  assert.ok(clock() - 1_000_000 <= 2000, "waited no longer than the settle window");
+});
+
+test("review_post with no gate configured says the post is still running, not what it waits on", () => {
+  const root = tree();
+  const clock = fakeClock();
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, spawnJob: fakeSpawn(), clock, sleep: clock.sleep, alive: () => true, settleMs: 500 });
+  assert.match(r.text, /^posting; still running/);
+});
+
+test("review_post returns the immediate outcome when the job finishes inside the settle window", () => {
+  const root = tree();
+  const clock = fakeClock();
+  const finish = (job) => putJSON(path.join(job.run, "work/post.job.result.json"), { exit: 0, ended: "2026-01-02T00:00:00Z", text: "posted APPROVED: https://example.test/r/1", isError: false });
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, spawnJob: fakeSpawn(finish), clock, sleep: clock.sleep, alive: () => false, settleMs: 2000 });
+  assert.equal(r.isError, false);
+  assert.equal(r.text, "posted APPROVED: https://example.test/r/1");
+});
+
+test("a second review_post while one is running reports that job and starts nothing", () => {
+  const root = tree();
+  gated(root);
+  const spawnJob = fakeSpawn();
+  const clock = fakeClock();
+  const opts = { root, spawnJob, clock, sleep: clock.sleep, alive: () => true, settleMs: 100 };
+  call("review_post", { pr: "o/r#7", head: SHA }, opts);
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, opts);
+  assert.equal(spawnJob.starts.length, 1, "no second job");
+  assert.equal(r.isError, false);
+  assert.match(r.text, /^posting; waiting on ci \/ gate/);
+  assert.match(r.text, /already running \(pid 424242/);
+});
+
+test("review_post_status: nothing started, still running", () => {
+  const root = tree();
+  assert.match(call("review_post_status", { pr: "o/r#7" }, { root }).text, /no post job for o\/r#7/);
+  putJSON(path.join(RUN(root), "work/post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: "l", stderr: "e" });
+  const r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => true });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /^posting; still running \(pid 9, started 2026-01-02T00:00:00Z\)/);
+});
+
+test("review_post_status: posted with the url, downgraded from post.gate.json", () => {
+  const root = tree();
+  const work = path.join(RUN(root), "work");
+  putJSON(path.join(work, "post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: path.join(work, "post.job.log"), stderr: path.join(work, "post.job.stderr") });
+  putJSON(path.join(work, "post.job.result.json"), { exit: 0, text: "posted APPROVED: https://example.test/r/1", isError: false });
+  let r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /^posted APPROVED: https:\/\/example\.test\/r\/1/);
+  putJSON(path.join(work, "post.gate.json"), { approve: false, reason: "after 10 min at aaa, ci / gate pending", event: "COMMENT" });
+  putJSON(path.join(work, "post.job.result.json"), { exit: 0, text: "gate: APPROVE posted as COMMENT: after 10 min\nposted COMMENTED: https://example.test/r/2", isError: false });
+  r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false });
+  assert.equal(r.isError, false);
+  assert.match(r.text, /^downgraded: APPROVE posted as COMMENT \(https:\/\/example\.test\/r\/2\): after 10 min at aaa, ci \/ gate pending/);
+});
+
+test("review_post_status: held, from post.gate.json", () => {
+  const root = tree();
+  const work = path.join(RUN(root), "work");
+  putJSON(path.join(work, "post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: path.join(work, "post.job.log"), stderr: path.join(work, "post.job.stderr") });
+  putJSON(path.join(work, "post.gate.json"), { approve: false, unreadable: true, reason: "could not read check runs", event: "held" });
+  putJSON(path.join(work, "post.job.result.json"), { exit: 1, text: "gate: held", isError: true });
+  const r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^held, nothing posted: could not read check runs/);
+});
+
+test("review_post_status: a failure carries its exit code, the stderr tail and the gate outcome", () => {
+  const root = tree();
+  const work = path.join(RUN(root), "work");
+  putJSON(path.join(work, "post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: path.join(work, "post.job.log"), stderr: path.join(work, "post.job.stderr") });
+  fs.writeFileSync(path.join(work, "post.job.stderr"), "line one\nrefused: head moved to bbbb\n");
+  putJSON(path.join(work, "post.job.result.json"), { exit: 1, text: "refused: head moved to bbbb", isError: true });
+  const r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^post failed \(exit 1\)/);
+  assert.match(r.text, /refused: head moved to bbbb/);
+  assert.match(r.text, /gate: none recorded/);
+  assert.match(r.text, /post\.job\.stderr/);
+});
+
+test("review_post_status: a job that died without a result is a failure that says so", () => {
+  const root = tree();
+  const work = path.join(RUN(root), "work");
+  putJSON(path.join(work, "post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: path.join(work, "post.job.log"), stderr: path.join(work, "post.job.stderr") });
+  fs.writeFileSync(path.join(work, "post.job.stderr"), "Killed\n");
+  const r = call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false });
+  assert.equal(r.isError, true);
+  assert.match(r.text, /^post failed \(exit none\): the post job \(pid 9\) ended without recording a result/);
+  assert.match(r.text, /Killed/);
+  assert.match(r.text, /whether the review posted is not known/);
+});
+
+test("review_post_status ignores a post.gate.json older than the job", () => {
+  const root = tree();
+  const work = path.join(RUN(root), "work");
+  putJSON(path.join(work, "post.gate.json"), { approve: false, reason: "old", event: "COMMENT" });
+  const old = new Date("2026-01-01T00:00:00Z");
+  fs.utimesSync(path.join(work, "post.gate.json"), old, old);
+  putJSON(path.join(work, "post.job.json"), { pr: "o/r#7", head: SHA, pid: 9, started: "2026-01-02T00:00:00Z", log: "l", stderr: path.join(work, "none") });
+  putJSON(path.join(work, "post.job.result.json"), { exit: 0, text: "posted APPROVED: https://example.test/r/1", isError: false });
+  assert.match(call("review_post_status", { pr: "o/r#7" }, { root, alive: () => false }).text, /^posted APPROVED/);
+});
+
+test("the job runner sends through post.mjs, logs both streams, and records exit and close-out text", () => {
+  const root = tree();
+  const run = stub();
+  const job = { run: RUN(root), pr: "o/r#7", head: SHA };
+  putJSON(path.join(RUN(root), "work/post.job.json"), { ...job, pid: 1, started: "2026-01-02T00:00:00Z", log: path.join(RUN(root), "work/post.job.log"), stderr: path.join(RUN(root), "work/post.job.stderr") });
+  runPostJob(RUN(root), { root, run, listStores: () => [] });
+  assert.deepEqual(run.calls[0].args.slice(-3), [RUN(root), "send", SHA]);
+  const res = JSON.parse(fs.readFileSync(path.join(RUN(root), "work/post.job.result.json"), "utf8"));
+  assert.equal(res.exit, 0);
+  assert.equal(typeof res.ended, "string");
+  assert.match(res.text, /post\.mjs .* send a{40}/);
+  assert.match(fs.readFileSync(path.join(RUN(root), "work/post.job.log"), "utf8"), /send a{40}/);
+});
+
+test("end to end: a held gate through the real post.mjs and a detached job, reported by status", async (t) => {
+  fakeGhPath(t, {});
+  const root = postFixture({ policy: "---\napprove_gate_check: [ci / gate]\n---\n" });
+  const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, listStores: () => [] });
+  let status = r;
+  for (let i = 0; i < 100 && /^posting;/.test(status.text); i++) { sleep(100); status = call("review_post_status", { pr: "o/r#7" }, { root }); }
+  assert.equal(status.isError, true, status.text);
+  assert.match(status.text, /^held, nothing posted: could not read check runs/);
 });
