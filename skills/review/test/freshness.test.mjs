@@ -142,3 +142,11 @@ test('activity carries whether its author is a bot, from is_bot or the login', (
   const r = assess(base({ recheckContext }));
   assert.deepEqual(r.activity.map((a) => [a.author, a.bot]), [['scanner[bot]', true], ['flagged', true], ['person', false]]);
 });
+
+test('review-gated checks: the same names the loop treats as waiting on a review', async () => {
+  const { classifyChecks } = await import('../scripts/freshness.mjs');
+  const checks = ['codeowners-gate check', 'Checks review gate', 'require approval', 'Approved by owners', 'unit-tests'].map((name) => ({ name, state: 'FAILURE' }));
+  const r = classifyChecks(checks);
+  assert.deepEqual(r.failing, ['unit-tests']);
+  assert.deepEqual(r.awaitingReview, ['codeowners-gate check', 'Checks review gate', 'require approval', 'Approved by owners']);
+});

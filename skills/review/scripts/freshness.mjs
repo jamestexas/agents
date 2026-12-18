@@ -41,7 +41,7 @@ import { recordFallback } from './fallbacks.mjs';
 
 const FAILING = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
 const PASSING = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-export const REVIEW_GATED = /codeowners|review[- ]?gate|approval/i;
+export const REVIEW_GATED = /codeowners|review[- ]?gate|approval|approved/i;
 
 const firstLine = (s) => String(s ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) ?? '';
 

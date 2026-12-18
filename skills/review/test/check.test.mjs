@@ -361,3 +361,44 @@ test('a run with no rule rows prints no rules line', () => {
   const r = runDir(withRuleRow('Yes — fine', { question: 'Is the timeout bounded?' }));
   assert.doesNotMatch(r.stdout, /^rules:/m);
 });
+
+// ---- checks never decide the verdict: post.mjs caps mechanically, and a check
+// that only waits on a review (a codeowners or approval gate) holds nothing.
+
+// A copy of fixtures/good with a checks probe and a verdict line.
+const withChecks = (checks, verdictLine, post = null) => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-chk-')), 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
+  fs.mkdirSync(path.join(dir, 'evidence', 'probes', 'core'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'evidence', 'probes', 'core', 'pr-checks.out'), JSON.stringify(checks));
+  const s = path.join(dir, 'work', 'summary.md');
+  fs.writeFileSync(s, fs.readFileSync(s, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, verdictLine));
+  if (post !== null) fs.writeFileSync(path.join(dir, 'work', 'post.md'), post);
+  return dir;
+};
+const GATED_ONLY = [{ name: 'build', state: 'SUCCESS' }, { name: 'codeowners-gate check', state: 'FAILURE' }];
+
+test('checks: a verdict line that turns on a review-gated check fails', () => {
+  const r = runDir(withChecks(GATED_ONLY, '**Verdict** — COMMENT. codeowners-gate check is failing, so not approving. Turned on ledger row 1.'));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /checks: the verdict line names codeowners-gate check/);
+});
+
+test('checks: a non-approving body that cites a review-gated check fails; an approving one may mention it', () => {
+  const held = runDir(withChecks(GATED_ONLY, '**Verdict** — COMMENT. Turned on ledger row 1.', 'Not approving while codeowners-gate check fails.\n'));
+  assert.equal(held.status, 1, held.stdout);
+  assert.match(held.stdout, /checks: post\.md cites codeowners-gate check.*waits on a review/);
+  const ok = runDir(withChecks(GATED_ONLY, '**Verdict** — REQUEST_CHANGES. Turned on ledger row 1.'));
+  assert.match(ok.stdout, /checks: .*— ok/);
+});
+
+test('checks: any check named in the verdict line fails (checks never decide the verdict)', () => {
+  const r = runDir(withChecks([{ name: 'unit-tests', state: 'FAILURE' }], '**Verdict** — COMMENT. unit-tests failing. Turned on ledger row 1.'));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /checks: the verdict line names unit-tests/);
+});
+
+test('checks: no checks probe means the gate does not run', () => {
+  const r = run('good');
+  assert.doesNotMatch(r.stdout, /^checks:/m);
+});
