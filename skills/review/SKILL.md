@@ -1081,17 +1081,28 @@ and the new run takes the directory. A younger open run is still refused.
 
 A run rendered under an older `check.mjs` can fail a gate added since, and
 nothing says so until someone previews it. After pulling a new version of
-the skill, re-check every rendered-but-not-posted run:
+the skill, re-check every rendered-but-not-posted run that is still
+actionable. Pass `--live`:
 
 ```bash
-node $SKILL/scripts/recheck-rendered.mjs [--root <runs dir>]   # default: $HUD_ROOT/projects and /tmp/review
+node $SKILL/scripts/recheck-rendered.mjs --live [--root <runs dir>]   # default: $HUD_ROOT/projects and /tmp/review
 ```
 
 It re-runs `check.mjs` on each run whose phase is `rendered` (posted, open,
-`--fast` and pinned runs are skipped), writes `check_stale: {at, lines}` (the
-failing gate lines) into a failing run's `state.json`, removes it from a run
-that now passes, and prints the stale runs. It is data only: it blocks
-nothing. The mark sits outside `events.jsonl`, so the next `state.mjs` op on
+`--fast` and pinned runs are not candidates). It skips three kinds of run.
+Follow-up runs (state mode `followup`) are skipped because they never have a
+ledger, triage or findings. A run is superseded, and skipped, when another
+run of the same PR started later; this uses `state.json` alone. With
+`--live` it also skips a run whose PR merged or closed, or whose head is no
+longer the PR's head. That takes one REST pulls read per repo through `gh`.
+When `gh` fails, the run is kept and a `note:` line says so. Without
+`--live`, runs for merged PRs stay on the list, and they are most of an old
+list. A `skipped: N follow-up, M superseded, K closed/moved` line accounts
+for every rendered run that was not checked, and a skipped run loses any
+earlier `check_stale` mark. For each checked run it writes `check_stale: {at,
+lines}` (the failing gate lines) into a failing run's `state.json`, removes
+it from a run that now passes, and prints the stale runs. It is data only: it
+blocks nothing. The mark sits outside `events.jsonl`, so the next `state.mjs` op on
 that run drops it; fix the run and `finish` it again, which re-runs
 `check.mjs`.
 
