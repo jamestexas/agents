@@ -212,6 +212,17 @@ export function hasAwaiting(def) {
   return Boolean(def.done?.awaiting) || Object.values(def.done?.modes ?? {}).some((m) => Boolean(m.awaiting));
 }
 
+/**
+ * The mode a full review runs in when the loop must run one at a head whose
+ * review mark is already on disk: a follow-up that escalated to FULL REVIEW,
+ * or a request for a head the operator already reviewed. It fills `{mode}`
+ * and HUD_REVIEW_MODE, so the review skill's act (`/review {url} {mode}`)
+ * reads `/review <url> --engage`: a full review that settles every thread.
+ */
+export const FULL_REVIEW_MODE = "--engage";
+/** What status and pending say of an escalated follow-up until its full review runs. */
+export const NEEDS_FULL_REVIEW = "needs a full review: request it";
+
 /** The modes a triage decides between: no act, a fast act, a full act. */
 export const TRIAGE_MODES = ["skip", "fast", "full"];
 /** A Slack ask under this many changed lines takes small_mode without the triage command. */

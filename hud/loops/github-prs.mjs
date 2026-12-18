@@ -51,6 +51,11 @@
 // --despite-changes-requested (HUD_LOOP_DESPITE_CHANGES_REQUESTED=1).
 // --request-source (HUD_LOOP_REQUEST_SOURCE, which the loop sets) says who
 // asked, slack or hand; holds treat both the same.
+// A hand request (not a Slack ask) for a head you already reviewed, with
+// nothing new to follow up, is not skipped: it is a full review (mode FULL_REVIEW_MODE, `rerun`), at
+// the generation `<head>:again:<when asked>` (HUD_LOOP_REQUEST_AT, which the
+// loop sets), so one request runs it once and the loop's done test, which the
+// old review's mark would satisfy, is not what decides it.
 // A changes-requested at an older head holds nothing: the review checks
 // whether it was addressed.
 //
@@ -77,6 +82,7 @@ import { fileURLToPath } from "node:url";
 
 import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, readSnapshotFile } from "../loop/snapshot.mjs";
 import { loopRecorder } from "../loop/fallbacks.mjs";
+import { FULL_REVIEW_MODE } from "../loop/config.mjs";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 /** How much of a pull request's description an item carries. */
@@ -327,7 +333,10 @@ function ghStdout(args) {
  * and the one with the fewest points left is the answer; null with none.
  * An answer lower than the reading just taken, or a kept one standing in for
  * a reading that could not be taken, goes to `fallback` as
- * graphql_budget_lowest.
+ * graphql_budget_lowest, at most once per budget window (the answer's reset):
+ * it is the designed path, and recorded on every read it buried the kinds
+ * that matter. The readings of a window already recorded carry `noted` in
+ * `file`; without a file there is no memory, so each call may record.
  */
 export async function lowestQuota(quota, { file = null, now = Date.now(), reads = 1, fallback = () => {} } = {}) {
   let kept = [];
@@ -352,21 +361,27 @@ export async function lowestQuota(quota, { file = null, now = Date.now(), reads 
     }
   }
   const all = [...kept.filter(live), ...fresh];
+  const lo = all.length ? all.reduce((low, q) => (q.remaining < low.remaining ? q : low)) : null;
+  const reading = (q) => `${q.remaining} of ${q.limit ?? "?"}${Number.isFinite(q.reset) ? ` until ${new Date(q.reset * 1000).toISOString().slice(11, 16)} UTC` : ""}`;
+  const last = fresh.at(-1);
+  // Already recorded for this window: a kept reading with the same reset says so.
+  const noted = lo !== null && Number.isFinite(lo.reset) && all.some((q) => q.noted === true && q.reset === lo.reset);
+  let rec = null;
+  if (lo && last && lo.remaining < last.remaining) {
+    rec = { kind: "graphql_budget_lowest", from: `reading just taken: ${last.remaining}`, to: `${fresh.includes(lo) ? "an earlier reading this pass" : "a kept reading"}: ${lo.remaining}`, reason: `a reading still in force (${reading(lo)}) is lower than the one just taken (${reading(last)}); the lower one stands`, changed_outcome: false };
+  } else if (lo && !last) {
+    rec = { kind: "graphql_budget_lowest", from: "a fresh reading", to: `a kept reading: ${lo.remaining}`, reason: `no fresh reading${failed ? ` (${failed})` : ""}; a kept one still in force stands (${reading(lo)})`, changed_outcome: false };
+  }
+  if (rec && !noted) {
+    fallback(rec);
+    if (Number.isFinite(lo.reset)) for (const q of all) if (q.reset === lo.reset) q.noted = true;
+  }
   if (file) {
     try {
       writeWait(file, all.filter(live).sort((a, b) => a.remaining - b.remaining).slice(0, 8));
     } catch {
       // Remembering is best effort; the answer below stands without it.
     }
-  }
-  if (!all.length) return null;
-  const lo = all.reduce((low, q) => (q.remaining < low.remaining ? q : low));
-  const reading = (q) => `${q.remaining} of ${q.limit ?? "?"}${Number.isFinite(q.reset) ? ` until ${new Date(q.reset * 1000).toISOString().slice(11, 16)} UTC` : ""}`;
-  const last = fresh.at(-1);
-  if (last && lo.remaining < last.remaining) {
-    fallback({ kind: "graphql_budget_lowest", from: `reading just taken: ${last.remaining}`, to: `${fresh.includes(lo) ? "an earlier reading this pass" : "a kept reading"}: ${lo.remaining}`, reason: `a reading still in force (${reading(lo)}) is lower than the one just taken (${reading(last)}); the lower one stands`, changed_outcome: false });
-  } else if (!last) {
-    fallback({ kind: "graphql_budget_lowest", from: "a fresh reading", to: `a kept reading: ${lo.remaining}`, reason: `no fresh reading${failed ? ` (${failed})` : ""}; a kept one still in force stands (${reading(lo)})`, changed_outcome: false });
   }
   return lo;
 }
@@ -394,6 +409,8 @@ export function parseArgs(argv, env = process.env) {
     // Slack ask and a hand request the same.
     requestSource: env?.HUD_LOOP_REQUEST_SOURCE === "slack" ? "slack" : "hand",
     despiteChangesRequested: env?.HUD_LOOP_DESPITE_CHANGES_REQUESTED === "1",
+    // When the request was made: the generation of a re-review it asks for.
+    requestAt: typeof env?.HUD_LOOP_REQUEST_AT === "string" && env.HUD_LOOP_REQUEST_AT ? env.HUD_LOOP_REQUEST_AT : null,
     followup: false,
     graphqlReserve: GRAPHQL_RESERVE,
     fullEveryMs: FULL_EVERY_MS,
@@ -521,7 +538,7 @@ export function followupOf(pr, me, since) {
  * `toItem` already needs for attention (`mineAtHead`, `blockingStale`,
  * `followup`) are passed in rather than computed twice.
  */
-function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
+function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup, again = false }) {
   const author = pr.author?.login ?? null;
   const reviews = pr.reviews?.nodes ?? [];
   // Still waiting on you: a pending request to you, or to a team you named
@@ -547,6 +564,7 @@ function prFacts(pr, me, opts, { mineAtHead, blockingStale, followup }) {
     own: author === me,
     mineAtHead,
     followup,
+    again,
     blockingStale,
     botOverLimit: opts.botMaxLines !== null && isBot(pr.author) && (pr.additions ?? 0) + (pr.deletions ?? 0) > opts.botMaxLines,
     botMaxLines: opts.botMaxLines,
@@ -591,8 +609,8 @@ export const RULES = [
   },
   {
     id: "reviewed-by-you-at-head",
-    why: "your review is at this head and nobody answered since (a follow-up would be work)",
-    when: (f) => f.mineAtHead && !f.followup,
+    why: "your review is at this head and nobody answered since (a follow-up would be work), unless you asked again",
+    when: (f) => f.mineAtHead && !f.followup && !f.again,
     then: (f, item) => { item.skip = "you reviewed this head"; },
   },
   {
@@ -735,12 +753,25 @@ export function toItem(pr, me, weight, opts) {
     if (followup.resolved.length) parts.push(`${followup.resolved.length} of your threads resolved by others`);
     item.attention = `${parts.join(", ")} since your last review at this head; a follow-up pass reads them${followup.flags.length ? ` (${followup.flags.length} resolved by the author)` : ""}`;
   }
+  // Asked again by hand at a head you reviewed, with nothing to follow up: a
+  // full review, once per request (its generation names when it was asked).
+  // Not a Slack ask: slack-watch queues one per mention, and a mention of a
+  // pull request you already answered is not a request to spend another
+  // full review on the same code.
+  const again = Boolean(opts.requested) && opts.requestSource !== "slack" && mineAtHead && !followup && !pr.isDraft && author !== me;
+  if (again) {
+    item.generation = `${pr.headRefOid}:again${opts.requestAt ? `:${opts.requestAt}` : ""}`;
+    item.mode = FULL_REVIEW_MODE;
+    item.rerun = true;
+    const note = "asked again at a head you reviewed: a full review";
+    item.attention = item.attention ? `${item.attention}; ${note}` : note;
+  }
   if (blockingStale) {
     item.blocking_stale = true;
     item.attention_kind = "blocking";
     item.attention = `your changes-requested review stands at ${latestMine.commit.oid.slice(0, 7)}; the head is now ${String(pr.headRefOid).slice(0, 7)}${replies ? `, ${replies} ${replies === 1 ? "reply" : "replies"} since` : ""}`;
   }
-  const facts = prFacts(pr, me, opts, { mineAtHead, blockingStale, followup });
+  const facts = prFacts(pr, me, opts, { mineAtHead, blockingStale, followup, again });
   // The skip/hold decision: the first rule whose `when` holds decides, and
   // a rule that decides to do nothing still stops the rules after it.
   RULES.find((r) => r.when(facts))?.then(facts, item);

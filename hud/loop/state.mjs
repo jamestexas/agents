@@ -177,11 +177,14 @@ export function addRequest(root, name, ref, now = new Date(), opts = {}) {
  *                                             another person's review at the head
  *   HUD_LOOP_DESPITE_CHANGES_REQUESTED=1      a hand request goes past another
  *                                             person's changes-requested at the head
+ *   HUD_LOOP_REQUEST_AT=<ISO>                 when it was asked: a re-review of a
+ *                                             head already reviewed is one per request
  */
 export function requestEnv(r = {}) {
   return {
     HUD_LOOP_REQUEST: "1",
     HUD_LOOP_REQUEST_SOURCE: r.slack ? "slack" : "hand",
+    ...(typeof r.at === "string" && r.at ? { HUD_LOOP_REQUEST_AT: r.at } : {}),
     ...(r.despite_changes_requested === true ? { HUD_LOOP_DESPITE_CHANGES_REQUESTED: "1" } : {}),
   };
 }

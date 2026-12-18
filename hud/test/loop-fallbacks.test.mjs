@@ -215,3 +215,46 @@ test("pending: a fresh snapshot showing the PR merged, or the operator's review 
   assert.equal(await count(tree(t, { ...base, [`loops/reviews/${SNAPSHOT_FILE}`]: snap({ "o/r#123": entry([mine("2026-12-01T10:30:00Z")]) }) })), 1, "the review before it is not an answer");
   assert.equal(await count(tree(t, { ...base, [`loops/reviews/${SNAPSHOT_FILE}`]: snap({ "o/r#123": entry([]) }) })), 1, "open at the head, nothing posted since");
 });
+
+// ------------------------------------------------------------ graphql_budget_lowest is the designed path
+
+test("status: graphql_budget_lowest is the designed path, not counted in fallbacks today; a gate_downgrade still is", (t) => {
+  const lowest = (i) => rec({ at: new Date(Date.parse("2026-12-01T09:00:00.000Z") + i * MIN).toISOString(), source: "loop:reviews", kind: "graphql_budget_lowest", pr: null, head: null, from: "reading just taken: 4763", to: "a kept reading: 4575", reason: "a reading still in force is lower than the one just taken; the lower one stands", changed_outcome: false });
+  const many = Array.from({ length: 60 }, (_, i) => lowest(i));
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    "loops/reviews/state.json": STATE,
+    [FALLBACKS_FILE]: seed([...many, rec({ at: "2026-12-01T10:30:00.000Z", kind: "gate_downgrade", from: "APPROVE", to: "COMMENT", reason: "a required check failed" }), lowest(120)]),
+  });
+  const text = statusText(root, "reviews", null, NOW);
+  assert.match(text, /^fallbacks today: 1 \(gate_downgrade 1\), last: gate_downgrade a required check failed at 2026-12-01T10:30:00.000Z$/m);
+  assert.doesNotMatch(text, /graphql_budget_lowest/);
+  // only the designed path today: no line at all
+  const quiet = tree(t, { "loops/reviews.json": LOOP, "loops/reviews/state.json": STATE, [FALLBACKS_FILE]: seed(many) });
+  assert.doesNotMatch(statusText(quiet, "reviews", null, NOW), /fallbacks today/);
+});
+
+test("pending: a graphql_budget_lowest record is never a fallback row, whatever it says", async (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    "loops/reviews/state.json": { ...STATE, items: {} },
+    [FALLBACKS_FILE]: seed([rec({ kind: "graphql_budget_lowest", changed_outcome: true }), rec({ pr: "o/r#124", kind: "gate_downgrade" })]),
+  });
+  const doc = await pending(root, { listStores: () => [], now: NOW });
+  assert.deepEqual(doc.items.filter((r) => r.kind === "fallback").map((r) => [r.id, r.fallback.kind]), [["o/r#124", "gate_downgrade"]]);
+});
+
+test("discover: graphql_budget_lowest is recorded at most once per budget window, and again in the next one", async (t) => {
+  const root = tree(t);
+  const waitFile = path.join(root, "loops", "reviews", "discover-wait.json");
+  const reset = Math.floor(T0 / 1000) + 1800;
+  fs.mkdirSync(path.dirname(waitFile), { recursive: true });
+  fs.writeFileSync(path.join(root, "loops", "reviews", "graphql-quota.json"), JSON.stringify([{ remaining: 900, limit: 5000, reset }]));
+  for (let i = 0; i < 6; i++) await pass(["--query", "q"], { ...deps(), waitFile }, T0 + i * 5 * MIN);
+  assert.equal(kinds(root, "graphql_budget_lowest").length, 1, "six passes standing on the same kept reading: one record");
+  // the kept budget's window ends; a new low reading in a new window is recorded once more
+  const next = Math.floor(T0 / 1000) + 5400;
+  fs.writeFileSync(path.join(root, "loops", "reviews", "graphql-quota.json"), JSON.stringify([{ remaining: 700, limit: 5000, reset: next }]));
+  for (let i = 0; i < 3; i++) await pass(["--query", "q"], { ...deps(async () => ({ remaining: 4000, limit: 5000, reset: next + 600 })), waitFile }, T0 + 40 * MIN + i * 5 * MIN);
+  assert.equal(kinds(root, "graphql_budget_lowest").length, 2);
+});
