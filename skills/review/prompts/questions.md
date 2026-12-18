@@ -15,7 +15,8 @@ A `prior finding` entry comes from an earlier review of this PR. Ask
 whether it is fixed, answered or still open at this head. The settler is
 `probes/core/since-last-review.out` plus the file the entry cites, plus
 `prior/post.md` when the entry says `posted`, since that is what the author
-was shown. A `prior review (legacy)` entry names a file under
+was shown. An entry marked `publication unknown` may or may not have reached
+the author: ask the question without assuming either. A `prior review (legacy)` entry names a file under
 `prior/legacy/`: ask whether what it raised still holds, with that file as
 the settler. After the prior rows, spend the budget first on the hunks that
 `since-last-review.out` names. If the list is `(none)`, write no such

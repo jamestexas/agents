@@ -432,15 +432,31 @@ if [ -n "$SINCE" ]; then
     # a plain diff of the two heads carries every base commit in between, so the
     # probe compares the two PR ranges with range-diff instead: only the PR's
     # own commits, matched old to new.
-    probe core since-last-review --env "REPO_DIR=$REPO_DIR" --env "SINCE=$SINCE" --env "HEAD=$HEAD" --env "BASE=$BASE" --env "MB=$MB" -- bash -c '
+    # The range-diff is cut at DELTA_LIMIT lines. Whether it was cut is
+    # recorded beside the output, in since-last-review.meta.json
+    # ({truncated, limit, lines}), so a reader takes the probe's word for it
+    # instead of guessing from the output's length; prior-context.mjs plan
+    # reads it. The path travels by --env, so the recorded cmd stays free of
+    # the run directory.
+    rm -f "$OUTDIR/probes/core/since-last-review.meta.json"
+    probe core since-last-review --env "REPO_DIR=$REPO_DIR" --env "SINCE=$SINCE" --env "HEAD=$HEAD" --env "BASE=$BASE" --env "MB=$MB" \
+        --env "META=$OUTDIR/probes/core/since-last-review.meta.json" --env "DELTA_LIMIT=3000" -- bash -c '
+        meta() { printf "{\"truncated\":%s,\"limit\":%s,\"lines\":%s}\n" "$1" "$DELTA_LIMIT" "$2" > "$META"; }
         git -C "$REPO_DIR" cat-file -e "$SINCE^{commit}" 2>/dev/null || { echo "earlier head $SINCE is not in the clone (force-pushed and pruned?)" >&2; exit 127; }
-        if [ "$(git -C "$REPO_DIR" rev-parse "$SINCE^{commit}")" = "$(git -C "$REPO_DIR" rev-parse "$HEAD^{commit}")" ]; then echo "none: the head has not moved since the last review"; exit 0; fi
+        if [ "$(git -C "$REPO_DIR" rev-parse "$SINCE^{commit}")" = "$(git -C "$REPO_DIR" rev-parse "$HEAD^{commit}")" ]; then echo "none: the head has not moved since the last review"; meta false null; exit 0; fi
         if git -C "$REPO_DIR" merge-base --is-ancestor "$SINCE" "$HEAD"; then echo "## commits since the last review ($SINCE..$HEAD)"; git -C "$REPO_DIR" log --format="%h %cI %s" "$SINCE..$HEAD"
             echo; echo "## files changed since the last review"; git -C "$REPO_DIR" diff --stat "$SINCE" "$HEAD"
+            meta false null
         else
             OLDMB="$(git -C "$REPO_DIR" merge-base "$BASE" "$SINCE")"
             echo "## history rewritten: $SINCE is not an ancestor of $HEAD (force-push); range-diff of the PR commits, old $OLDMB..$SINCE vs new $MB..$HEAD"
-            git -C "$REPO_DIR" range-diff --no-color "$OLDMB..$SINCE" "$MB..$HEAD" | head -n 3000
+            rd="$(mktemp)"; trap "rm -f \"$rd\"" EXIT
+            # no meta when range-diff itself failed: nothing says what was cut
+            if git -C "$REPO_DIR" range-diff --no-color "$OLDMB..$SINCE" "$MB..$HEAD" > "$rd"; then
+                n="$(wc -l < "$rd" | tr -d " ")"
+                head -n "$DELTA_LIMIT" "$rd"
+                if [ "$n" -gt "$DELTA_LIMIT" ]; then meta true "$n"; else meta false "$n"; fi
+            fi
         fi'
 fi
 # The files packs match and run over. A first review: the whole PR. A

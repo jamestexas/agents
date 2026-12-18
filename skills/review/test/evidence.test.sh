@@ -183,6 +183,21 @@ out5="$tmp/run5"
 old="$(git -C "$repo" rev-parse HEAD@{1})"
 HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo" --base main --head feature --since "$old" --out "$out5" >/dev/null 2>&1
 [ "$(cat "$out5/evidence/git/pack-files")" = "$(cat "$out5/evidence/git/files")" ] || { echo "rewritten history: git/pack-files must fall back to the whole PR"; exit 1; }
+# since-last-review says itself whether it cut its output: the ancestor
+# branch is never cut, the range-diff only past its limit.
+jq -e '.truncated == false and .limit == 3000' "$out4/evidence/probes/core/since-last-review.meta.json" >/dev/null || { echo "ancestor delta: meta want truncated false, got $(cat "$out4/evidence/probes/core/since-last-review.meta.json" 2>&1)"; exit 1; }
+jq -e '.truncated == false and (.lines | type) == "number"' "$out5/evidence/probes/core/since-last-review.meta.json" >/dev/null || { echo "short range-diff: meta want truncated false with a line count, got $(cat "$out5/evidence/probes/core/since-last-review.meta.json" 2>&1)"; exit 1; }
+jq -e '.probes[] | select(.name=="core/since-last-review") | .cmd | contains("meta.json") | not' "$out5/evidence/manifest.json" >/dev/null || { echo "the meta path must not reach the recorded cmd"; exit 1; }
+# One line in ten changed: close enough that range-diff pairs the two
+# commits, far enough that their interdiff runs past the limit.
+( cd "$repo" && seq 1 4000 > big.txt && git add big.txt && git commit -qm "big" )
+old7="$(git -C "$repo" rev-parse HEAD)"
+( cd "$repo" && seq 1 4000 | awk 'NR%10==0{print $0"x";next}1' > big.txt && git commit -q --amend -am "big, amended" )
+out7="$tmp/run7"
+HUD_ROOT="$hud" PATH="$bin" bash "$HERE/../scripts/review-evidence.sh" --path "$repo" --base main --head feature --since "$old7" --out "$out7" >/dev/null 2>&1
+jq -e '.truncated == true and .lines > 3000' "$out7/evidence/probes/core/since-last-review.meta.json" >/dev/null || { echo "long range-diff: meta want truncated true, got $(cat "$out7/evidence/probes/core/since-last-review.meta.json" 2>&1)"; exit 1; }
+[ "$(wc -l < "$out7/evidence/probes/core/since-last-review.out" | tr -d ' ')" -le 3001 ] || { echo "long range-diff: output must stay cut at the limit"; exit 1; }
+bash "$HERE/../scripts/review-evidence.sh" --cleanup "$out7" 2>/dev/null
 
 # --cleanup on a path-mode run must leave the user's repo alone
 bash "$HERE/../scripts/review-evidence.sh" --cleanup "$out" 2>/dev/null
