@@ -74,11 +74,11 @@ test('build: the points, the new items with their authors, re-requests, resoluti
 
 test('build: a thread the author resolved, rather than its opener, is flagged whoever opened it', () => {
   const d = build(response());
-  assert.deepEqual(d.flags.map((f) => [f.path, f.opener, f.resolved_by]), [['svc/b.go', 'me', 'octo-author']]);
-  assert.match(render(d), /## Resolved by the author\n\n- svc\/b\.go:4: opened by me, resolved by the author octo-author/);
+  assert.deepEqual(d.flags.map((f) => [f.id, f.path, f.opener, f.resolved_by]), [['t1', 'svc/b.go', 'me', 'octo-author']]);
+  assert.match(render(d), /## Resolved by the author\n\n- t1 svc\/b\.go:4: opened by me, resolved by the author octo-author/);
   const peers = response();
   peers.repository.pullRequest.reviewThreads.nodes.push({ isResolved: true, isOutdated: false, resolvedBy: { login: 'octo-author' }, path: 'svc/c.go', line: 7, comments: { nodes: [c('octo-peer', '2026-06-01T00:00:00Z', 'rename?', 'https://x/t4')] } });
-  assert.deepEqual(build(peers).flags.map((f) => [f.path, f.opener]), [['svc/b.go', 'me'], ['svc/c.go', 'octo-peer']]);
+  assert.deepEqual(build(peers).flags.map((f) => [f.id, f.path, f.opener]), [['t1', 'svc/b.go', 'me'], ['t2', 'svc/c.go', 'octo-peer']]);
 });
 
 test('build: no review of yours is an error; a moved head is said', () => {
@@ -110,7 +110,7 @@ function followupDir(t, { md, post, doc = build(response(), { generation: 'g1' }
   return dir;
 }
 const TABLE = (rows) => `| Point | Status | Evidence / what is left |\n|---|---|---|\n${rows.join('\n')}\n`;
-const FLAGGED = '\n## Resolved by the author\n\n- svc/b.go:4 was resolved by octo-author without an answer.\n';
+const FLAGGED = '\n## Resolved by the author\n\n- t1 svc/b.go:4 was resolved by octo-author without an answer.\n';
 
 test('check: a draft that answers every point, names the flag and every new author passes', (t) => {
   const md = `**Verdict** COMMENT\n\n${TABLE([
@@ -141,12 +141,12 @@ test('check: a missing row, an unquoted settle, an unnamed flag and an unnamed a
 });
 
 test('check: an approve needs every point settled and each standing objection settled by name', (t) => {
-  const settled = TABLE(['| p1 | settled | "bounded at 5" https://x/t1r |', '| p2 | settled | "maxRetries = 5" |', '| p3 | settled | "the error is returned at svc/b.go:6" https://x/r |']);
+  const settled = TABLE(['| p1 | settled | "maxRetries = 5" https://x/t1r |', '| p2 | settled | "maxRetries = 5 at config.go:12" https://x/t1r |', '| p3 | settled | "answered inline" https://github.com/owner/repo/pull/123#pullrequestreview-3 |']);
   const r = check(followupDir(t, { md: `**Verdict** APPROVE\n\n${settled}${FLAGGED}`, post: 'Thanks octo-author, all answered.' }));
   assert.match(r.lines.join('\n'), /objections: fail — octo-peer's changes-requested stands/);
   const ok = check(followupDir(t, { md: `**Verdict** APPROVE\n\n${settled}${FLAGGED}`, post: 'Thanks octo-author, all answered.\nSettles @octo-peer: the test landed in svc/a_test.go' }));
   assert.equal(ok.ok, true, ok.lines.join('\n'));
-  const partly = check(followupDir(t, { md: `**Verdict** APPROVE\n\n${TABLE(['| p1 | settled | "x y z" |', '| p2 | unanswered | |', '| p3 | settled | "x y z" |'])}${FLAGGED}`, post: 'octo-author Settles @octo-peer: done' }));
+  const partly = check(followupDir(t, { md: `**Verdict** APPROVE\n\n${TABLE(['| p1 | settled | "PTAL" https://x/c1 |', '| p2 | unanswered | |', '| p3 | settled | "PTAL" https://x/c1 |'])}${FLAGGED}`, post: 'octo-author Settles @octo-peer: done' }));
   assert.match(partly.lines.join('\n'), /APPROVE over p2, which is unanswered/);
 });
 
@@ -158,6 +158,77 @@ test('check: a moved head allows only FULL REVIEW, and an escalation says why', 
   assert.match(check(followupDir(t, { md: esc })).lines.join('\n'), /FULL REVIEW without a `## Escalation` section/);
   const r = check(followupDir(t, { md: `${esc}\n## Escalation\n\n"I changed the retry" but the head is unchanged: a full review is needed.\n` }));
   assert.equal(r.ok, true, r.lines.join('\n'));
+});
+
+const COMMENT_MD = (rows, extra = FLAGGED) => `**Verdict** COMMENT\n\n${TABLE(rows)}${extra}`;
+const OK_ROWS = ['| p1 | unanswered | |', '| p2 | settled | "maxRetries = 5 at config.go:12" https://x/t1r |', '| p3 | unanswered | |'];
+const POST = 'Thanks octo-author.';
+
+test('check: a duplicate point row fails rather than collapsing into one', (t) => {
+  const r = check(followupDir(t, { md: COMMENT_MD([...OK_ROWS, '| p2 | unanswered | |']), post: POST }));
+  assert.equal(r.ok, false);
+  assert.match(r.lines.join('\n'), /points: fail — .*p2 has 2 rows/);
+});
+
+test('check: a row for a point the evidence does not hold fails; a missing point fails', (t) => {
+  const r = check(followupDir(t, { md: COMMENT_MD([...OK_ROWS, '| p9 | unanswered | |']), post: POST }));
+  assert.match(r.lines.join('\n'), /p9 is not a point in evidence\/followup\.json/);
+  const missing = check(followupDir(t, { md: COMMENT_MD(OK_ROWS.slice(0, 2)), post: POST }));
+  assert.match(missing.lines.join('\n'), /p3 has no row/);
+});
+
+test('check: a settled point quotes words that appear in the item it links', (t) => {
+  const row = (ev) => [OK_ROWS[0], `| p2 | settled | ${ev} |`, OK_ROWS[2]];
+  const run = (ev) => check(followupDir(t, { md: COMMENT_MD(row(ev)), post: POST }));
+  const invented = run('"the loop is capped at ten" https://x/t1r');
+  assert.equal(invented.ok, false);
+  assert.match(invented.lines.join('\n'), /p2 quotes "the loop is capped at ten", which is not in the item it links/);
+  const unknown = run('"maxRetries = 5 at config.go:12" https://x/elsewhere');
+  assert.equal(unknown.ok, false);
+  assert.match(unknown.lines.join('\n'), /p2 links https:\/\/x\/elsewhere, none of which is a new item in evidence\/followup\.json/);
+  const besideCode = run('"MAXRETRIES = 5 at config.go:12" https://x/t1r https://x/blob/config.go#L12');
+  assert.equal(besideCode.ok, true, 'a code link may sit beside the new item: ' + besideCode.lines.join('\n'));
+  const quotesOnlyCode = run('"retry budget" https://x/t1r https://x/blob/config.go#L12');
+  assert.equal(quotesOnlyCode.ok, false, 'a quote must still come from the linked new item');
+  const unrelated = run('"maxRetries = 5 at config.go:12" https://x/c1');
+  assert.equal(unrelated.ok, false, 'a known item that does not hold the quote');
+  assert.match(unrelated.lines.join('\n'), /not in the item it links/);
+  const noLink = run('"maxRetries = 5 at config.go:12"');
+  assert.match(noLink.lines.join('\n'), /p2 is settled without linking the new item that settles it/);
+  const noQuote = run('https://x/t1r');
+  assert.match(noQuote.lines.join('\n'), /p2 is settled without quoting its evidence/);
+  const real = run('\u201cMAXRETRIES  =  5 at\tconfig.go:12\u201d https://x/t1r.');
+  assert.equal(real.ok, true, real.lines.join('\n'));
+});
+
+test('check: each author-resolved thread is named by its own id, not by a path two flags share', (t) => {
+  const two = response();
+  two.repository.pullRequest.reviewThreads.nodes.push({ isResolved: true, isOutdated: false, resolvedBy: { login: 'octo-author' }, path: 'svc/b.go', line: 40,
+    comments: { nodes: [c('me', SINCE, 'And this one?', 'https://x/t5')] } });
+  const doc = build(two, { generation: 'g1' });
+  assert.deepEqual(doc.flags.map((f) => [f.id, f.path, f.line]), [['t1', 'svc/b.go', 4], ['t2', 'svc/b.go', 40]]);
+  const rows = [...OK_ROWS, '| p4 | unanswered | |'];
+  const onePath = check(followupDir(t, { doc, md: COMMENT_MD(rows, '\n## Resolved by the author\n\n- t1 svc/b.go: both resolved without an answer.\n'), post: POST }));
+  assert.equal(onePath.ok, false);
+  assert.match(onePath.lines.join('\n'), /flags: fail — t2 svc\/b\.go:40 \(resolved by octo-author\) is not named there/);
+  const byUrl = check(followupDir(t, { doc, md: COMMENT_MD(rows, '\n## Resolved by the author\n\n- t1 svc/b.go:4: no answer.\n- https://x/t5: no answer.\n'), post: POST }));
+  assert.equal(byUrl.ok, true, byUrl.lines.join('\n'));
+  const extra = check(followupDir(t, { md: COMMENT_MD(OK_ROWS, '\n## Resolved by the author\n\n- t1 no answer.\n- t7 no answer.\n'), post: POST }));
+  assert.match(extra.lines.join('\n'), /t7 is not an author-resolved thread in evidence\/followup\.json/);
+});
+
+test('check: the result carries the current verdict and whether it escalates', (t) => {
+  const dir = followupDir(t, { md: COMMENT_MD(OK_ROWS), post: POST });
+  const before = check(dir);
+  assert.equal(before.ok, true, before.lines.join('\n'));
+  assert.deepEqual([before.verdict, before.escalates], ['COMMENT', false]);
+  fs.writeFileSync(path.join(dir, 'work', 'followup.md'), `**Verdict** FULL REVIEW\n\n${TABLE(OK_ROWS)}${FLAGGED}\n## Escalation\n\n"I changed the retry" but the head is unchanged.\n`);
+  const after = check(dir);
+  assert.equal(after.ok, true, after.lines.join('\n'));
+  assert.deepEqual([after.verdict, after.escalates], ['FULL REVIEW', true], 'post.md kept, the draft now escalates');
+  assert.equal(finish(dir).escalates, true);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dir, 'state.json'), 'utf8')).escalates, true);
+  assert.equal(check(followupDir(t, { md: 'no verdict' })).escalates, false);
 });
 
 test('gather: one GraphQL read through gh, the evidence and the state at gathered; --new keeps the old follow-up', (t) => {

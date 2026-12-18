@@ -40,12 +40,17 @@
 // review fits it.
 //
 // The gates (check):
-//   points:     work/followup.md has a table row for every point, each
-//               `settled`, `partly settled` or `unanswered`; a settled row
-//               quotes its evidence ("..." or a link), a partly settled one
-//               says what is left
+//   points:     work/followup.md has exactly one table row for each point in
+//               evidence/followup.json and none for any other id, each
+//               `settled`, `partly settled` or `unanswered`. A settled row
+//               links a new item (its URL from the evidence's items, and no
+//               other URL) and quotes words that appear in that item's body,
+//               after whitespace, quote marks and case are normalized; a
+//               partly settled one says what is left
 //   flags:      every thread resolved by the author is named under
-//               `## Resolved by the author`
+//               `## Resolved by the author` by its own id (t1, t2, ...) or
+//               URL, never by a path two flags could share; an id there that
+//               is no flag fails
 //   verdict:    `**Verdict** APPROVE | COMMENT | FULL REVIEW`; FULL REVIEW
 //               (and only it, when the head moved) needs `## Escalation`
 //               saying why; APPROVE needs every point settled
@@ -55,6 +60,9 @@
 //   objections: an APPROVE draft settles each other reviewer's standing
 //               objection with `Settles @<login>: <why>`, as post.mjs
 //               requires
+// check returns {ok, lines, verdict, escalates}: `ok` is the gates alone;
+// `verdict` is the draft's verdict as it reads now, and `escalates` is true
+// for FULL REVIEW, so a stage can compare it with the recorded verdict.
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -163,7 +171,7 @@ export function build(data, { viewer = null, generation = null } = {}) {
   const resolutions = threads.filter((t) => t.resolved && t.resolved_by)
     .map((t) => ({ path: t.path, line: t.line, opener: t.opener, resolved_by: t.resolved_by, by_author: t.resolved_by === author && t.opener !== author, url: t.url }));
   const flags = resolutions.filter((r) => r.by_author)
-    .map((r) => ({ ...r, text: `${where(r.path, r.line)}: opened by ${r.opener ?? '?'}, resolved by the author ${r.resolved_by}` }));
+    .map((r, i) => ({ id: `t${i + 1}`, ...r, text: `${where(r.path, r.line)}: opened by ${r.opener ?? '?'}, resolved by the author ${r.resolved_by}` }));
 
   // The PR body: its text as of the review (the last edit at or before it)
   // against now. GitHub keeps the text of each edit, not a patch.
@@ -228,7 +236,7 @@ export function render(doc) {
     if (String(i.body).trim()) out.push(q(i.body));
   }
   out.push('', '## Re-requests', '', ...(doc.rerequests.length ? doc.rerequests.map((r) => `- ${r.at} by ${r.by ?? '?'}`) : ['(none)']));
-  out.push('', '## Resolved by the author', '', ...(doc.flags.length ? doc.flags.map((f) => `- ${f.text} ${f.url ?? ''}`) : ['(none)']));
+  out.push('', '## Resolved by the author', '', ...(doc.flags.length ? doc.flags.map((f) => `- ${f.id ?? ''} ${f.text} ${f.url ?? ''}`) : ['(none)']));
   out.push('', '## Who resolved what', '', ...(doc.resolutions.length ? doc.resolutions.map((r) => `- ${where(r.path, r.line)}: opened by ${r.opener ?? '?'}, resolved by ${r.resolved_by}`) : ['(none)']));
   out.push('', '## PR body since your review', '');
   if (!doc.body.changed) out.push('unchanged');
@@ -293,14 +301,22 @@ export function pointRows(md) {
 }
 
 const VERDICT_RE = /\*\*Verdict\*\*\s*:?\s*(APPROVE|COMMENT|FULL REVIEW)\b/;
-const quotes = (s) => /"[^"]{3,}"|“[^”]{3,}”|https?:\/\/\S+/.test(s);
+// A quote is "..." or “...”, three characters or more; a URL ends at
+// whitespace or a closing bracket, less trailing punctuation.
+const quotesIn = (s) => [...String(s ?? '').matchAll(/"([^"]{3,})"|“([^”]{3,})”/g)].map((m) => m[1] ?? m[2]);
+const urlsIn = (s) => [...String(s ?? '').matchAll(/https?:\/\/[^\s)<>\]]+/g)].map((m) => m[0].replace(/[.,;:!?'"”’]+$/, ''));
+/** Whitespace collapsed, curly quotes straightened, lowercased: how a quote is matched to a body. */
+export const normalize = (s) => String(s ?? '').replace(/[“”„‟″]/g, '"').replace(/[‘’‚‛′]/g, "'").replace(/\s+/g, ' ').trim().toLowerCase();
+/** A flag's id: from the evidence, else its place among the flags (an older followup.json). */
+const flagId = (f, i) => f.id ?? `t${i + 1}`;
+const flagToken = /(?<![\w/.-])(t\d+)(?![\w/.-])/gi;
 const section = (md, title) => {
   const m = String(md ?? '').match(new RegExp(`^##\\s+${title}\\s*$([\\s\\S]*?)(?=^##\\s|(?![\\s\\S]))`, 'im'));
   return m ? m[1].trim() : null;
 };
 const names = (body, login) => new RegExp(`(^|[^\\w-])@?${login.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`, 'i').test(body);
 
-/** The gates over a follow-up directory: `{ok, lines, verdict}`. */
+/** The gates over a follow-up directory: `{ok, lines, verdict, escalates}`. */
 export function check(dir) {
   const lines = [];
   const gate = (name, problems) => {
@@ -310,28 +326,42 @@ export function check(dir) {
   const doc = readJSON(path.join(dir, 'evidence', 'followup.json'));
   const md = readText(path.join(dir, 'work', 'followup.md'));
   const post = readText(path.join(dir, 'work', 'post.md'))?.trim() ?? '';
-  if (!doc) return { ok: false, lines: ['input: fail — no evidence/followup.json; run gather first'], verdict: null };
-  if (!md) return { ok: false, lines: ['input: fail — no work/followup.md'], verdict: null };
+  if (!doc) return { ok: false, lines: ['input: fail — no evidence/followup.json; run gather first'], verdict: null, escalates: false };
+  if (!md) return { ok: false, lines: ['input: fail — no work/followup.md'], verdict: null, escalates: false };
   const verdict = md.match(VERDICT_RE)?.[1] ?? null;
   const rows = pointRows(md);
-  const byId = new Map(rows.map((r) => [r.id, r]));
+  const known = new Set(doc.points.map((p) => p.id));
+  const byId = new Map();
+  for (const r of rows) byId.set(r.id, [...(byId.get(r.id) ?? []), r]);
+  const row = (id) => (byId.get(id)?.length === 1 ? byId.get(id)[0] : undefined);
+  const itemBody = new Map((doc.items ?? []).filter((i) => i.url).map((i) => [i.url, normalize(i.body)]));
   const results = [];
 
   const pp = [];
+  for (const [id, rs] of byId) {
+    if (!known.has(id)) pp.push(`${id} is not a point in evidence/followup.json`);
+    else if (rs.length > 1) pp.push(`${id} has ${rs.length} rows`);
+  }
   for (const p of doc.points) {
-    const r = byId.get(p.id);
-    if (!r) { pp.push(`${p.id} has no row`); continue; }
+    if (!byId.has(p.id)) { pp.push(`${p.id} has no row`); continue; }
+    const r = row(p.id);
+    if (!r) continue;
     if (!STATUSES.includes(r.status)) pp.push(`${p.id} is "${r.status}", not one of ${STATUSES.join(', ')}`);
-    else if (r.status === 'settled' && !quotes(r.evidence)) pp.push(`${p.id} is settled without quoting its evidence ("..." or a link)`);
+    else if (r.status === 'settled') pp.push(...settledProblems(p.id, r.evidence, itemBody));
     else if (r.status === 'partly settled' && !r.evidence) pp.push(`${p.id} is partly settled without saying what is left`);
   }
   results.push(gate('points', pp));
 
   const fp = [];
-  if (doc.flags.length) {
-    const s = section(md, 'Resolved by the author');
-    if (!s) fp.push('no `## Resolved by the author` section');
-    else for (const f of doc.flags) if (!s.includes(String(f.path ?? '?'))) fp.push(`${where(f.path, f.line)} (resolved by ${f.resolved_by}) is not named there`);
+  const flags = (doc.flags ?? []).map((f, i) => ({ ...f, id: flagId(f, i) }));
+  const s = section(md, 'Resolved by the author');
+  if (flags.length && !s) fp.push('no `## Resolved by the author` section');
+  else if (s) {
+    const ids = new Set([...s.matchAll(flagToken)].map((m) => m[1].toLowerCase()));
+    const urls = new Set(urlsIn(s));
+    for (const f of flags) if (!ids.has(f.id) && !(f.url && urls.has(f.url))) fp.push(`${f.id} ${where(f.path, f.line)} (resolved by ${f.resolved_by}) is not named there`);
+    const flagIds = new Set(flags.map((f) => f.id));
+    for (const id of ids) if (!flagIds.has(id)) fp.push(`${id} is not an author-resolved thread in evidence/followup.json`);
   }
   results.push(gate('flags', fp));
 
@@ -340,7 +370,7 @@ export function check(dir) {
   else {
     if (!doc.same_head && verdict !== 'FULL REVIEW') vp.push('the head moved since the review: only FULL REVIEW fits');
     if (verdict === 'FULL REVIEW' && !section(md, 'Escalation')) vp.push('FULL REVIEW without a `## Escalation` section saying why');
-    if (verdict === 'APPROVE') for (const p of doc.points) if (byId.get(p.id) && byId.get(p.id).status !== 'settled') vp.push(`APPROVE over ${p.id}, which is ${byId.get(p.id).status}`);
+    if (verdict === 'APPROVE') for (const p of doc.points) if (row(p.id) && row(p.id).status !== 'settled') vp.push(`APPROVE over ${p.id}, which is ${row(p.id).status}`);
   }
   results.push(gate('verdict', vp));
 
@@ -356,14 +386,37 @@ export function check(dir) {
   // line settles a changes-requested as it always has.
   const op = verdict === 'APPROVE' && post ? refusals(settledIn(post, doc.objections, { settlesChangesRequested: true }).unsettled) : [];
   results.push(gate('objections', op));
-  return { ok: results.every(Boolean), lines, verdict };
+  return { ok: results.every(Boolean), lines, verdict, escalates: verdict === 'FULL REVIEW' };
+}
+
+/**
+ * What is wrong with a settled row's evidence: it must link at least one new
+ * item from evidence/followup.json and quote at least once, every quote found
+ * in the body of a new item it links. Other links (a code line, a commit) may
+ * sit beside it, but they settle nothing: a quote from them, or from a new
+ * item the row does not link, does not count.
+ */
+function settledProblems(id, evidence, itemBody) {
+  const out = [];
+  const urls = [...new Set(urlsIn(evidence))];
+  const qs = quotesIn(evidence);
+  if (!qs.length) out.push(`${id} is settled without quoting its evidence ("...")`);
+  const bodies = urls.filter((u) => itemBody.has(u)).map((u) => itemBody.get(u));
+  if (!bodies.length) {
+    out.push(urls.length
+      ? `${id} links ${urls.join(', ')}, none of which is a new item in evidence/followup.json`
+      : `${id} is settled without linking the new item that settles it`);
+    return out;
+  }
+  for (const q of qs) if (!bodies.some((b) => b.includes(normalize(q)))) out.push(`${id} quotes "${q.trim()}", which is not in the item it links`);
+  return out;
 }
 
 /** check, then the state at `rendered` with the verdict and the gate lines. */
 export function finish(dir, { now = () => new Date().toISOString() } = {}) {
   const r = check(dir);
   const s = readJSON(path.join(dir, 'state.json')) ?? {};
-  writeState(dir, { ...s, phase: 'rendered', verdict: r.verdict, gates: r.lines, ended: now() });
+  writeState(dir, { ...s, phase: 'rendered', verdict: r.verdict, escalates: r.escalates, gates: r.lines, ended: now() });
   return r;
 }
 
