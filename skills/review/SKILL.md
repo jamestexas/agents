@@ -827,9 +827,13 @@ thread matches when it is on the same path and its line falls inside the
 finding's `file_line` range; triage marks the rest with `raised_in`, which
 must be a thread comment, review or conversation-comment URL from the
 evidence: an unknown URL suppresses nothing and is listed under
-`unresolved_raised_in`. Held-back
-findings never decide the verdict, and check.mjs's `audience` gate fails a
-verdict line that turns on one.
+`unresolved_raised_in`. A held-back finding decides the verdict only in one
+case: an already-raised Blocking finding whose thread is still open is a
+blocker the PR still carries, so it holds the verdict at COMMENT (never
+REQUEST_CHANGES on its own; the ask is already in its thread). Otherwise
+check.mjs's `audience` gate fails a verdict line that turns on one. Triage
+records `could_block: true|false` on every Question, the one judgment the
+verdict needs beyond the tags (see Verdict, under phase 6).
 
 A hazard the PR discloses counts as mitigated only when its harm stays with
 the operator or author; one that can reach others is a finding
@@ -901,13 +905,43 @@ still works for a run that ended some other way.
 
 `finish` re-runs the gates and records each as ok or fail, the verdict from
 `summary.md`, and the finding counts; the HUD row turns from running to done
-on it.
+on it. It also writes `work/verdict.json`: `{verdict, expected, reasons,
+inputs_digest}`, the verdict `summary.md` states, the one `verdict.mjs`
+computes, why, and a sha256 over `findings.json` and the PR context
+classification reads (the author and each thread), so a later stage or send
+can tell the recorded verdict is stale.
+
+**Verdict.** The phases judge the findings; `scripts/verdict.mjs` computes
+the verdict they add up to, from `postable.mjs`'s classification:
+
+1. any posted Blocking finding: REQUEST_CHANGES;
+2. else an already-raised Blocking finding whose thread is still open:
+   COMMENT, with the verdict line naming its row or linking its thread.
+   Someone else raising a blocker does not make it go away, and it never
+   justifies REQUEST_CHANGES on its own;
+3. else a posted Question with `could_block: true` (one that records no
+   boolean counts as true): COMMENT;
+4. else another person's standing objection that `post.md` does not settle
+   (`objections.mjs`): COMMENT;
+5. else APPROVE.
+
+Reviewer-only findings, and every other held-back finding, never decide it.
+`check.mjs`'s `verdict` gate fails a summary whose verdict differs, naming
+the reason; the fix is in a finding's tag or `could_block`, never the
+verdict line. The summary's verdict is read by one parser
+(`verdict.mjs parseVerdict`): the first of APPROVE, REQUEST_CHANGES,
+COMMENT or PRELIMINARY standing as a whole word after `**Verdict**` on that
+line. A `--fast` run is PRELIMINARY and a prior-only run is left to its own
+gate. Checks never appear on the verdict line; `summary.md` lists them under
+`**Checks**`. `node $SKILL/scripts/verdict.mjs <run>` prints the computed
+verdict and its reasons.
 
 `check.mjs` prints one line per gate and exits non-zero if any fails: the
 ledger footer `Questions asked: N.` must equal the row count, no Decision
 may be empty, not every row may be Unresolved, the triage header counts must
 match its table, and a Blocking finding must cite at least one RAN/READ
 claim, no ASSUMED claim, and no claim id missing from `work/claims.jsonl`.
+The `verdict` gate holds `summary.md`'s verdict to the computed one (above).
 A run with `events.jsonl` gets a fourth gate, `outputs:`: every phase the
 run entered recorded an `output`, or was recorded as skipped. A `--fast`
 run gets a last line, `fast: PRELIMINARY — not postable`, and a non-zero

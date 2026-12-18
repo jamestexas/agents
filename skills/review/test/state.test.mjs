@@ -127,9 +127,53 @@ test('finish re-runs check.mjs, reads the verdict and counts findings', () => {
   assert.match(s.ended, ISO);
   assert.match(s.phases.teach.ended, ISO);
   assert.equal(s.verdict, 'REQUEST_CHANGES');
-  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', outputs: 'ok' });
+  assert.deepEqual(s.gates, { ledger: 'ok', triage: 'ok', blocking: 'ok', verdict: 'ok', outputs: 'ok' });
   assert.deepEqual(s.findings, { blocking: 1, non_blocking: 0, question: 0, observation: 0 });
   assert.equal(s.note, 'projects/example/notes/PR-1-swap.md', 'absolute note under HUD_ROOT is stored relative');
+});
+
+test('finish writes work/verdict.json: the stated verdict, the computed one, why, and a digest of the inputs', async () => {
+  const { inputsDigest } = await import('../scripts/verdict.mjs');
+  const dir = copyGood();
+  run(dir, ['init']);
+  walk(dir);
+  assert.equal(run(dir, ['finish', 'note=projects/p/notes/PR-1.md']).status, 0);
+  const v = JSON.parse(fs.readFileSync(path.join(dir, 'work', 'verdict.json'), 'utf8'));
+  assert.deepEqual(Object.keys(v).sort(), ['expected', 'inputs_digest', 'reasons', 'verdict']);
+  assert.equal(v.verdict, 'REQUEST_CHANGES');
+  assert.equal(v.expected, 'REQUEST_CHANGES');
+  assert.match(v.reasons.join(), /"parse before signature check" \(row 1\) is a posted Blocking finding/);
+  assert.equal(v.inputs_digest, inputsDigest({ findingsText: fs.readFileSync(path.join(dir, 'work', 'findings.json'), 'utf8'), context: undefined }));
+
+  // A summary that disagrees is recorded as it stands, beside what was expected;
+  // a changed findings.json changes the digest.
+  const s = path.join(dir, 'work', 'summary.md');
+  fs.writeFileSync(s, fs.readFileSync(s, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, '**Verdict** — APPROVE. Turned on ledger row 1.'));
+  fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify([{ tag: 'Blocking', title: 'parse before signature check', file_line: 'handler.go:88', blast: 'all', rows: [1], claims: ['c1'] }]));
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md']);
+  const again = JSON.parse(fs.readFileSync(path.join(dir, 'work', 'verdict.json'), 'utf8'));
+  assert.equal(again.verdict, 'APPROVE');
+  assert.equal(again.expected, 'REQUEST_CHANGES');
+  assert.notEqual(again.inputs_digest, v.inputs_digest);
+  assert.equal(read(dir).gates.verdict, 'fail');
+});
+
+test('finish reads the verdict with the shared parser: the first verdict token after **Verdict**; a --fast run expects PRELIMINARY', () => {
+  const dir = copyGood();
+  run(dir, ['init']);
+  walk(dir);
+  const s = path.join(dir, 'work', 'summary.md');
+  fs.writeFileSync(s, fs.readFileSync(s, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, '**Verdict** — Held: COMMENT, not APPROVE. Turned on ledger row 1.'));
+  run(dir, ['finish', 'note=projects/p/notes/PR-1.md']);
+  assert.equal(read(dir).verdict, 'COMMENT', 'a word before the token does not hide it, and the first token wins');
+  const fast = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-state-')), 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'fast-run'), fast, { recursive: true });
+  run(fast, ['init', 'mode=fast']);
+  walk(fast, ['questions', 'settle']);
+  run(fast, ['finish', 'note=projects/p/notes/PR-1.md']);
+  const v = JSON.parse(fs.readFileSync(path.join(fast, 'work', 'verdict.json'), 'utf8'));
+  assert.equal(v.verdict, 'PRELIMINARY');
+  assert.equal(v.expected, 'PRELIMINARY');
 });
 
 test('finish records the shape triage wrote and the diff size; an unknown shape is left out', () => {

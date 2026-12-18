@@ -402,3 +402,84 @@ test('checks: no checks probe means the gate does not run', () => {
   const r = run('good');
   assert.doesNotMatch(r.stdout, /^checks:/m);
 });
+
+// ---- verdict: summary.md's verdict is the one verdict.mjs computes from the
+// classified findings.
+
+// A copy of fixtures/good with findings, a verdict line and, optionally, PR
+// threads swapped in.
+const withVerdict = ({ findings, verdictLine, threads }) => {
+  const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-verdict-')), 'run');
+  fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
+  if (findings) fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings));
+  const s = path.join(dir, 'work', 'summary.md');
+  fs.writeFileSync(s, fs.readFileSync(s, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, verdictLine));
+  if (threads) {
+    fs.mkdirSync(path.join(dir, 'evidence', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'evidence', 'pr', 'context.json'), JSON.stringify({ pr: { author: 'octo-cat' }, threads: { status: 'ok', items: threads }, reviews: { status: 'ok', items: [] } }));
+  }
+  return dir;
+};
+const nonBlocking = [{ tag: 'Non-blocking', title: 'swap the calls', file_line: 'handler.go:88', blast: 'one path', rows: [1], claims: ['c1'] }];
+const raisedOnly = [{ tag: 'Blocking', title: 'the list misses a file', file_line: 'svc/oauth.go:13', blast: 'test fails once merged', rows: [3], claims: ['c1'] }];
+const openThread = [{ path: 'svc/oauth.go', line: 13, state: 'open', comments: [{ author: 'octo-cat', url: 'https://example.test/o/r/pull/123#discussion_r9', body: 'this list misses a file' }] }];
+
+test('verdict: the good fixture states the verdict its findings give', () => {
+  const r = run('good');
+  assert.match(r.stdout, /^verdict: REQUEST_CHANGES, as the findings give — ok$/m);
+});
+
+test('verdict: a posted Blocking finding under an APPROVE summary fails, naming the finding', () => {
+  const r = runDir(withVerdict({ verdictLine: '**Verdict** — APPROVE. Turned on ledger row 1.' }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /^verdict: summary\.md says APPROVE, but the findings give REQUEST_CHANGES: "parse before signature check" \(row 1\) is a posted Blocking finding$/m);
+});
+
+test('verdict: REQUEST_CHANGES with no posted Blocking finding fails', () => {
+  const r = runDir(withVerdict({ findings: nonBlocking, verdictLine: '**Verdict** — REQUEST_CHANGES. Turned on ledger row 1.' }));
+  assert.equal(r.status, 1, r.stdout);
+  assert.match(r.stdout, /^verdict: summary\.md says REQUEST_CHANGES, but the findings give APPROVE: .*no posted finding is Blocking/m);
+  const ok = runDir(withVerdict({ findings: nonBlocking, verdictLine: '**Verdict** — APPROVE. Turned on ledger row 1.' }));
+  assert.equal(ok.status, 0, ok.stdout);
+});
+
+test('verdict: only an open already-raised blocker — APPROVE and REQUEST_CHANGES fail, COMMENT that references it passes', () => {
+  const approve = runDir(withVerdict({ findings: raisedOnly, threads: openThread, verdictLine: '**Verdict** — APPROVE. Turned on ledger row 1.' }));
+  assert.equal(approve.status, 1);
+  assert.match(approve.stdout, /^verdict: summary\.md says APPROVE, but the findings give COMMENT: "the list misses a file" \(row 3\) is a Blocking finding still open in https:\/\/example\.test\/o\/r\/pull\/123#discussion_r9/m);
+  const rc = runDir(withVerdict({ findings: raisedOnly, threads: openThread, verdictLine: '**Verdict** — REQUEST_CHANGES. Turned on ledger row 3.' }));
+  assert.equal(rc.status, 1);
+  assert.match(rc.stdout, /^verdict: summary\.md says REQUEST_CHANGES, but the findings give COMMENT: .*an already-raised blocker never justifies REQUEST_CHANGES on its own$/m);
+  const comment = runDir(withVerdict({ findings: raisedOnly, threads: openThread, verdictLine: '**Verdict** — COMMENT. Turned on ledger row 3, open in its thread.' }));
+  assert.equal(comment.status, 0, comment.stdout);
+  assert.match(comment.stdout, /^verdict: COMMENT, as the findings give — ok$/m);
+  const bare = runDir(withVerdict({ findings: raisedOnly, threads: openThread, verdictLine: '**Verdict** — COMMENT. Turned on ledger row 1.' }));
+  assert.equal(bare.status, 1);
+  assert.match(bare.stdout, /^verdict: the COMMENT verdict line does not reference "the list misses a file"/m);
+});
+
+test('verdict: a posted Question that could block holds the verdict at COMMENT', () => {
+  const q = [{ tag: 'Question', title: 'is the retry bounded', file_line: 'handler.go:90', blast: 'retries', rows: [2], claims: ['c1'], could_block: true }];
+  assert.equal(runDir(withVerdict({ findings: q, verdictLine: '**Verdict** — COMMENT. Turned on ledger row 2.' })).status, 0);
+  const r = runDir(withVerdict({ findings: q, verdictLine: '**Verdict** — APPROVE. Turned on ledger row 2.' }));
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /verdict: summary\.md says APPROVE, but the findings give COMMENT: "is the retry bounded" \(row 2\) is a posted Question whose answer could block/);
+  const no = runDir(withVerdict({ findings: [{ ...q[0], could_block: false }], verdictLine: '**Verdict** — APPROVE. Turned on ledger row 2.' }));
+  assert.equal(no.status, 0, no.stdout);
+});
+
+test('verdict: a summary with no verdict line fails; so does a missing summary', () => {
+  const none = runDir(withVerdict({ verdictLine: '**Verdict** — blocks, see below.' }));
+  assert.equal(none.status, 1);
+  assert.match(none.stdout, /^verdict: summary\.md states no verdict .*expected REQUEST_CHANGES/m);
+  const dir = withVerdict({ verdictLine: '**Verdict** — REQUEST_CHANGES.' });
+  fs.rmSync(path.join(dir, 'work', 'summary.md'));
+  const missing = runDir(dir);
+  assert.equal(missing.status, 1);
+  assert.match(missing.stdout, /^verdict: work\/summary\.md missing; expected REQUEST_CHANGES/m);
+});
+
+test('verdict: the parser is strict — "COMMENT, not APPROVE" is a COMMENT to every gate', () => {
+  const r = runDir(withRuleRow('violates — dropped in the same release', { verdict: 'COMMENT, not APPROVE', findings: noBlocking }));
+  assert.doesNotMatch(r.stdout, /rules: row 4 settles/, 'the rules gate does not read APPROVE off this line');
+});

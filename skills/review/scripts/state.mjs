@@ -80,6 +80,8 @@ import { removeRunWorktree } from './worktree.mjs';
 import { SHAPES, diffStat } from './taxonomy.mjs';
 import { isBot } from './bots.mjs';
 import { resolveAll } from './stage-models.mjs';
+import { expectedVerdict, parseVerdict, runInputs } from './verdict.mjs';
+import { parsePolicy } from './post.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
 const usage = () => { console.error('usage: state.mjs <run> init [--pending pr=<owner/repo#N>]|phase <name>|output <phase>|early|finish|posted|abandon|fail [k=v ...]'); process.exit(2); };
@@ -391,12 +393,12 @@ const ops = {
     const s = current();
     // PRELIMINARY is what a --fast run writes: it stopped before refute and
     // triage, and check.mjs refuses to call it postable.
-    const summary = readIf(work('summary.md')) ?? '';
-    const v = summary.match(/\*\*Verdict\*\*[^A-Z]*(APPROVE|REQUEST_CHANGES|COMMENT|PRELIMINARY)\b/);
+    const verdict = parseVerdict(readIf(work('summary.md')));
+    writeVerdict(s, verdict);
     const context = jsonIf(ev('pr/context.json'));
     const data = {
       ...(args.note !== undefined ? { note: relNote(args.note) } : {}),
-      verdict: v ? v[1] : null,
+      verdict,
       findings: countFindings(jsonIf(work('findings.json'))),
       ...(SHAPES.includes(jsonIf(work('shape.json'))?.shape) ? { shape: jsonIf(work('shape.json')).shape } : {}),
       ...(fs.existsSync(ev('git/diff.patch')) ? { size: diffStat(readIf(ev('git/diff.patch'))) } : {}),
@@ -449,6 +451,22 @@ const ops = {
     append('posted', data);
   },
 };
+
+// work/verdict.json: the verdict summary.md states, the one verdict.mjs
+// computes from the classified findings, why, and a digest of the inputs it
+// was computed from, so a later stage or send can tell the record is stale.
+// Written on every finish, a replay included: it is derived, never edited.
+function writeVerdict(s, verdict) {
+  const hud = process.env.HUD_ROOT || path.join(os.homedir(), 'hud');
+  const policy = parsePolicy(readIf(path.join(hud, 'review-policy.md')));
+  const inputs = runInputs(run, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true });
+  const e = inputs.classified || s.mode === 'fast' || s.mode === 'prior-only'
+    ? expectedVerdict({ ...inputs, classified: inputs.classified ?? [], mode: s.mode ?? inputs.mode })
+    : { verdict: null, reasons: ['work/findings.json missing or not a JSON array; the verdict cannot be computed'] };
+  const doc = { verdict, expected: e.verdict, reasons: e.reasons, inputs_digest: inputs.inputs_digest };
+  fs.mkdirSync(path.join(run, 'work'), { recursive: true });
+  fs.writeFileSync(work('verdict.json'), `${JSON.stringify(doc, null, 2)}\n`);
+}
 
 // Every HUD write gets an index.md line (the HUD skill's §7); a review note
 // written without one is an orphan the tree's catalog never shows. One line
