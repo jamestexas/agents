@@ -685,7 +685,9 @@ closes the review out. Each Slack source gets one reaction, `approve` for an
 approving review and `comment` for any other. The reaction is the same
 headless, one-tool call the start reaction uses (slack-react.mjs). Then
 a `closeout` line is written (what reacted, what failed, `closed_at`), and the
-tool result names the review and each asking message. A reaction that fails
+tool result names the review and each asking message (when the post waited
+in the approval gate, it is the background job that closes out, and
+`review_post_status` carries that result). A reaction that fails
 is recorded and reported, and the post stands. A PR with no source closes as
 it always did: no reaction, no line. Close-out never sends a message.
 
@@ -761,7 +763,8 @@ with its permalink). A PR closed out at the head its row is about drops off.
 
 When the review posted but close-out did not run at all (post.mjs printed no
 posted review, closeOut threw, a stale server's fresh process failed),
-`review_post` says `close-out did not run: <reason>` and writes a
+`review_post` (or `review_post_status`, for a post that finished in the
+background) says `close-out did not run: <reason>` and writes a
 `closeout_missed` line to the ledger. `pending` keeps that PR, with the
 reason (`closeout_missed` in `--json`), even after the loop has let it go,
 until a later `closeout` line clears it: a close-out that runs, or
