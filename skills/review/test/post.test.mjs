@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { diffLines, parsePolicy, rollupChecks, send, stage, withMarker } from '../scripts/post.mjs';
 import { matchName } from '../scripts/approve-gate.mjs';
+import { main as postedMain } from '../scripts/posted-at-head.mjs';
 import { expectedVerdict, runInputs } from '../scripts/verdict.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -36,12 +37,15 @@ const BLOCKER = { tag: 'Blocking', title: 'nil deref on retry', file_line: 'svc/
 const findingsFor = (verdict) => (verdict === 'COMMENT' ? [QUESTION] : verdict === 'REQUEST_CHANGES' ? [BLOCKER] : []);
 // A commit of the PR's, for settlement records to cite.
 const SHA = `abc1234${'0'.repeat(33)}`;
+// When the run started (state.json `started`): an operator review at its head
+// counts as this run's post only if it was submitted at or after this.
+const STARTED = '2026-03-10T12:00:00.000Z';
 
 function runDir({ state = {}, fresh = {}, findings, body = 'TL;DR: fine.', author = 'someone', policy = POLICY, context = {}, recheck = null, settlements = null } = {}) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-post-'));
   const run = path.join(base, 'run');
   fs.cpSync(path.join(here, 'fixtures', 'good'), run, { recursive: true });
-  const st = { repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'APPROVE', mode: 'default', viewer: 'me', posted: null, ...state };
+  const st = { repo: 'owner/repo', pr: 1, head: HEAD, phase: 'rendered', verdict: 'APPROVE', mode: 'default', viewer: 'me', posted: null, started: STARTED, ...state };
   fs.writeFileSync(path.join(run, 'state.json'), JSON.stringify(st));
   fs.writeFileSync(path.join(run, 'work', 'freshness.json'), JSON.stringify({ state: { value: 'OPEN', open: true }, head: { then: HEAD, now: HEAD, moved: false }, verdict_cap: null, ...fresh }));
   fs.writeFileSync(path.join(run, 'work', 'findings.json'), JSON.stringify(findings ?? findingsFor(st.verdict)));
@@ -234,6 +238,54 @@ test('send: a review the operator already posted by hand at this head is recorde
   assert.match(r.reasons.join(), /you already posted APPROVED at this head: https:\/\/github.com\/owner\/repo\/pull\/1; recorded/);
   assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
   assert.deepEqual(recorded[0].slice(1), ['https://github.com/owner/repo/pull/1', 'APPROVED']);
+});
+
+// A fresh run at an unchanged head (--fresh, an escalated follow-up): the
+// operator's earlier review of the same head is not this run's post.
+const OLD_SAME_HEAD = [{ author: { login: 'me' }, state: 'APPROVED', submittedAt: '2026-03-07T09:00:00Z', commit: { oid: HEAD } }];
+const OLD_SAME_HEAD_REST = [{ user: { login: 'me' }, state: 'APPROVED', submitted_at: '2026-03-07T09:00:00Z', commit_id: HEAD, html_url: 'https://example.test/r/old' }];
+
+test('a fresh run over an older same-head review stays postable: preview records nothing, stage and send go through', () => {
+  const { run, root } = runDir();
+  // The preview's first step (hud review_preview runs posted-at-head --record).
+  const adopted = [];
+  const restGh = () => ({ status: 0, stdout: JSON.stringify([OLD_SAME_HEAD_REST]), stderr: '' });
+  assert.equal(postedMain([run, '--record'], { runGh: restGh, record: (...a) => adopted.push(a), log: () => {}, error: () => {} }), 0);
+  assert.deepEqual(adopted, [], 'the old review is not written onto the run');
+  const st = stage(run, { root, runCheck: ok });
+  assert.equal(st.ok, true, JSON.stringify(st.reasons));
+  fs.writeFileSync(path.join(run, 'work', 'post.payload.json'), JSON.stringify(st.payload));
+  const gh = fakeGh({ reviews: OLD_SAME_HEAD });
+  const recorded = [];
+  const r = send(run, HEAD, { root, runGh: gh, record: (...a) => recorded.push(a) });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 1, 'the review is sent');
+  assert.deepEqual(recorded[0].slice(1), ['https://example.test/r/1', 'APPROVED'], 'recorded with its own url, not the old one');
+});
+
+test('send: the run\'s own send is what marks it posted; stage then refuses it as already posted', () => {
+  const run = staged();
+  const r = sendTo(run, HEAD, { runGh: fakeGh(), record: (dir, url, state) => {
+    const file = path.join(dir, 'state.json');
+    fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file, 'utf8')), phase: 'posted', posted: { url, state } }));
+  } });
+  assert.equal(r.ok, true, JSON.stringify(r.reasons));
+  assert.match(stage(run, { root: rootOf.get(run), runCheck: ok }).reasons.join(), /already posted: https:\/\/example\.test\/r\/1/);
+});
+
+test('send: a run with no parsable start neither adopts nor duplicates a review at its head', () => {
+  for (const started of [null, 'not a date']) {
+    const recorded = [];
+    const gh = fakeGh({ reviews: OLD_SAME_HEAD });
+    const r = sendTo(staged({ state: { started } }), HEAD, { runGh: gh, record: (...a) => recorded.push(a) });
+    assert.equal(r.ok, false);
+    assert.match(r.reasons.join(), /no readable start time.*APPROVED at this head on 2026-03-07T09:00:00Z.*nothing sent, nothing recorded/);
+    assert.equal(gh.calls.filter((c) => c.args[0] === 'api' && c.args[1] !== 'graphql').length, 0, 'nothing is posted');
+    assert.deepEqual(recorded, [], 'nothing is recorded');
+  }
+  const older = [{ author: { login: 'me' }, state: 'COMMENTED', submittedAt: '2000-01-01T00:00:00Z', commit: { oid: 'older' } }];
+  const r = sendTo(staged({ state: { started: null } }), HEAD, { runGh: fakeGh({ reviews: older }), record: () => {} });
+  assert.equal(r.ok, true, 'no review at the head: nothing to attribute, the post goes through');
 });
 
 test('send: a review of mine at an older head does not stop the post', () => {

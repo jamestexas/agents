@@ -82,6 +82,14 @@
 //
 // send refuses any APPROVE while the live PR is a draft.
 //
+// A run counts as posted only by its own record (state.json `posted`, which
+// send writes after it posts) or by an operator review at its head submitted
+// at or after the run started (`started`): a hand-post of this run, which
+// send records instead of duplicating. An earlier review at the same head
+// answered an earlier run and never marks a later one posted. A run with no
+// readable start refuses to send over any review of yours at its head, and
+// records nothing (posted-at-head.mjs postedForRun).
+//
 // send refuses unless the staged payload is for <head>, the live PR is open
 // at <head>, the run is not posted yet, and the PR is not the operator's own
 // (stage only, by policy), and, for an approval staged over failing checks,
@@ -193,7 +201,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { classifyChecks, REVIEW_GATED } from './freshness.mjs';
 import { check as followupCheck } from './followup.mjs';
-import { postedAtHead } from './posted-at-head.mjs';
+import { postedAtHead, postedForRun } from './posted-at-head.mjs';
 import { classify, lineRange, runEvidenceIndex } from './postable.mjs';
 import { isBot, isBotLogin } from './bots.mjs';
 import { checkSettleLines, fromContext, fromLiveReviews, fromLiveThreads, readSettlements, refusals, settlementLines, standingObjections, THREADS_QUERY, validateSettlements } from './objections.mjs';
@@ -708,13 +716,28 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ch
   if (now.headRefOid !== payload.head) reasons.push(`the head moved to ${now.headRefOid}; re-review`);
   // A draft is not asking to be merged yet: nothing approves one.
   if (payload.event === 'APPROVE' && now.isDraft === true) reasons.push('the PR is a draft: nothing approves a draft; send once it is marked ready for review');
-  // Posted by hand since staging (the web UI, gh api): a second review at the
-  // same head would duplicate it. Record it instead, so the run shows posted.
+  // Posted by hand since the run started (the web UI, gh api): a second
+  // review at the same head would duplicate it. Record it instead, so the run
+  // shows posted. Only a review submitted since the run started is this
+  // run's (posted-at-head.mjs postedForRun): a fresh run at an unchanged head
+  // shares it with every earlier review, and an earlier one answered an
+  // earlier run, so it neither marks this run posted nor stops the post.
   // A follow-up answers the review you already posted at this head, so only
   // a review of yours after that one (the follow-up's `since`) is a duplicate.
-  // Without a `since`, the strict rule: any review of yours at this head.
-  const atHead = followup && payload.since ? (Array.isArray(now.reviews) ? now.reviews : []).filter((r) => String(r?.submittedAt ?? r?.submitted_at ?? '') > payload.since) : now.reviews;
-  const mine = postedAtHead(atHead, payload.viewer ?? s.viewer, payload.head);
+  // A run with no readable start cannot tell a hand-post of itself from an
+  // older review: any review of yours at the head refuses the send, and
+  // nothing is recorded, so it neither adopts an old review nor posts a
+  // possible duplicate. The operator decides.
+  let mine;
+  if (followup && payload.since) {
+    mine = postedAtHead((Array.isArray(now.reviews) ? now.reviews : []).filter((r) => String(r?.submittedAt ?? r?.submitted_at ?? '') > payload.since), viewer, payload.head);
+  } else {
+    const found = postedForRun(now.reviews, viewer, payload.head, s);
+    mine = found.posted;
+    if (!mine && found.start === null && found.earlier) {
+      return { ok: false, reasons: [`the run has no readable start time, so your ${found.earlier.state} at this head on ${found.earlier.at ?? 'an unknown time'} cannot be told apart from a hand-post of this run; nothing sent, nothing recorded: post by hand, or run a fresh review`] };
+    }
+  }
   if (mine) {
     // `gh pr view` carries no review url; the PR's page is the link then.
     const url = mine.url ?? `https://github.com/${payload.repo}/pull/${payload.pr}`;

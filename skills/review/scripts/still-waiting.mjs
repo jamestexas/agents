@@ -55,7 +55,7 @@ export function stillWaiting(run, { runGh = gh } = {}) {
   if (view.status !== 0 || !live?.state) return { error: `could not read the pull request: ${view.stderr.trim().split('\n').pop() || 'gh failed'}` };
   if (live.state !== 'OPEN') return { waiting: false, why: `the pull request is ${String(live.state).toLowerCase()}` };
   if (live.headRefOid && live.headRefOid !== head) return { waiting: false, why: `its head moved to ${live.headRefOid.slice(0, 8)}; the review is for ${head.slice(0, 8)}` };
-  const posted = check(run, { runGh });
+  const posted = check(run, { runGh, anyAtHead: true });
   if (!posted.ok) return { error: posted.reason };
   if (posted.posted) return { waiting: false, why: `posted ${posted.posted.state} at ${head.slice(0, 8)}` };
   return { waiting: true };
