@@ -16,9 +16,11 @@ import {
   BACKOFF_BASE,
   BACKOFF_MAX,
   DAY_MS,
+  FULL_REVIEW_MODE,
   HOLD_DETAIL,
   MACHINERY,
   MIN,
+  NEEDS_FULL_REVIEW,
   OTHER,
   REMEMBER_DAYS,
   TRIAGE_MODES,
@@ -38,6 +40,7 @@ import {
   appendAct,
   appendEvent,
   awaitingFor,
+  awaitingMark,
   discoverWaitFile,
   discoverWaitLine,
   doneMarkFile,
@@ -137,6 +140,16 @@ const backoffMs = (attempts) => Math.min(BACKOFF_BASE * 2 ** Math.max(0, attempt
  * backoff has not elapsed; or it is outside hours or over a cap. Of the rest,
  * the highest-ranked go first: lane order, then the item's weight, then the
  * longest waiting.
+ *
+ * A full review at a head whose review mark is already on disk (`rerun`): a
+ * request for a head the operator reviewed (discover says so), or a
+ * follow-up whose draft escalated to FULL REVIEW (its done mark says so,
+ * through `doneAlready`'s `escalates`). The done test would call either done
+ * on the old mark, so it is not asked until the full review has run for this
+ * generation (`full_review` on the record, set when it settles with a mark
+ * newer than its start); it runs in FULL_REVIEW_MODE, ranks in the lanes of
+ * a review rather than a follow-up, and meets every cap. An escalated one
+ * waiting on a cap says NEEDS_FULL_REVIEW.
  */
 export function plan(def, prev, found, now = new Date(), { doneAlready = () => false, busy = new Map(), budget = null, closed = () => false } = {}) {
   const t = now.getTime();
@@ -164,11 +177,11 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
   const eligible = [];
   const skipped = [];
   const laneRank = new Map(def.lanes.map((l, i) => [l.name, i]));
-  for (const item of found) {
+  for (let item of found) {
     if (!isObject(item) || typeof item.id !== "string" || !item.id || typeof item.generation !== "string" || !item.generation) continue;
     if (seen.has(item.id)) continue;
     seen.add(item.id);
-    const lane = laneOf(item, def.lanes);
+    let lane = laneOf(item, def.lanes);
     const rec = (state.items[item.id] ??= { generation: null, status: "new", attempts: 0 });
     Object.assign(rec, {
       lane,
@@ -244,7 +257,21 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
     // say the act finished but its result waits on the operator (a verdict
     // rendered, not posted). Such an item is held, never re-run, and comes
     // back to done once the mark moves on.
-    const doneBy = rec.status !== "done" || hasAwaiting(def) ? doneAlready(item) : false;
+    let doneBy = rec.status !== "done" || hasAwaiting(def) ? doneAlready(item) : false;
+    // A follow-up whose draft escalated to FULL REVIEW is a full review now.
+    const escalated = isObject(doneBy) && doneBy.escalates === true && itemMode(item) === "followup";
+    if (escalated) {
+      item = { ...item, mode: FULL_REVIEW_MODE, rerun: true };
+      lane = laneOf(item, def.lanes);
+      rec.lane = lane;
+    }
+    if (item.rerun === true) {
+      if (rec.full_review === item.generation) {
+        // It ran for this generation: its own mark says what stands.
+        rec.vars = { ...rec.vars, mode: FULL_REVIEW_MODE };
+        doneBy = doneAlready(item);
+      } else doneBy = false;
+    }
     if (isObject(doneBy) && typeof doneBy.awaiting === "string") {
       const kind = typeof doneBy.hold_kind === "string" && doneBy.hold_kind ? doneBy.hold_kind : "you";
       if (doneBy.awaiting !== (rec.awaiting ?? null)) notices.push({ id: item.id, lane, kind: "hold", hold_kind: kind, text: doneBy.awaiting, url: rec.url, title: rec.title });
@@ -301,6 +328,8 @@ export function plan(def, prev, found, now = new Date(), { doneAlready = () => f
       }
     }
     rec.status = "queued";
+    // Until it runs, an escalated follow-up says what it waits for.
+    if (escalated && rec.full_review !== item.generation) rec.reason = NEEDS_FULL_REVIEW;
     eligible.push({ item, lane, rec, hold: through ? hold : null });
   }
   // Forget what is no longer discovered, unless it is running; keep a done
@@ -573,6 +602,16 @@ function settle(root, def, state, id, why, ended = null) {
   } catch {
     mark = null;
   }
+  // A full review at a head whose mark was already on disk (rerun) is done
+  // only by a mark written since it started: the old one proves nothing.
+  const fresh = (m) => {
+    try {
+      return fs.statSync(m.file).mtimeMs >= Date.parse(rec.started ?? "");
+    } catch {
+      return false;
+    }
+  };
+  if (mark && rec.rerun === true && !fresh(mark)) mark = null;
   const ok = mark !== null;
   rec.finished = new Date().toISOString();
   delete rec.pid;
@@ -626,6 +665,8 @@ function settle(root, def, state, id, why, ended = null) {
   } catch {
     /* the ledger is a record, not the outcome */
   }
+  if (ok && rec.rerun === true) rec.full_review = rec.generation;
+  delete rec.rerun;
   if (ok) {
     Object.assign(rec, { status: "done", reason: null, next_at: null });
     appendEvent(root, def.name, { event: "done", id, lane: rec.lane, generation: rec.generation, session: rec.session, url: rec.url, title: rec.title, ...spent });
@@ -733,6 +774,8 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
     exit: null,
     signal: null,
   });
+  if (item.rerun === true) rec.rerun = true;
+  else delete rec.rerun;
   appendEvent(root, def.name, { event: "dispatch", id: item.id, lane, ...(oldest ? { oldest: true } : {}), ...(mode ? { mode } : {}), generation: item.generation, session, url: rec.url, title: rec.title });
   children.set(item.id, child);
   const timer = setTimeout(() => {
@@ -950,13 +993,21 @@ export async function tick(root, name, { dryRun = false, discover = runDiscover,
   // Where an item's done mark is, if anywhere: this tree, else (with
   // done.stores) a read-only store such as another machine's synced tree.
   const stores = def.done.stores ? readStores(root).stores : [];
+  // A result awaiting the operator, and whether its mark escalates to a full
+  // review (the review skill's follow-up: `escalates`, or verdict FULL REVIEW).
+  const awaitingOf = (at, vars) => {
+    const m = awaitingMark(at, def, vars);
+    if (!m) return null;
+    const up = isObject(m.data) && (m.data.escalates === true || m.data.verdict === "FULL REVIEW");
+    return { awaiting: m.awaiting, hold_kind: m.hold_kind, ...(up ? { escalates: true } : {}) };
+  };
   const doneAlready = (item) => {
     try {
       const vars = varsFor(item, { root });
-      if (isDone(root, def, vars)) return awaitingFor(root, def, vars) ?? true;
+      if (isDone(root, def, vars)) return awaitingOf(root, vars) ?? true;
       const other = stores.find((st) => isDone(st.path, def, vars));
       if (!other) return false;
-      return awaitingFor(other.path, def, vars) ?? other.name;
+      return awaitingOf(other.path, vars) ?? other.name;
     } catch {
       return false; // a template the item cannot fill: not provably done
     }

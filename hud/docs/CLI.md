@@ -560,7 +560,7 @@ prints the plan and changes nothing; `hud loop run <name>` is what a loop's
 job keeps going; `hud loop status` shows every item by lane with its state
 and why, as of the last pass, and a `fallbacks today:` line counting the
 fallbacks recorded in the tree's `fallbacks.jsonl` for that loop and its items
-(nothing when there were none); `hud loop pending [--json]` lists what waits on
+(the designed `graphql_budget_lowest` left out; nothing when there were none); `hud loop pending [--json]` lists what waits on
 you across every loop and store, checked now, including a `fallback` row for
 each recorded fallback that changed what was posted until you post at that
 head or the pull request merges or closes, and `hud loop pending --audit`

@@ -16,6 +16,7 @@ import {
   HOLD_DETAIL,
   MACHINERY,
   MIN,
+  NEEDS_FULL_REVIEW,
   OTHER,
   doneFor,
   fill,
@@ -399,9 +400,12 @@ function execCheck(argv, { cwd, env }) {
  *               so an act that ended since the last pass, or an item
  *               discover holds for some other reason, is not missed; then,
  *               with done.awaiting.check, confirmed by that command, so a
- *               result handled since (posted by hand, say) drops off
+ *               result handled since (posted by hand, say) drops off; a
+ *               follow-up that escalated to FULL REVIEW, whose full review
+ *               has not run, is `full_review`: it needs that review, not a post
  *   held        held for one of `kinds` by discover's own hold; a team hold
- *               is labelled with who reviewed and which team it waits on
+ *               is labelled with who reviewed and which team it waits on;
+ *               one from a loop whose job is off is marked `stale`
  *   deadletter  the act gave up; nothing retries it until it changes
  *   fallback    the review skill recorded a fallback that changed what was
  *               posted (fallbacks.jsonl: a gate downgrade or hold, a render
@@ -439,6 +443,9 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   const freshSnaps = [];
   for (const [name, { tree, state }] of [...live].sort(([a], [b]) => a.localeCompare(b))) {
     const { def } = loadDef(tree.root, name);
+    // A loop whose job is off refreshes none of its holds: each is the view
+    // of its last pass, kept and marked rather than hidden (see loopOffSince).
+    const off = loopOffSince(tree.root, name, state);
     // Discovery's snapshot of the loop's pull requests, when it is fresh
     // (younger than twice the loop's every): what GitHub said minutes ago
     // answers here instead of a call per row.
@@ -459,6 +466,12 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
       const mark = def?.done && hasAwaiting(def) ? findAwaiting(trees, tree, def, rec, id) : null;
       if (mark && kinds.includes(mark.hold_kind)) {
         const row = { ...base, kind: "awaiting", hold_kind: mark.hold_kind, reason: mark.awaiting, verdict: typeof mark.data.verdict === "string" ? mark.data.verdict : null, head: base.head ?? (typeof mark.data.head === "string" ? mark.data.head : null), since: fileTime(mark.file) ?? base.since };
+        // A follow-up that escalated to FULL REVIEW, whose full review has
+        // not run for this generation: what it needs is that review, which
+        // the loop runs within its caps, or now on request; not a post.
+        if (mark.data.mode === "followup" && (mark.data.escalates === true || mark.data.verdict === "FULL REVIEW") && rec.full_review !== rec.generation) {
+          Object.assign(row, { full_review: true, reason: NEEDS_FULL_REVIEW, label: `${NEEDS_FULL_REVIEW} (\`hud loop request ${name} ${id}\`); the follow-up drafted FULL REVIEW` });
+        }
         items.push(row);
         queueCheck(row, mark, rec, tree, def, snap);
         continue;
@@ -468,7 +481,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
         continue;
       }
       if (rec.status === "held" && rec.hold_kind === "budget") {
-        if (showLimit("budget")) items.push({ ...base, kind: "held", label: rec.reason ?? null });
+        if (showLimit("budget")) items.push({ ...base, kind: "held", label: rec.reason ?? null, ...(off ? { stale: { since: off } } : {}) });
         continue;
       }
       if (rec.status === "skipped" && rec.triage?.mode === "skip") {
@@ -481,7 +494,7 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
       // discover's own words for the hold, not a later reason (outside the
       // lanes, say) laid over it, and who it is about when discover said.
       const detail = Object.fromEntries(HOLD_DETAIL.map((k) => [k, typeof rec[k] === "string" ? rec[k] : null]));
-      items.push({ ...base, kind: "held", reason: rec.hold ?? rec.reason ?? null, ...detail, label: holdLabel(rec) });
+      items.push({ ...base, kind: "held", reason: rec.hold ?? rec.reason ?? null, ...detail, label: holdLabel(rec), ...(off ? { stale: { since: off } } : {}) });
     }
   }
   // With done.awaiting.check, the command confirms the row still waits now:
@@ -525,11 +538,12 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
   // loop that has it.
   const RANK = { awaiting: 0, deadletter: 1, held: 2, triage: 3 };
   const byId = new Map();
+  // A stale hold says less than a live one of the same kind.
   for (const r of items.filter((r) => !r.handled)) {
     const prev = byId.get(r.id);
     const where = `${r.loop}${r.store ? ` on ${r.store}` : ""}`;
     if (!prev) byId.set(r.id, { ...r, loops: [where] });
-    else if (RANK[r.kind] < RANK[prev.kind]) byId.set(r.id, { ...r, loops: [where, ...prev.loops] });
+    else if (RANK[r.kind] < RANK[prev.kind] || (RANK[r.kind] === RANK[prev.kind] && prev.stale && !r.stale)) byId.set(r.id, { ...r, loops: [where, ...prev.loops] });
     else prev.loops.push(where);
   }
   // Where each was asked for (review-sources.mjs), and whether posting it
@@ -762,6 +776,29 @@ function findAwaiting(trees, tree, def, rec, id) {
 }
 
 /**
+ * When a loop's job went off, as the ISO time its heartbeat says it stopped,
+ * or null while it runs or nothing says. The heartbeat is the job runner's
+ * (`hud job run`, hud/jobs.mjs: `.generated/jobs/<name>.json`, `state:
+ * "stopped"` and `stopped` written when the runner ends, which `hud job stop`
+ * causes as it disables the unit); read here by path, since jobs.mjs imports
+ * the loop. A pass recorded after the stop (one run by hand) means the holds
+ * are newer than the stop, so they are not stale. A tree with no heartbeat
+ * (a store synced without `.generated/`) cannot tell, and says nothing.
+ */
+export function loopOffSince(root, name, state) {
+  let hb;
+  try {
+    hb = JSON.parse(fs.readFileSync(path.join(root, ".generated", "jobs", `${name}.json`), "utf8"));
+  } catch {
+    return null;
+  }
+  if (!isObject(hb) || hb.state !== "stopped" || typeof hb.stopped !== "string" || !Number.isFinite(Date.parse(hb.stopped))) return null;
+  const last = Date.parse(state?.last_tick?.at ?? "");
+  if (Number.isFinite(last) && last > Date.parse(hb.stopped)) return null;
+  return hb.stopped;
+}
+
+/**
  * A discover hold in a person's words: for a team hold whose record names
  * who reviewed and which team it waits on, "<who> approved; waits on your
  * team <team>"; else the hold's own text.
@@ -785,9 +822,10 @@ export function pendingText(doc) {
   const short = (h) => (h ? String(h).slice(0, 8) : null);
   const out = [`${doc.items.length} wait${doc.items.length === 1 ? "s" : ""} on you (checked ${doc.at}):`];
   for (const r of doc.items) {
-    const what = r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.kind === "triage" ? `skipped by triage${r.head ? ` at ${short(r.head)}` : ""}` : r.kind === "fallback" ? `fallback ${r.fallback?.kind ?? "?"}${r.head ? ` at ${short(r.head)}` : ""}${r.fallback?.count > 1 ? ` (${r.fallback.count} times)` : ""}` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
-    const why = r.kind === "awaiting" ? null : r.kind === "triage" ? `${r.reason ?? ""}${r.loop ? ` (\`hud loop request ${r.loop} ${r.id}\` reviews it anyway)` : ""}` : r.label ?? r.reason;
-    out.push(`  ${r.id}  ${what}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${why ? `  ${why}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
+    const what = r.full_review ? `${NEEDS_FULL_REVIEW}${r.head ? ` at ${short(r.head)}` : ""}` : r.kind === "awaiting" ? `${r.verdict ?? "result"}${r.head ? ` at ${short(r.head)}` : ""}, ${r.since ? `since ${r.since}` : "rendered"}` : r.kind === "deadletter" ? "gave up" : r.kind === "closeout" ? `posted${r.head ? ` at ${short(r.head)}` : ""}, not closed out` : r.kind === "triage" ? `skipped by triage${r.head ? ` at ${short(r.head)}` : ""}` : r.kind === "fallback" ? `fallback ${r.fallback?.kind ?? "?"}${r.head ? ` at ${short(r.head)}` : ""}${r.fallback?.count > 1 ? ` (${r.fallback.count} times)` : ""}` : r.hold_kind && r.hold_kind !== "you" ? `held (${r.hold_kind})` : "held";
+    const stale = r.stale ? `, stale (loop off since ${r.stale.since})` : "";
+    const why = r.full_review ? `\`hud loop request ${r.loop} ${r.id}\` runs it now; the follow-up drafted FULL REVIEW` : r.kind === "awaiting" ? null : r.kind === "triage" ? `${r.reason ?? ""}${r.loop ? ` (\`hud loop request ${r.loop} ${r.id}\` reviews it anyway)` : ""}` : r.label ?? r.reason;
+    out.push(`  ${r.id}  ${what}${stale}${r.loops.length ? `  [${r.loops.join(", ")}]` : ""}${why ? `  ${why}` : ""}${r.unverified ? `  (unverified: ${r.unverified})` : ""}`);
     if (r.closeout_missed) out.push(`      close-out did not run: ${r.closeout_missed.reason} (react by hand, then \`hud loop sources ${r.id} --closed\`)`);
     if (r.url) out.push(`      ${r.url}`);
     for (const s of r.sources ?? []) out.push(`      asked: ${s.permalink ?? `slack ${s.channel} ${s.ts}`}`);

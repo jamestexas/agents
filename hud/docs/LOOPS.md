@@ -197,7 +197,8 @@ item not dispatched:
 | `held: …` | discover says it wants a person, not the act; or, with `other: hold`, it matches no lane |
 | `<login> approved at this head; still waiting on you` | the pull-request command, an item nobody asked for: another person approved the current head while a review request to you stands. An ask (Slack or `hud loop request`) is not held for this; it is dispatched with `[asked: <login>'s approval at this head does not hold an ask]` |
 | `<login> requested changes at this head; …` | the pull-request command, an asked-for item: another person blocked the current head. A push re-arms the ask, or request again with `--despite-changes-requested` |
-| `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a review or a re-request makes it a follow-up item instead; a thread of yours resolved with no new comment does not |
+| `you reviewed this head` | the pull-request command: your latest review is at the current head and, with `--followup`, nobody answered since. A reply, a review or a re-request makes it a follow-up item instead; a thread of yours resolved with no new comment does not. A hand request (`hud loop request`, not a Slack ask) makes it a full review, once ([Follow-ups](#follow-ups), Escalation) |
+| `needs a full review: request it` | a follow-up drafted FULL REVIEW and its full review has not run yet: it runs on the next pass with a free slot, within the caps; `hud loop request <name> <ref>` runs it ahead of the rest and outside hours |
 | anything else | discover's own `skip` reason |
 
 Before dispatching, a pass checks each item's done mark on disk, so work
@@ -266,10 +267,22 @@ lists:
   its process ended. A held result is remembered 14 days after its item
   leaves discovery, as a done one is, unless discovery's PR snapshot shows
   its pull request merged or closed (below).
+  A follow-up whose draft escalated to FULL REVIEW is listed as
+  `needs a full review: request it`, naming the request that runs it, not
+  as a draft to post: a FULL REVIEW draft is never posted.
 - **held**: discover holds it for one of the `--kind`s (default `you` and
   `team`, or `pending_kinds` in `_defaults.json`), in discover's own words. A
   team hold (someone else reviewed at the head; it still waits on a team you
-  named with `--team`) is labelled with who and which team.
+  named with `--team`) is labelled with who and which team. A hold is the
+  view of the loop's last pass, so one from a loop whose job is off is
+  marked `stale (loop off since <t>)`: the job's heartbeat
+  (`.generated/jobs/<name>.json`, which `hud job run` writes) says
+  `state: "stopped"`, as it does once `hud job stop` has stopped and disabled
+  the unit, and no pass ran after that time. It is marked rather than
+  dropped: nothing refreshes it, but the pull request may still wait on you
+  or the team, and pending never hides work it cannot rule out. A tree
+  without the heartbeat (a store synced without `.generated/`) marks nothing.
+  Where a live loop holds the same item, its row is the one shown.
 - **deadletter**: the act gave up after its attempts.
 - **held (budget)** and **skipped by triage**: the loop's own limits, listed
   unless an explicit `--kind` leaves them out (`--kind budget`,
@@ -389,8 +402,9 @@ hud loop request reviews owner/repo#123 --despite-changes-requested  # past anot
 Each flag is stored on the request's row and applies to that request only.
 The loop tells the `request` command who asked through its environment, one
 variable per fact: `HUD_LOOP_REQUEST=1`, `HUD_LOOP_REQUEST_SOURCE=slack` or
-`hand` (`slack` when the row carries a Slack source), and
-`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`. What the bundled pull-request
+`hand` (`slack` when the row carries a Slack source),
+`HUD_LOOP_DESPITE_CHANGES_REQUESTED=1`, and `HUD_LOOP_REQUEST_AT` (when it
+was asked). What the bundled pull-request
 command does with them is under [`loops/github-prs.mjs`](#loopsgithub-prsmjs).
 
 ## Spend and the daily budget
@@ -607,6 +621,29 @@ turns that into light work:
 - **Posting.** Nothing is posted by the act. The draft waits on you, as
   `done.awaiting` reports it, and posts through the review skill's
   `post.mjs` when you say so: always as a COMMENT, never an approval.
+- **Escalation.** A draft whose verdict is FULL REVIEW (its done mark says
+  `escalates: true`, or `verdict: "FULL REVIEW"`) is never posted, so it is
+  not held as one. The next pass runs a full review of the head instead, in
+  the mode `--engage` (it fills `{mode}` and `HUD_REVIEW_MODE`, so
+  `/review {url} {mode}` reads `/review <url> --engage`), at the follow-up's
+  generation, ranked in the lanes a review matches rather than the
+  follow-ups lane (so its budget is a review's, not a follow-up's), and
+  within `caps.per_day`, `caps.concurrent`, `caps.per_item_per_day`,
+  `caps.usd_per_day` and `hours`, its cost counted like any act's. The
+  review's mark at that head is already on disk, so the done test is not
+  asked before it runs, and the act is done only by a mark written since it
+  started. Once it ran, the record carries `full_review: <generation>` and
+  the full review's own mark decides: rendered and unposted, it is held as
+  any review is; it never runs twice for one generation. While it waits on a
+  cap, `status` and `pending` say `needs a full review: request it`;
+  `hud loop request <name> <ref>` runs it ahead of the rest and outside
+  hours, still within the caps.
+- **A request at a head you reviewed.** With nothing to follow up, a hand
+  request (`hud loop request`, `review_request`; not a Slack ask, which
+  slack-watch queues for every mention) goes past `you reviewed this head`
+  as a full review in the same mode, at the generation
+  `<head>:again:<HUD_LOOP_REQUEST_AT>`: one request, one full review, by the
+  same rules (fresh mark, caps, spend). Its other holds still apply.
 
 ```json
 "discover": ["node", "{machinery}/loops/github-prs.mjs", "--query", "is:open is:pr reviewed-by:@me archived:false", "--followup"],
@@ -829,7 +866,7 @@ breaks the caller. The loops write (`loop/fallbacks.mjs`):
 | kind | when | changed_outcome |
 |---|---|---|
 | `snapshot_full_sweep` | an incremental pass was due, and a full sweep ran because the PR snapshot was missing, unreadable, from other queries or flags, or from the future. The scheduled `--full-every` sweep is not a fallback | false |
-| `graphql_budget_lowest` | the reserve check stood on a GraphQL reading lower than the one just taken (a kept one still in force, or an earlier one this pass), or on a kept one when none could be taken | false |
+| `graphql_budget_lowest` | the reserve check stood on a GraphQL reading lower than the one just taken (a kept one still in force, or an earlier one this pass), or on a kept one when none could be taken. This is the designed path for one token answered from two budgets, so it is recorded at most once per budget window (the standing reading's reset; the readings of a recorded window carry `noted` in `graphql-quota.json`), and neither counted in `fallbacks today` nor listed by `pending` | false |
 | `discovery_skipped_reserve` | a pass skipped to leave the `--graphql-reserve` | false |
 | `reserve_check_skipped` | no GraphQL reading could be taken at all, so the pass went ahead without the reserve check | false |
 | `triage_fallback` | `act.triage` failed, timed out or printed no mode, so the act runs in full mode | false |
@@ -842,7 +879,8 @@ code. A discover records only when its wait file is a loop's
 
 `hud loop status <name>` counts today's (the local day its spend line uses):
 this loop's `loop:<name>` records and the `review` records whose pull request
-is one of the loop's items, by kind, with the last one,
+is one of the loop's items, by kind, with the last one (`graphql_budget_lowest`
+left out: it is the designed path, kept in the ledger only as evidence),
 `fallbacks today: 3 (gate_held 1, snapshot_full_sweep 2), last: gate_held
 could not read check runs at <sha>: ... HTTP 503 ... at <iso>`; nothing when
 there were none. The outcome-changing review records are rows in `hud loop

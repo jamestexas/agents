@@ -21,7 +21,9 @@
 //                              from other queries or flags, or from the future
 //                              (the scheduled sweep is not a fallback)
 //   graphql_budget_lowest      lowestQuota stood on a kept reading lower than
-//                              the one just read (or kept, with none read)
+//                              the one just read (or kept, with none read);
+//                              the designed path (DESIGNED), recorded at most
+//                              once per budget window and never counted
 //   discovery_skipped_reserve  a pass skipped to leave the GraphQL reserve
 //   reserve_check_skipped      no GraphQL reading at all: the pass went ahead
 //                              without the reserve check
@@ -116,7 +118,7 @@ const dayOf = (rec, tz) => localDay(new Date(rec.at), tz);
 export function fallbackStatusLine(root, name, itemIds, { now = new Date(), tz = null } = {}) {
   const day = localDay(now, tz);
   const ids = new Set([...itemIds].map((k) => String(k).toLowerCase()));
-  const recs = readFallbacks(root).filter((r) => dayOf(r, tz) === day && (r.source === `loop:${name}` || (r.source === "review" && typeof r.pr === "string" && ids.has(r.pr.toLowerCase()))));
+  const recs = readFallbacks(root).filter((r) => !DESIGNED.has(r.kind) && dayOf(r, tz) === day && (r.source === `loop:${name}` || (r.source === "review" && typeof r.pr === "string" && ids.has(r.pr.toLowerCase()))));
   if (!recs.length) return null;
   const by = {};
   for (const r of recs) by[r.kind] = (by[r.kind] ?? 0) + 1;
@@ -127,6 +129,14 @@ export function fallbackStatusLine(root, name, itemIds, { now = new Date(), tz =
 
 /** The changed-outcome kind that is policy, not a fallback the operator must answer: counted, never listed. */
 export const INTENDED = new Set(["request_changes_downgrade"]);
+/**
+ * Kinds that are the designed path, kept in the ledger as evidence but
+ * neither counted by `status` nor listed by `pending`. graphql_budget_lowest
+ * is how the reserve check is meant to read two budgets (it fired on almost
+ * every GraphQL read and buried the kinds that matter); its writer records it
+ * at most once per budget window.
+ */
+export const DESIGNED = new Set(["graphql_budget_lowest"]);
 /** How long an unanswered outcome-changing record is listed by pending. */
 export const FALLBACK_KEEP_MS = 14 * 24 * 60 * 60_000;
 
@@ -140,7 +150,7 @@ export function outcomeFallbacks(roots, { now = new Date() } = {}) {
   const by = new Map();
   for (const root of [].concat(roots)) {
     for (const r of readFallbacks(root)) {
-      if (r.source !== "review" || r.changed_outcome !== true || INTENDED.has(r.kind) || typeof r.pr !== "string" || !/^[^/\s]+\/[^#\s]+#\d+$/.test(r.pr)) continue;
+      if (r.source !== "review" || r.changed_outcome !== true || INTENDED.has(r.kind) || DESIGNED.has(r.kind) || typeof r.pr !== "string" || !/^[^/\s]+\/[^#\s]+#\d+$/.test(r.pr)) continue;
       const age = now.getTime() - Date.parse(r.at);
       if (!(age < FALLBACK_KEEP_MS)) continue;
       const k = `${r.pr.toLowerCase()}@${r.head ?? ""}`;

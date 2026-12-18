@@ -218,3 +218,39 @@ test("hud loop pending --json reads the tree HUD_ROOT names and writes nothing t
   const empty = spawnSync(process.execPath, [path.join(HERE, "..", "loop.mjs"), "pending"], { encoding: "utf8", env: { ...process.env, HUD_ROOT: tree(t) } });
   assert.equal(empty.stdout.trim(), "nothing waits on you");
 });
+
+// ------------------------------------------------------------ holds from a loop that is off
+
+/** A job's heartbeat, where `hud job run` keeps it (.generated/jobs/<name>.json). */
+const heartbeat = (name, over) => ({ [`.generated/jobs/${name}.json`]: { schema: "hud.job-heartbeat/1", name, kind: "loop", ...over } });
+
+test("a hold from a loop whose job is stopped is marked stale, with since when; one from a running loop is unchanged", async (t) => {
+  const team = (n) => ({ status: "held", hold_kind: "team", hold: `pat approved at this head; still waiting on o/team-${n}`, hold_by: "pat", hold_review: "approved", hold_for: `o/team-${n}`, vars: { number: n } });
+  const root = tree(t, {
+    "loops/backlog.json": LOOP,
+    "loops/reviews.json": LOOP,
+    "loops/backlog/state.json": state({ "owner/repo#1": team(1) }, "2026-12-17T19:55:00.000Z"),
+    "loops/reviews/state.json": state({ "owner/repo#2": team(2) }, "2026-12-18T17:00:00.000Z"),
+    ...heartbeat("backlog", { state: "stopped", stopped: "2026-12-17T20:00:00.000Z" }),
+    ...heartbeat("reviews", { state: "running", started: "2026-12-18T08:00:00.000Z" }),
+  });
+  const doc = await pending(root, { listStores: () => [], now: new Date("2026-12-18T17:20:00Z") });
+  const byId = Object.fromEntries(doc.items.map((r) => [r.id, r]));
+  assert.deepEqual(Object.keys(byId).sort(), ["owner/repo#1", "owner/repo#2"], "marked, not hidden: the PR may still wait on the team");
+  assert.deepEqual(byId["owner/repo#1"].stale, { since: "2026-12-17T20:00:00.000Z" });
+  assert.equal(byId["owner/repo#2"].stale ?? null, null);
+  const text = pendingText(doc);
+  assert.match(text, /owner\/repo#1 {2}held \(team\), stale \(loop off since 2026-12-17T20:00:00.000Z\) {2}\[backlog\]/);
+  assert.match(text, /owner\/repo#2 {2}held \(team\) {2}\[reviews\]/);
+  assert.doesNotMatch(text.split("\n").find((l) => l.includes("owner/repo#2")), /stale/);
+});
+
+test("a stopped heartbeat older than the loop's last pass (a pass run by hand since) does not mark its holds stale", async (t) => {
+  const root = tree(t, {
+    "loops/backlog.json": LOOP,
+    "loops/backlog/state.json": state({ "owner/repo#1": { status: "held", hold_kind: "you", hold: "waiting on you", vars: { number: 1 } } }, "2026-12-18T10:00:00.000Z"),
+    ...heartbeat("backlog", { state: "stopped", stopped: "2026-12-17T20:00:00.000Z" }),
+  });
+  const doc = await pending(root, { listStores: () => [] });
+  assert.equal(doc.items[0].stale ?? null, null);
+});
