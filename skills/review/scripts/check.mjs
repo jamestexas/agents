@@ -19,6 +19,12 @@
 //   3b. audience: from postable.mjs — no Blocking finding is reviewer-only,
 //                and the verdict line does not turn on a ledger row that only
 //                reviewer-only or already-raised findings rest on
+//   3e. verdict: summary.md's verdict (verdict.mjs's one parser) is the one
+//                verdict.mjs computes from the classified findings: posted
+//                Blocking -> REQUEST_CHANGES; else an open already-raised
+//                blocker -> COMMENT naming its row or thread; else a posted
+//                Question with could_block -> COMMENT; else an unsettled
+//                standing objection -> COMMENT; else APPROVE
 //   3c. unverified: every ledger row resting on a `kind: behavior` claim that
 //                was not run here (read, or `unavailable`: a tool or service
 //                this machine lacks) is named as `row N` under **Unverified**
@@ -47,14 +53,21 @@
 // reach a PR. Likewise `pinned: <sha> — a replay at an earlier head, not
 // postable` whenever state.json has `pinned` (a --at run).
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { splitCells } from './cells.mjs';
 import { fold } from './runstate.mjs';
 import { classifyRun, counts, openBlockers } from './postable.mjs';
 import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
 import { REVIEW_GATED as DEFAULT_REVIEW_GATED } from './freshness.mjs';
+import { checkVerdict, parseVerdict, runInputs, verdictLine as lineOfVerdict } from './verdict.mjs';
+import { parsePolicy } from './post.mjs';
 
 const REVIEW_GATED = process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : DEFAULT_REVIEW_GATED;
+
+// The posting policy post.mjs reads; only its
+// settles_overrides_changes_requested matters here, for the verdict gate.
+const policyPath = () => path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md');
 
 const OUTPUT_PHASES = ['questions', 'settle', 'refute', 'triage', 'teach'];
 
@@ -255,9 +268,10 @@ if (classified?.some((f) => f.disposition !== 'post')) {
     for (const f of classified) {
       if (f.tag === 'Blocking' && f.disposition === 'reviewer') { bad = true; fail(`"${f.title}" is Blocking but reviewer-only; a finding that blocks is the author's to hear`); }
     }
-    const verdictLine = (read('summary.md') ?? '').split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const summary = read('summary.md');
+    const verdictLine = lineOfVerdict(summary) ?? '';
     const open = openBlockers(classified);
-    if (/\bAPPROVE\b/.test(verdictLine)) {
+    if (parseVerdict(summary) === 'APPROVE') {
       for (const f of open) { bad = true; fail(`the verdict approves over "${f.title}", a Blocking finding still open in ${f.raised?.url ?? 'an existing thread'}; cap it at COMMENT and point at the thread`); }
     }
     const named = verdictRows(verdictLine);
@@ -268,6 +282,30 @@ if (classified?.some((f) => f.disposition !== 'post')) {
     }
     if (!bad) pass(counts(classified));
   });
+}
+
+// 3e. verdict: summary.md states the verdict verdict.mjs computes from the
+// classified findings (and the standing objections post.md does not settle):
+// a posted Blocking finding is REQUEST_CHANGES, an open already-raised
+// blocker COMMENT that references it, a posted Question with could_block
+// COMMENT, otherwise APPROVE. The model judges the findings; it does not
+// choose the verdict they add up to. Silent for a --fast run (the fast line
+// below says it is not postable) and a prior-only run (its own gate decides).
+{
+  const runState = tryJSON(fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : '') ?? {};
+  const summary = read('summary.md');
+  const fast = runState.mode === 'fast' || parseVerdict(summary) === 'PRELIMINARY';
+  if (!fast && runState.mode !== 'prior-only') {
+    gate('verdict', (fail, pass) => {
+      const policy = parsePolicy(fs.existsSync(policyPath()) ? fs.readFileSync(policyPath(), 'utf8') : null);
+      const inputs = runInputs(run, { settlesChangesRequested: policy?.settles_overrides_changes_requested === true });
+      if (!inputs.classified) return fail('work/findings.json missing or not a JSON array; the verdict cannot be computed');
+      const r = checkVerdict({ summary, ...inputs });
+      if (summary === null) return fail(`work/summary.md missing; expected ${r.expected.verdict}: ${r.expected.reasons.join('; ')}`);
+      for (const p of r.problems) fail(p);
+      if (r.ok) pass(`${r.actual}, as the findings give`);
+    });
+  }
 }
 
 // 3d. rules: a ledger row about a repo rule file (its Question starts
@@ -301,8 +339,7 @@ if (ruleRows.length) {
       kinds[k === 'unresolved' ? 'unclear' : k].push(r);
     }
     const summary = read('summary.md') ?? '';
-    const verdictLine = summary.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
-    if (/\bAPPROVE\b/.test(verdictLine) && kinds.violates.length) {
+    if (parseVerdict(summary) === 'APPROVE' && kinds.violates.length) {
       const findings = tryJSON(read('findings.json') ?? '[]');
       const all = Array.isArray(findings) ? findings : [];
       const citing = (f, r) => (f.rows || []).map(Number).includes(r.n) || [f.title, f.file_line, f.blast].some((s) => String(s ?? '').includes(r.rule));
@@ -426,8 +463,7 @@ if (priorState.mode === 'prior-only') {
     const rows = at < 0 ? [] : text.slice(at).split('\n').slice(1)
       .filter((l) => /^\s*\|/.test(l) && !/^\s*\|\s*-/.test(l))
       .map((l) => cells(l)).filter((c) => c.length >= 3 && !/^finding$/i.test(c[0].trim()));
-    const verdictLine = text.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
-    const approving = /\bAPPROVE\b/.test(verdictLine);
+    const approving = parseVerdict(text) === 'APPROVE';
     let bad = false;
     for (const b of blockers) {
       const title = String(b.title ?? '').split('\n')[0];
@@ -463,10 +499,10 @@ const probeChecks = (() => {
 if (probeChecks) {
   gate('checks', (fail, pass) => {
     const summary = read('summary.md') ?? '';
-    const verdictLine = summary.split('\n').find((l) => /\*\*Verdict\*\*/.test(l)) ?? '';
+    const verdictLine = lineOfVerdict(summary) ?? '';
     const named = probeChecks.filter((n) => verdictLine.includes(n));
-    for (const n of named) fail(`the verdict line names ${n}; checks never decide the verdict (post.mjs caps an approval over a failing check), so decide it on the code`);
-    const verdict = verdictLine.match(/\b(APPROVE|REQUEST_CHANGES|COMMENT|PRELIMINARY)\b/)?.[1];
+    for (const n of named) fail(`the verdict line names ${n}; checks never decide the verdict (post.mjs caps an approval over a failing check), so decide it on the code; list checks under **Checks**`);
+    const verdict = parseVerdict(summary);
     const post = read('post.md');
     if (post !== null && verdict && verdict !== 'APPROVE') {
       for (const n of probeChecks.filter((c) => REVIEW_GATED.test(c) && post.includes(c))) fail(`post.md cites ${n}, which waits on a review and turns green when the approval lands; it never holds an approval`);
@@ -479,7 +515,7 @@ if (probeChecks) {
 // it; reported last so the three gate lines keep their positions.
 const stateText = fs.existsSync(path.join(run, 'state.json')) ? fs.readFileSync(path.join(run, 'state.json'), 'utf8') : null;
 const stateMode = stateText === null ? undefined : tryJSON(stateText)?.mode;
-const summaryVerdict = (read('summary.md') ?? '').match(/\*\*Verdict\*\*[^A-Z]*(APPROVE|REQUEST_CHANGES|COMMENT|PRELIMINARY)\b/)?.[1];
+const summaryVerdict = parseVerdict(read('summary.md'));
 if (stateMode === 'fast' || summaryVerdict === 'PRELIMINARY') {
   console.log('fast: PRELIMINARY — not postable');
   results.push(false);

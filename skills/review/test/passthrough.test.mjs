@@ -21,12 +21,19 @@ const strip = (fixture, extra = []) => {
 };
 const pt = (dir, kind) => spawnSync('node', [cli, dir, kind], { encoding: 'utf8' });
 const checkRun = (dir) => spawnSync('node', [check, dir], { encoding: 'utf8' });
+// The fixture's summary states its own verdict; the gate computes one from the
+// generated findings, so give the summary the verdict those findings yield.
+const setVerdict = (dir, v) => {
+  const f = path.join(dir, 'work', 'summary.md');
+  fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, `**Verdict** ${v}`));
+};
 const readJSON = (dir, f) => JSON.parse(fs.readFileSync(path.join(dir, 'work', f), 'utf8'));
 
 test('light pass-through passes check.mjs, and every finding is a Question', () => {
   const dir = strip('good');
   const r = pt(dir, 'light');
   assert.equal(r.status, 0, r.stderr);
+  setVerdict(dir, 'COMMENT — three unassessed questions (light).');
   const c = checkRun(dir);
   assert.equal(c.status, 0, c.stdout);
   assert.match(c.stdout, /triage: 3 in, 3 out — ok/);
@@ -34,7 +41,7 @@ test('light pass-through passes check.mjs, and every finding is a Question', () 
   const findings = readJSON(dir, 'findings.json');
   assert.equal(findings.length, 3);
   assert.ok(findings.every((f) => f.tag === 'Question'), JSON.stringify(findings));
-  assert.deepEqual(findings[0], { tag: 'Question', title: 'parse before signature check', file_line: '?', blast: 'not assessed (light)', rows: [1], claims: ['c1', 'c2'] });
+  assert.deepEqual(findings[0], { tag: 'Question', title: 'parse before signature check', file_line: '?', blast: 'not assessed (light)', could_block: true, rows: [1], claims: ['c1', 'c2'] });
   assert.deepEqual(findings.map((f) => f.rows[0]), [1, 3, 3]);
   const triage = fs.readFileSync(path.join(dir, 'work', 'triage.md'), 'utf8');
   assert.match(triage, /^## Triage — 3 candidates in, 3 dispositions out$/m);
@@ -70,6 +77,7 @@ test('zero candidates: the empty triage and findings pass the gates', () => {
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(readJSON(dir, 'findings.json'), []);
   assert.match(fs.readFileSync(path.join(dir, 'work', 'triage.md'), 'utf8'), /0 candidates in, 0 dispositions out/);
+  setVerdict(dir, 'APPROVE — nothing survived to triage.');
   const c = checkRun(dir);
   assert.equal(c.status, 0, c.stdout);
   assert.match(c.stdout, /triage: 0 in, 0 out — ok/);
@@ -98,7 +106,7 @@ test('a light finding takes file:line from its row decision, escapes pipes, and 
     claimsText: '{"id":"r1","class":"RAN","row":1}\n{"id":"x","class":"READ","row":2}\n',
   });
   const f = JSON.parse(out['work/findings.json']);
-  assert.deepEqual(f, [{ tag: 'Question', title: 'parse | verify order', file_line: 'pkg/handler.go:88', blast: 'not assessed (light)', rows: [1], claims: ['r1'] }]);
+  assert.deepEqual(f, [{ tag: 'Question', title: 'parse | verify order', file_line: 'pkg/handler.go:88', blast: 'not assessed (light)', could_block: true, rows: [1], claims: ['r1'] }]);
   assert.match(out['work/triage.md'], /\| 1 \| parse \\\| verify order \| question \(light\) \| row 1 \|/);
   assert.equal(out['work/summary.md'], undefined);
 });

@@ -64,3 +64,44 @@ test('triage: raised_in false overrules a line-only thread match', () => {
 test('SKILL.md: a COMMENT body keeps the "mostly good, but" shape', () => {
   assert.match(skill, /"mostly good, but" shape/);
 });
+
+// ---- one rule, computed by verdict.mjs: the prompts and SKILL.md say the
+// same thing the code does.
+
+test('triage: every Question records could_block true|false in findings.json', () => {
+  const t = prompt('triage.md');
+  assert.match(t, /"could_block":true\|false/);
+  assert.match(t, /every\s+`Question`[\s\S]{0,200}could_block/i);
+});
+
+test('teach: checks go in their own **Checks** section, never on the verdict line', () => {
+  const t = prompt('teach.md');
+  assert.doesNotMatch(t, /verdict line still names it/);
+  assert.doesNotMatch(t, /List them in the\s+verdict line too/);
+  assert.match(t, /`\*\*Checks\*\*`/);
+  assert.match(t, /verdict line names no check/i);
+});
+
+test('teach: the verdict token is the first on the verdict line, and verdict.mjs computes the rule', () => {
+  const t = prompt('teach.md');
+  assert.match(t, /same line/);
+  assert.match(t, /verdict\.mjs/);
+  assert.match(t, /could_block/);
+});
+
+test('teach, triage and SKILL.md state the already-raised exception the same way verdict.mjs does', () => {
+  const all = { teach: prompt('teach.md'), triage: prompt('triage.md'), skill };
+  for (const [name, text] of Object.entries(all)) {
+    assert.doesNotMatch(text, /holds? them back from\s+the post and from the verdict/, name);
+    assert.doesNotMatch(text, /Held-back\s+findings never decide the verdict, and/, name);
+    assert.match(text, /verdict\.mjs/, `${name} names verdict.mjs`);
+    assert.match(text, /still open[\s\S]{0,200}COMMENT/, `${name} states the open-blocker cap`);
+  }
+  assert.match(all.teach, /never\s+(?:justifies\s+)?REQUEST_CHANGES/);
+});
+
+test('SKILL.md: check.mjs has a verdict gate and finish writes work/verdict.json', () => {
+  assert.match(skill, /`verdict` gate/);
+  assert.match(skill, /work\/verdict\.json/);
+  assert.match(skill, /inputs_digest/);
+});

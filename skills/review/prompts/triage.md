@@ -60,7 +60,18 @@ rows by that cell. A candidate's ledger row goes in the Evidence / reason
 cell.
 Then write `{{WORK}}/findings.json`: the confirmed set in blast-radius order,
 `[{"tag":"Blocking|Non-blocking|Question|Observation","title":"","file_line":"","blast":"","rows":[..],"claims":[..]}]`,
-plus three optional keys:
+plus one key every `Question` must carry:
+- `"could_block":true|false`: whether the Question's answer could turn it
+  into a Blocking finding for THIS PR (an answer that would mean the change
+  is wrong, unsafe, or reaches someone it must not), as opposed to one that
+  at most improves it. Write it on every Question, never on another tag. It
+  is a judgment, so say why in the triage row's Evidence / reason cell. The
+  verdict is computed from it (`scripts/verdict.mjs`): a posted Question
+  with `true` holds the verdict at COMMENT, and one that records no
+  boolean counts as `true`. On a re-review, a prior Question still open with
+  no new evidence keeps the weight it had: one the earlier review approved
+  over is `false`.
+and three optional keys:
 - `"dimension"`: the one dimension the finding belongs to, from
   `skills/pr-review/DIMENSIONS.md`: `correctness`, `security`, `performance`,
   `code quality`, `testing`, `edge cases`, `breaking changes` or
@@ -82,7 +93,11 @@ plus three optional keys:
   `confirmed` because no thread covers it gets `false` whenever such a thread
   exists.
 Keep both kinds in the confirmed set; `postable.mjs` holds them back from
-the post and from the verdict.
+the post. Neither decides the verdict (`scripts/verdict.mjs`), with one
+exception: an already-raised Blocking finding whose thread is still open is
+a blocker the PR still carries, so it holds the verdict at COMMENT (never
+REQUEST_CHANGES on its own: the ask is already in its thread). Tag it as the
+evidence says; do not lower it because someone else raised it.
 where `claims` are ids from `{{WORK}}/claims.jsonl` (readers' ids and
 refute's `refute-<n>` ids, which carry what refute ran). `claims` ids must exist
 in `work/claims.jsonl`; the gate rejects a Blocking finding that cites an id
