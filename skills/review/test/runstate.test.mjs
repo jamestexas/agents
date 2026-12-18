@@ -105,3 +105,23 @@ test('eventKey: output is keyed per phase, every other op by its name', () => {
   assert.notEqual(eventKey('output', { phase: 'settle' }), eventKey('output', { phase: 'teach' }));
   assert.equal(eventKey('finish', { verdict: 'APPROVE' }), 'finish');
 });
+
+test('PHASE_OUTPUTS is the one phase → output map, in phase order, with its row counters', async () => {
+  const { PHASE_OUTPUTS, OUTPUT_PHASES, PHASE_FILES } = await import('../scripts/runstate.mjs');
+  assert.deepEqual(Object.fromEntries(Object.entries(PHASE_OUTPUTS).map(([p, o]) => [p, o.file])), {
+    questions: 'work/ledger.md', settle: 'work/candidates.md', refute: 'work/refutations.md',
+    triage: 'work/findings.json', teach: 'work/summary.md',
+  });
+  assert.ok(Object.isFrozen(PHASE_OUTPUTS) && Object.values(PHASE_OUTPUTS).every(Object.isFrozen));
+  assert.deepEqual(OUTPUT_PHASES, ['questions', 'settle', 'refute', 'triage', 'teach']);
+  assert.deepEqual(OUTPUT_PHASES, PHASES.filter((p) => OUTPUT_PHASES.includes(p)), 'phase order');
+  assert.deepEqual(PHASE_FILES, Object.fromEntries(OUTPUT_PHASES.map((p) => [p, PHASE_OUTPUTS[p].file])));
+  const { count } = Object.fromEntries(OUTPUT_PHASES.map((p) => [p, PHASE_OUTPUTS[p]])).questions;
+  assert.equal(count('| # | Q |\n|---|---|\n| 1 | a |\n| 2 | b |\nQuestions asked: 2.'), 2);
+  assert.equal(PHASE_OUTPUTS.settle.count('- row 1: a\n\n- row 2: b\n'), 2);
+  assert.equal(PHASE_OUTPUTS.refute.count('| # | verdict |\n|---|---|\n| 1 | holds |\n| 2 | falls |\n'), 2);
+  assert.equal(PHASE_OUTPUTS.triage.count('[{"tag":"Question"}]'), 1);
+  assert.equal(PHASE_OUTPUTS.triage.count('not json'), 0);
+  assert.equal(PHASE_OUTPUTS.teach.count('**Verdict** COMMENT'), 1);
+  assert.equal(PHASE_OUTPUTS.teach.count('  \n'), 0);
+});
