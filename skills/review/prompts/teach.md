@@ -101,17 +101,24 @@ on before posting.
 
 When the verdict is APPROVE, read `{{EVIDENCE}}/pr/objections.json`: other
 people's standing objections (a latest changes-requested, at any head, or an
-unresolved thread they started). Skip the operator's own login. For every
-other login listed, `post.md` carries one line of its own, `Settles
-@<login>: <why it no longer blocks>`, citing what settled it (the fix, or the
-answer in its thread). The line is posted publicly and the `@` mentions
-them, so write it to them. If you cannot say why one is settled, leave the
-line out and the verdict is COMMENT: an open objection is a blocker the PR
-still carries, as an open Blocking thread is above, and
-`verdict.mjs` counts every objection `post.md` does not settle. `post.mjs` refuses an approval that leaves a
-login unsettled, and naming them elsewhere in the body does not count. A
-Settles line goes over a changes-requested only when the policy's
-frontmatter sets `settles_overrides_changes_requested: true`; without it an
-approval over one is refused whatever the body says, so the verdict is
-COMMENT (REQUEST_CHANGES only when a posted finding of yours is Blocking)
-and the body asks them to re-review.
+unresolved thread they started). Skip the operator's own login. Do not type
+`Settles` lines into `post.md` yourself: an objection is settled only by a
+record. For each one you can show is settled, add a record to
+`{{WORK}}/settlements.json`, a JSON list:
+`[{"login":"<login>","objection_id":"<the objection's url, as objections.json gives it>","evidence":{"kind":"thread|review|comment|commit","ref":"<the reply, review or comment url, or the commit sha>"},"why":"<why it no longer blocks, to them>"}]`.
+The evidence is what settled it: the answer in the objection's own thread,
+their later review or a comment by or to them, or the PR commit with the
+fix. Then run `node $SKILL/scripts/post.mjs <run> settles`, which checks the
+records against the evidence and prints one `Settles @<login>: ...` line per
+login, and paste those lines into `post.md` unchanged. They are posted
+publicly and the `@` mentions them, so write each `why` to them. If you
+cannot point at evidence for one, write no record and the verdict is
+COMMENT: an open objection is a blocker the PR still carries, as an open
+Blocking thread is above, and `verdict.mjs` counts every objection no valid
+record settles. `post.mjs` refuses an approval that leaves a login
+unsettled, and naming them elsewhere in the body does not count. A record
+goes over a changes-requested only when the policy's frontmatter sets
+`settles_overrides_changes_requested: true`; without it an approval over one
+is refused whatever the records say, so the verdict is COMMENT
+(REQUEST_CHANGES only when a posted finding of yours is Blocking) and the
+body asks them to re-review.

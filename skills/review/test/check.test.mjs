@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import fs from 'node:fs';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import { eventId } from '../scripts/runstate.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -21,6 +22,26 @@ const withClaim = (c1) => {
   return dir;
 };
 const runDir = (dir) => spawnSync('node', [check, dir], { encoding: 'utf8' });
+// A test that swaps findings.json in keeps the run consistent: candidates.md
+// and triage.md become one confirmed candidate per finding, so the triage
+// gate's reconciliation holds and the gate under test is the one that speaks.
+// The fixture's refutations.md is about candidates this run no longer has,
+// so it goes too.
+const alignTriage = (dir, findings) => {
+  fs.rmSync(path.join(dir, 'work', 'refutations.md'), { force: true });
+  fs.writeFileSync(path.join(dir, 'work', 'candidates.md'), findings.map((f) => `- row ${f.rows[0]}: ${f.title}\n`).join(''));
+  fs.writeFileSync(path.join(dir, 'work', 'triage.md'), [
+    `## Triage — ${findings.length} candidates in, ${findings.length} dispositions out`, '',
+    '| # | Candidate (one line) | Disposition | Evidence / reason |', '|---|---|---|---|',
+    ...findings.map((f, i) => `| ${i + 1} | ${f.title} | confirmed | row ${f.rows[0]} |`), '',
+    `**Confirmed: ${findings.length}. Dropped: 0. Already raised: 0. Already addressed: 0. Revised: 0.**`, ''].join('\n'));
+};
+// An observe.sh recording of `out` at the good fixture's head.
+const recordAt = (dir, id, out = 'ok\n') => {
+  fs.mkdirSync(path.join(dir, 'work', 'observe'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'work', 'observe', `${id}.out`), out);
+  fs.writeFileSync(path.join(dir, 'work', 'observe', `${id}.json`), JSON.stringify({ id, at: 'abc123', cwd: '.', cmd: ['go', 'test'], exit: 0, out_sha256: createHash('sha256').update(out).digest('hex') }));
+};
 
 test('a Blocking finding resting on a behavior claim that was read, not run, fails; marked unobservable it passes', () => {
   const read = runDir(withClaim({ kind: 'behavior' }));
@@ -36,8 +57,7 @@ test('a RAN claim citing an observation needs the recording behind it', () => {
   const missing = runDir(dir);
   assert.equal(missing.status, 1);
   assert.match(missing.stdout, /observe: claim c1 cites work\/observe\/miss\.json, which is not an observe\.sh recording/);
-  fs.mkdirSync(path.join(dir, 'work', 'observe'), { recursive: true });
-  fs.writeFileSync(path.join(dir, 'work', 'observe', 'miss.json'), JSON.stringify({ id: 'miss', exit: 0, cmd: ['go', 'test'] }));
+  recordAt(dir, 'miss');
   const ok = runDir(dir);
   assert.equal(ok.status, 0, ok.stdout);
   assert.match(ok.stdout, /observe: 1 recording\(s\) behind RAN claims — ok/);
@@ -143,8 +163,9 @@ test('a --fast run fails with a fourth line even though the three gates pass', (
   assert.match(r.stdout, /ledger: 3 asked, 3 decided\+unresolved — ok/);
   assert.match(r.stdout, /triage: 3 in, 3 out — ok/);
   assert.match(r.stdout, /blocking: 0 finding\(s\), evidence-backed — ok/);
+  assert.match(r.stdout, /^passthrough: fast: 3 candidate\(s\), each a Question, as passthrough\.mjs writes them — ok$/m);
   assert.match(r.stdout, /^fast: PRELIMINARY — not postable$/m);
-  assert.equal(r.stdout.trim().split('\n').length, 4, 'exactly four lines');
+  assert.deepEqual(r.stdout.trim().split('\n').map((l) => l.split(':')[0]), ['ledger', 'triage', 'blocking', 'findings', 'passthrough', 'fast'], 'every gate passes; only the fast line fails');
 });
 
 test('a PRELIMINARY summary alone, with no state.json, is enough for the fast line', () => {
@@ -192,9 +213,12 @@ test('outputs gate: printed only with events.jsonl; fails when a run phase left 
 });
 
 // A copy of fixtures/good whose triage.md table body is replaced by `rows`.
+// candidates.md is removed: these tests are about the # cell, not about
+// reconciling with the candidates (reconcile.test.mjs covers that).
 const withTriage = (rows) => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-tri-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
+  fs.rmSync(path.join(dir, 'work', 'candidates.md'));
   fs.writeFileSync(path.join(dir, 'work', 'triage.md'), [
     `## Triage — ${rows.length} candidates in, ${rows.length} dispositions out`, '',
     '| # | Candidate (one line) | Disposition | Evidence / reason |', '|---|---|---|---|',
@@ -219,10 +243,7 @@ test('a triage row whose # cell holds no number is named, not silently dropped f
 });
 
 test('a RAN claim may cite several recordings in one source, as an array or a list; each is checked', () => {
-  const rec = (dir, id) => {
-    fs.mkdirSync(path.join(dir, 'work', 'observe'), { recursive: true });
-    fs.writeFileSync(path.join(dir, 'work', 'observe', `${id}.json`), JSON.stringify({ id, exit: 0, cmd: ['true'] }));
-  };
+  const rec = (dir, id) => recordAt(dir, id);
   const arr = withClaim({ kind: 'behavior', class: 'RAN', source: ['work/observe/a.json', 'work/observe/b.json'] });
   rec(arr, 'a'); rec(arr, 'b');
   const okArr = runDir(arr);
@@ -265,7 +286,7 @@ const withRuleRow = (decision, { verdict, findings, waivers, unverified, questio
   if (verdict) s = s.replace(/\*\*Verdict\*\* — [A-Z_]+/, `**Verdict** — ${verdict}`);
   if (unverified) s = s.replace(/(\*\*Verdict\*\*[^\n]*\n)/, `$1\n**Unverified**\n- ${unverified}\n`);
   fs.writeFileSync(summary, s);
-  if (findings) fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings));
+  if (findings) { fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings)); alignTriage(dir, findings); }
   if (waivers) fs.writeFileSync(path.join(dir, 'waivers.json'), JSON.stringify(waivers));
   return dir;
 };
@@ -411,7 +432,7 @@ test('checks: no checks probe means the gate does not run', () => {
 const withVerdict = ({ findings, verdictLine, threads }) => {
   const dir = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'rv-verdict-')), 'run');
   fs.cpSync(path.join(here, 'fixtures', 'good'), dir, { recursive: true });
-  if (findings) fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings));
+  if (findings) { fs.writeFileSync(path.join(dir, 'work', 'findings.json'), JSON.stringify(findings)); alignTriage(dir, findings); }
   const s = path.join(dir, 'work', 'summary.md');
   fs.writeFileSync(s, fs.readFileSync(s, 'utf8').replace(/^\*\*Verdict\*\*.*$/m, verdictLine));
   if (threads) {

@@ -6,4 +6,4 @@
 | 2 | helper could be generic | question (fast) | row 3 |
 | 3 | naming inconsistent | question (fast) | row 3 |
 
-**Confirmed: 0. Dropped: 0. Already raised: 0. Already addressed: 0. Revised: 0.**
+**Confirmed: 3. Dropped: 0. Already raised: 0. Already addressed: 0. Revised: 0.**

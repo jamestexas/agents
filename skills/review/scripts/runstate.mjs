@@ -4,6 +4,7 @@
 // from them. Every function here is pure, so the fold can be replayed and
 // tested without a run directory.
 import { createHash } from 'node:crypto';
+import { splitCells } from './cells.mjs';
 
 export const PHASES = Object.freeze(['pending', 'evidence', 'questions', 'settle', 'refute', 'triage', 'teach', 'rendered', 'posted']);
 export const TERMINAL = Object.freeze(['abandoned', 'failed']);
@@ -48,7 +49,7 @@ const apply = {
     open(s, 'pending', at);
   },
   init(s, d, at) {
-    for (const k of ['title', 'author', 'mode', 'head', 'base', 'probes', 'viewer', 'pinned', 'live_head', 'models']) if (d[k] !== undefined) s[k] = d[k];
+    for (const k of ['title', 'author', 'mode', 'mode_reason', 'mode_auto', 'mode_flags', 'head', 'base', 'probes', 'viewer', 'pinned', 'live_head', 'models']) if (d[k] !== undefined) s[k] = d[k];
     if (d.repo !== undefined && s.repo === null) s.repo = d.repo;
     if (d.pr !== undefined && s.pr === null) s.pr = d.pr;
     if (d.review_state) s.review_state = d.review_state;
@@ -151,6 +152,70 @@ export const PHASE_OUTPUTS = Object.freeze({
   triage: Object.freeze({ file: 'work/findings.json', count: (t) => { try { const a = JSON.parse(t); return Array.isArray(a) ? a.length : 0; } catch { return 0; } } }),
   teach: Object.freeze({ file: 'work/summary.md', count: (t) => (t.trim() ? 1 : 0) }),
 });
+const REF_VERDICT = /^(stands|falls|narrows\s*\(\s*to:[^)]*\S[^)]*\))/;
+// What a refutation's Why cell may cite: a path with a directory
+// (`git/diff.patch`, `probes/core/x.out`, `svc/a.go`), a `file:line`, or a
+// diff hunk.
+const CITATION = /(?:[\w.-]+\/)+[\w.-]+|[\w-]+\.[A-Za-z0-9]{1,6}:\d+|\bhunk\s+\d+/gi;
+// Citations of this shape name a file of the run, so they can be resolved;
+// any other path is a worktree file, which the run does not hold.
+const RUN_PATH = /^(?:evidence\/|work\/|git\/|probes\/|pr\/|rules\/|prior\/)/;
+const norm = (s) => String(s ?? '').replace(/[`*_]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
+
+/** The 1-based position in `candidates` a refutation's Finding cell names, or 0. */
+function candidateOf(cell, candidates) {
+  const n = norm(cell);
+  if (!n) return 0;
+  const exact = candidates.findIndex((c) => norm(c.text) === n);
+  if (exact >= 0) return exact + 1;
+  const pos = n.match(/^#?(\d+)\.?$/);
+  if (pos && Number(pos[1]) >= 1 && Number(pos[1]) <= candidates.length) return Number(pos[1]);
+  const row = n.match(/\brow\s*(\d+)\b/);
+  if (row) { const i = candidates.findIndex((c) => c.row === Number(row[1])); if (i >= 0) return i + 1; }
+  if (n.length >= 8) { const i = candidates.findIndex((c) => { const t = norm(c.text); return t.length >= 8 && (t.includes(n) || n.includes(t)); }); if (i >= 0) return i + 1; }
+  return 0;
+}
+
+/**
+ * refutations.md, sorted into the rows triage may read and the rows it may
+ * not. A row is accepted when its verdict is `stands`, `falls` or `narrows
+ * (to: ...)`, its Finding cell names a candidate (its text, `row N`, or its
+ * position), and, for `falls`, its Why cell cites the evidence it rests on.
+ * `exists(rel)` resolves a citation of a run file (evidence or work); when
+ * given, a `falls` whose every citation is a run file that does not exist
+ * is rejected too. Pure apart from `exists`.
+ * @param {string} text refutations.md
+ * @param {{row: number, text: string}[]} candidates passthrough.mjs parseCandidates()
+ * @returns {{accepted: object[], rejected: object[]}} rows keep their source `line`
+ */
+export function reviewRefutations(text, candidates = [], { exists } = {}) {
+  const accepted = []; const rejected = [];
+  const lines = String(text ?? '').split('\n');
+  const sep = (l) => /^\|[\s:|-]+\|?\s*$/.test(l ?? '');
+  lines.forEach((line, i) => {
+    if (!line.startsWith('|') || sep(line) || sep(lines[i + 1])) return;
+    const cells = splitCells(line);
+    const finding = cells[0] ?? '';
+    const verdictCell = (cells[1] ?? '').trim();
+    const why = cells.slice(2).join(' | ');
+    const out = { line, finding: finding.trim(), verdict: verdictCell };
+    const v = norm(verdictCell).match(REF_VERDICT)?.[1];
+    if (!v) return rejected.push({ ...out, reason: `verdict "${verdictCell}" is not stands, falls or narrows (to: ...)` });
+    const candidate = candidateOf(finding, candidates);
+    if (!candidate) return rejected.push({ ...out, reason: 'names no candidate in work/candidates.md' });
+    if (v === 'falls') {
+      const cites = [...why.matchAll(CITATION)].map((m) => m[0]);
+      if (!cites.length) return rejected.push({ ...out, reason: 'falls with no citation: a refutation cites the file and line or hunk it rests on' });
+      const runFiles = cites.filter((c) => RUN_PATH.test(c)).map((c) => c.replace(/:\d+$/, ''));
+      if (exists && runFiles.length === cites.length && !runFiles.some((c) => exists(c))) {
+        return rejected.push({ ...out, reason: `falls citing ${runFiles.join(', ')}, which the run does not hold` });
+      }
+    }
+    accepted.push({ ...out, verdict: v, candidate, row: candidates[candidate - 1].row });
+  });
+  return { accepted, rejected };
+}
+
 /** The phases that leave an output, in phase order. */
 export const OUTPUT_PHASES = Object.freeze(Object.keys(PHASE_OUTPUTS));
 /** phase → file only, derived from PHASE_OUTPUTS. */

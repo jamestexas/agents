@@ -18,8 +18,8 @@
 //      nobody recorded the judgment, and approving over an unknown is the
 //      unsafe side.
 //   4. else an unsettled standing objection (objections.mjs: another
-//      person's changes-requested or open thread that post.md does not
-//      settle) -> COMMENT
+//      person's changes-requested or open thread that no valid
+//      work/settlements.json record settles) -> COMMENT
 //   5. else                                              -> APPROVE
 // Reviewer-only findings and every other held-back finding never decide it.
 // A --fast run is PRELIMINARY. A prior-only run is decided by check.mjs's
@@ -31,8 +31,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
-import { classify, openBlockers } from './postable.mjs';
-import { fromContext, settledIn, standingObjections } from './objections.mjs';
+import { classify, openBlockers, runEvidenceIndex } from './postable.mjs';
+import { fromContext, readSettlements, settledByRecords, standingObjections } from './objections.mjs';
 
 /** Every token a summary's verdict line may carry. */
 export const VERDICTS = ['APPROVE', 'REQUEST_CHANGES', 'COMMENT', 'PRELIMINARY'];
@@ -86,7 +86,7 @@ export function expectedVerdict({ classified = [], objections = [], mode } = {})
   if (questions.length) return out('COMMENT', questions.map((q) => (q.could_block
     ? `"${q.title}"${rowsText(q)} is a posted Question whose answer could block this PR (could_block: true)`
     : `"${q.title}"${rowsText(q)} is a posted Question that records no could_block, so it counts as one that could block`)));
-  if (objs.length) return out('COMMENT', objs.map((o) => `@${o.login}'s standing ${o.kind === 'changes_requested' ? 'changes-requested' : 'thread'}${o.url ? ` (${o.url})` : ''} is not settled in post.md`));
+  if (objs.length) return out('COMMENT', objs.map((o) => `@${o.login}'s standing ${o.kind === 'changes_requested' ? 'changes-requested' : 'thread'}${o.url ? ` (${o.url})` : ''} is not settled by a settlement record (work/settlements.json)`));
   return out('APPROVE', ['no posted Blocking finding, no open already-raised blocker, no posted Question that could block, and no unsettled objection']);
 }
 
@@ -169,7 +169,9 @@ export function runInputs(run, { settlesChangesRequested = false, context: ctxOv
   if (context) {
     const c = fromContext(context);
     const standing = standingObjections({ reviews: c.reviews, threads: c.threads, viewer: state.viewer ?? null, author: c.author, head: state.head ?? null });
-    objections = settledIn(readIf(path.join(run, 'work', 'post.md')) ?? '', standing, { settlesChangesRequested }).unsettled;
+    // Settled only by a valid work/settlements.json record, as post.mjs
+    // stage settles them; a Settles line typed into post.md counts for nothing.
+    objections = settledByRecords(readSettlements(run).settlements, standing, runEvidenceIndex(run), { settlesChangesRequested }).unsettled;
   }
   return { classified, objections, mode: state.mode, inputs_digest: inputsDigest({ findingsText, context }) };
 }

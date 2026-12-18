@@ -92,6 +92,13 @@ and three optional keys:
   never raised it and is never posted. A finding you dispositioned as
   `confirmed` because no thread covers it gets `false` whenever such a thread
   exists.
+- `"not_raised_in":["<thread url>", ...]` alongside `"raised_in": false`:
+  the threads on the finding's lines that raise a different point, each by
+  its first comment's url. It names the threads `false` speaks for, so when
+  the PR is read again before posting (the recheck), a thread that appeared
+  since the review on the same lines is told apart from one you already
+  weighed: `post.mjs` refuses a finding whose lines gained a thread that
+  neither `raised_in` nor `not_raised_in` names, until it is re-triaged.
 Keep both kinds in the confirmed set; `postable.mjs` holds them back from
 the post. Neither decides the verdict (`scripts/verdict.mjs`), with one
 exception: an already-raised Blocking finding whose thread is still open is

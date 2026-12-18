@@ -361,3 +361,14 @@ test('post.mjs send: a follow-up payload edited into an approval is refused befo
   assert.match(r.reasons.join('\n'), /only as a COMMENT, not APPROVE/);
   assert.equal(sent.length, 0);
 });
+
+test('check: the verdict is read by verdict.mjs\'s parser — a dash before it is fine; a full-review verdict is not a follow-up one', (t) => {
+  const dash = check(followupDir(t, { md: COMMENT_MD(OK_ROWS).replace('**Verdict** COMMENT', '**Verdict** — COMMENT'), post: POST }));
+  assert.equal(dash.verdict, 'COMMENT', dash.lines.join('\n'));
+  assert.equal(dash.ok, true, dash.lines.join('\n'));
+  const full = check(followupDir(t, { md: `**Verdict** — FULL REVIEW, not APPROVE\n\n${TABLE(OK_ROWS)}${FLAGGED}\n## Escalation\n\n"x" changed.\n` }));
+  assert.equal(full.verdict, 'FULL REVIEW');
+  const rc = check(followupDir(t, { md: COMMENT_MD(OK_ROWS).replace('**Verdict** COMMENT', '**Verdict** REQUEST_CHANGES'), post: POST }));
+  assert.equal(rc.ok, false);
+  assert.match(rc.lines.join('\n'), /REQUEST_CHANGES is not a follow-up verdict/);
+});

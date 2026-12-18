@@ -37,7 +37,7 @@ const deadInRefute = () => {
   assert.equal(st(dir, ['init', 'mode=default', 'viewer=me']).status, 0);
   put(dir, 'work/ledger.md', '| # | Q |\n|---|---|\n| 1 | a |\n| 2 | b |\n');
   for (const args of [['phase', 'questions'], ['phase', 'settle']]) assert.equal(st(dir, args).status, 0);
-  put(dir, 'work/candidates.md', 'c1\nc2\n');
+  put(dir, 'work/candidates.md', '- row 1: c1\n- row 2: c2\n');
   for (const args of [['output', 'settle'], ['phase', 'refute']]) assert.equal(st(dir, args).status, 0);
   put(dir, 'work/refutations.md', '| F | V |\n|---|---|\n| 1 | stands |\n');
   age(dir, 60 * 60_000);

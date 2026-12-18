@@ -69,6 +69,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isBotLogin } from './bots.mjs';
 import { refusals, settledIn, standingObjections } from './objections.mjs';
+import { parseVerdict, verdictLine } from './verdict.mjs';
 
 export const HANDLED = 3;
 export const STATUSES = ['settled', 'partly settled', 'unanswered'];
@@ -300,7 +301,22 @@ export function pointRows(md) {
   return rows;
 }
 
-const VERDICT_RE = /\*\*Verdict\*\*\s*:?\s*(APPROVE|COMMENT|FULL REVIEW)\b/;
+// The draft's verdict: verdict.mjs's parser (the first whole uppercase token
+// after `**Verdict**` on the verdict line), plus the one token only a
+// follow-up has, FULL REVIEW, taken when it comes first on that line. A
+// token of the full review's (REQUEST_CHANGES, PRELIMINARY) is returned as
+// read, and the verdict gate refuses it.
+const MARK = '**Verdict**';
+const FULL_REVIEW = /(?<![\w])FULL REVIEW(?![\w])/;
+export function readVerdict(md) {
+  const line = verdictLine(md);
+  if (line === null) return null;
+  const after = line.slice(line.indexOf(MARK) + MARK.length);
+  const shared = parseVerdict(md);
+  const full = after.search(FULL_REVIEW);
+  const sharedAt = shared ? after.search(new RegExp(`(?<![\\w])${shared}(?![\\w])`)) : -1;
+  return full >= 0 && (sharedAt < 0 || full < sharedAt) ? 'FULL REVIEW' : shared;
+}
 // A quote is "..." or “...”, three characters or more; a URL ends at
 // whitespace or a closing bracket, less trailing punctuation.
 const quotesIn = (s) => [...String(s ?? '').matchAll(/"([^"]{3,})"|“([^”]{3,})”/g)].map((m) => m[1] ?? m[2]);
@@ -328,7 +344,7 @@ export function check(dir) {
   const post = readText(path.join(dir, 'work', 'post.md'))?.trim() ?? '';
   if (!doc) return { ok: false, lines: ['input: fail — no evidence/followup.json; run gather first'], verdict: null, escalates: false };
   if (!md) return { ok: false, lines: ['input: fail — no work/followup.md'], verdict: null, escalates: false };
-  const verdict = md.match(VERDICT_RE)?.[1] ?? null;
+  const verdict = readVerdict(md);
   const rows = pointRows(md);
   const known = new Set(doc.points.map((p) => p.id));
   const byId = new Map();
@@ -367,6 +383,7 @@ export function check(dir) {
 
   const vp = [];
   if (!verdict) vp.push(`no \`**Verdict** ${VERDICTS.join(' | ')}\` line`);
+  else if (!VERDICTS.includes(verdict)) vp.push(`${verdict} is not a follow-up verdict; give one of ${VERDICTS.join(', ')}`);
   else {
     if (!doc.same_head && verdict !== 'FULL REVIEW') vp.push('the head moved since the review: only FULL REVIEW fits');
     if (verdict === 'FULL REVIEW' && !section(md, 'Escalation')) vp.push('FULL REVIEW without a `## Escalation` section saying why');

@@ -105,3 +105,17 @@ test('SKILL.md: check.mjs has a verdict gate and finish writes work/verdict.json
   assert.match(skill, /work\/verdict\.json/);
   assert.match(skill, /inputs_digest/);
 });
+
+test('teach: objections are settled by work/settlements.json records and post.mjs settles prints the lines', () => {
+  const t = prompt('teach.md');
+  assert.match(t, /\{\{WORK\}\}\/settlements\.json/);
+  assert.match(t, /"objection_id"/);
+  assert.match(t, /post\.mjs <run> settles/);
+  assert.doesNotMatch(t, /`post\.md` carries one line of its own, `Settles/, 'teach no longer hand-writes Settles lines');
+});
+
+test('triage: not_raised_in lists threads on the finding\'s lines that raise a different point', () => {
+  const t = prompt('triage.md');
+  assert.match(t, /"not_raised_in":\s*\[/);
+  assert.match(t, /recheck/);
+});
