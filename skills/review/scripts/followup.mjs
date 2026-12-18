@@ -391,21 +391,24 @@ export function check(dir) {
 
 /**
  * What is wrong with a settled row's evidence: it must link at least one new
- * item and nothing else, and quote at least once, every quote found in the
- * body of an item it links. A quote from some other item does not count.
+ * item from evidence/followup.json and quote at least once, every quote found
+ * in the body of a new item it links. Other links (a code line, a commit) may
+ * sit beside it, but they settle nothing: a quote from them, or from a new
+ * item the row does not link, does not count.
  */
 function settledProblems(id, evidence, itemBody) {
   const out = [];
   const urls = [...new Set(urlsIn(evidence))];
   const qs = quotesIn(evidence);
   if (!qs.length) out.push(`${id} is settled without quoting its evidence ("...")`);
-  if (!urls.length) out.push(`${id} is settled without linking the new item that settles it`);
-  const unknown = urls.filter((u) => !itemBody.has(u));
-  for (const u of unknown) out.push(`${id} links ${u}, which is not a new item in evidence/followup.json`);
   const bodies = urls.filter((u) => itemBody.has(u)).map((u) => itemBody.get(u));
-  if (urls.length && !unknown.length) {
-    for (const q of qs) if (!bodies.some((b) => b.includes(normalize(q)))) out.push(`${id} quotes "${q.trim()}", which is not in the item it links`);
+  if (!bodies.length) {
+    out.push(urls.length
+      ? `${id} links ${urls.join(', ')}, none of which is a new item in evidence/followup.json`
+      : `${id} is settled without linking the new item that settles it`);
+    return out;
   }
+  for (const q of qs) if (!bodies.some((b) => b.includes(normalize(q)))) out.push(`${id} quotes "${q.trim()}", which is not in the item it links`);
   return out;
 }
 

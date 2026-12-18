@@ -185,7 +185,11 @@ test('check: a settled point quotes words that appear in the item it links', (t)
   assert.match(invented.lines.join('\n'), /p2 quotes "the loop is capped at ten", which is not in the item it links/);
   const unknown = run('"maxRetries = 5 at config.go:12" https://x/elsewhere');
   assert.equal(unknown.ok, false);
-  assert.match(unknown.lines.join('\n'), /p2 links https:\/\/x\/elsewhere, which is not a new item in evidence\/followup\.json/);
+  assert.match(unknown.lines.join('\n'), /p2 links https:\/\/x\/elsewhere, none of which is a new item in evidence\/followup\.json/);
+  const besideCode = run('"MAXRETRIES = 5 at config.go:12" https://x/t1r https://x/blob/config.go#L12');
+  assert.equal(besideCode.ok, true, 'a code link may sit beside the new item: ' + besideCode.lines.join('\n'));
+  const quotesOnlyCode = run('"retry budget" https://x/t1r https://x/blob/config.go#L12');
+  assert.equal(quotesOnlyCode.ok, false, 'a quote must still come from the linked new item');
   const unrelated = run('"maxRetries = 5 at config.go:12" https://x/c1');
   assert.equal(unrelated.ok, false, 'a known item that does not hold the quote');
   assert.match(unrelated.lines.join('\n'), /not in the item it links/);

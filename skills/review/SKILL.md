@@ -522,19 +522,22 @@ say so and stop. When it says the head moved, the verdict is FULL REVIEW.
 | p3 — <one line> | unanswered | <resolved without a reply, or no reply> |
 
 ## Resolved by the author
-- <path:line>: resolved by <author> — <answered in thread, or with no answer>
+- t<N> <path:line>: resolved by <author> — <answered in thread, or with no answer>
 
 ## Escalation   (FULL REVIEW only)
 <why only a full review can settle it>
 ```
 
-- **settled**: a reply or review answers the point; quote its words and link
-  it. A resolved thread is not an answer: resolving says the author thinks
+- **settled**: a reply or review answers the point; link the new item (its
+  URL from the "New since your review" list) and quote words that appear in
+  it. Other links may sit beside it but settle nothing; each quote must come
+  from a new item the row links. A resolved thread is not an answer: resolving says the author thinks
   it is settled, not why.
 - **partly settled**: say what is answered and what is left.
 - **unanswered**: no reply speaks to it.
 - Every thread under `## Resolved by the author` in the input is listed
-  here too, with whether the author answered before resolving.
+  here too, by its id (`t1`, `t2`, ...) or its thread URL, with whether the
+  author answered before resolving.
 - **Escalate** (FULL REVIEW) when a reply changes what the code means ("I
   changed X", "that path is dead now", "fixed in the next commit") while
   the head is unchanged, or cites something the thread alone cannot check
@@ -557,14 +560,18 @@ node $SKILL/scripts/followup.mjs check  "$F"   # fix what it names, then run it 
 node $SKILL/scripts/followup.mjs finish "$F"   # phase rendered, with the verdict and gate lines
 ```
 
-`check` gates: a row per point with one of the three statuses (a settled row
-quotes its evidence, a partly settled one says what is left); every
-author-resolved thread named under `## Resolved by the author`; a verdict,
+`check` gates: exactly one row per point and none for any other id, each
+with one of the three statuses (a settled row links a known new item and
+quotes it, a partly settled one says what is left); every author-resolved
+thread named under `## Resolved by the author` by its id or URL, an unknown
+id failing; a verdict,
 FULL REVIEW alone when the head moved, an escalation for FULL REVIEW, and
 APPROVE only over settled points; `post.md` names every new item's author;
 an APPROVE settles each standing objection by name. As with `check.mjs`,
 fix the files, never the verdict, to pass it; after two attempts finish
-anyway, and the failing gate is recorded.
+anyway, and the failing gate is recorded. `check` also reports the current
+verdict and `escalates` (true for FULL REVIEW), which `finish` records, so
+a later stage can compare it with the recorded verdict.
 
 **Posting.** The follow-up posts through `post.mjs` like a review, with the
 operator's go: `post.mjs <dir> stage`, then `send <head>`. It is always a
