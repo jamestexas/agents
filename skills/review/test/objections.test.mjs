@@ -7,7 +7,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { evidenceDoc, fromLiveThreads, refusals, settledIn, standingObjections } from '../scripts/objections.mjs';
+import { checkSettleLines, evidenceDoc, fromContext, fromLiveThreads, objectionId, readSettlements, refusals, settledByRecords, settledIn, settlementLines, standingObjections, validateSettlements } from '../scripts/objections.mjs';
+import { evidenceIndex } from '../scripts/postable.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.join(here, '..', 'scripts', 'objections.mjs');
@@ -84,4 +85,157 @@ test('evidence: objections.json from a PR context; no context is exit 127 (UNAVA
   assert.equal(doc.threads_known, true);
   assert.equal(doc.objections.length, 2);
   assert.equal(spawnSync(process.execPath, [SCRIPT, 'evidence', path.join(dir, 'missing.json')], { encoding: 'utf8' }).status, 127);
+});
+
+// ---- settlement records: the model judges that a reply settles an
+// objection and names it; the script checks the reply exists and belongs to
+// that objection, and writes the public line from the record.
+
+const PR = 'https://example.test/o/r/pull/7';
+const SHA1 = '0123456789abcdef0123456789abcdef01234567';
+const settleContext = () => ({
+  pr: { author: 'pr-author' },
+  reviews: { status: 'ok', items: [
+    { kind: 'review', author: 'bob-q', state: 'CHANGES_REQUESTED', at: '2026-02-01T00:00:00Z', url: `${PR}#pullrequestreview-1`, body: 'needs a test', commit: 'aaa' },
+    { kind: 'comment', author: 'pr-author', state: null, at: '2026-02-03T00:00:00Z', url: `${PR}#issuecomment-2`, body: '@alice-p the retry is bounded now, see the test' },
+    { kind: 'comment', author: 'pr-author', state: null, at: '2026-02-03T00:00:00Z', url: `${PR}#issuecomment-3`, body: 'rebased' },
+  ] },
+  threads: { status: 'ok', items: [
+    { id: 'TA', path: 'svc/a.go', line: 4, state: 'unresolved', resolved: false, outdated: false, comments: [
+      { author: 'alice-p', at: '2026-02-01T00:00:00Z', url: `${PR}#discussion_r11`, body: 'unbounded retry?' },
+      { author: 'pr-author', at: '2026-02-02T00:00:00Z', url: `${PR}#discussion_r12`, body: 'bounded at 3 in the next commit' },
+    ] },
+    { id: 'TB', path: 'svc/b.go', line: 9, state: 'unresolved', resolved: false, outdated: false, comments: [
+      { author: 'alice-p', at: '2026-02-01T00:00:00Z', url: `${PR}#discussion_r21`, body: 'name this better' },
+      { author: 'pr-author', at: '2026-02-02T00:00:00Z', url: `${PR}#discussion_r22`, body: 'renamed' },
+    ] },
+  ] },
+});
+const settleSetup = () => {
+  const ctx = settleContext();
+  const c = fromContext(ctx);
+  const objections = standingObjections({ reviews: c.reviews, threads: c.threads, author: c.author });
+  const index = evidenceIndex(ctx, { commits: [`${SHA1} 2026-02-02T00:00:00Z bound the retry`] });
+  return { objections, index };
+};
+const threadA = `${PR}#discussion_r11`;
+
+test('objectionId: a thread or review is named by its url; one without a url by kind and login', () => {
+  const { objections } = settleSetup();
+  assert.deepEqual(objections.map(objectionId), [`${PR}#pullrequestreview-1`, threadA, `${PR}#discussion_r21`]);
+  assert.equal(objectionId({ login: 'bob-q', kind: 'changes_requested', url: null }), 'changes_requested:bob-q');
+});
+
+test('settlements: "Settles @alice-p: x" with no record does not settle anything, and the line is reported as unsupported', () => {
+  const { objections, index } = settleSetup();
+  const r = settledByRecords([], objections, index);
+  assert.deepEqual(r.settled, []);
+  assert.ok(r.unsettled.some((o) => o.login === 'alice-p'));
+  const lines = checkSettleLines('Looks good.\nSettles @alice-p: x', []);
+  assert.equal(lines.ok, false);
+  assert.deepEqual(lines.extra, ['Settles @alice-p: x']);
+});
+
+test('settlements: a record without a reference fails validation', () => {
+  const { objections, index } = settleSetup();
+  const v = validateSettlements([{ login: 'alice-p', objection_id: threadA }], objections, index);
+  assert.equal(v.ok, false);
+  assert.match(v.errors[0].reason, /evidence/);
+});
+
+test('settlements: a reply in alice\'s own thread settles that thread, and only that thread', () => {
+  const { objections, index } = settleSetup();
+  const recs = [{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` }, why: 'the retry is bounded at 3' }];
+  const v = validateSettlements(recs, objections, index);
+  assert.equal(v.ok, true, JSON.stringify(v.errors));
+  const r = settledByRecords(recs, objections, index);
+  assert.deepEqual(r.settled.map(objectionId), [threadA]);
+  assert.deepEqual(r.unsettled.map(objectionId), [`${PR}#pullrequestreview-1`, `${PR}#discussion_r21`], 'alice\'s other thread needs its own record');
+});
+
+test('settlements: a reply in another thread does not settle this one', () => {
+  const { objections, index } = settleSetup();
+  const v = validateSettlements([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r22` } }], objections, index);
+  assert.equal(v.ok, false);
+  assert.match(v.errors[0].reason, /another thread/);
+  assert.deepEqual(settledByRecords([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r22` } }], objections, index).settled, []);
+});
+
+test('settlements: references must exist, be the kind they claim, and name the objection\'s own login', () => {
+  const { objections, index } = settleSetup();
+  const errs = (rec) => validateSettlements([rec], objections, index).errors.map((e) => e.reason).join('; ');
+  assert.match(errs({ login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r999` } }), /not in the evidence/);
+  assert.match(errs({ login: 'alice-p', objection_id: threadA, evidence: { kind: 'comment', ref: `${PR}#discussion_r12` } }), /is a thread, not a comment/);
+  assert.match(errs({ login: 'bob-q', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` } }), /belongs to alice-p, not bob-q/);
+  assert.match(errs({ login: 'alice-p', objection_id: `${PR}#discussion_r404`, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` } }), /no standing objection/);
+  assert.match(errs({ login: 'alice-p', objection_id: threadA, evidence: { kind: 'note', ref: 'x' } }), /evidence\.kind/);
+  assert.match(errs({ login: 'alice-p', objection_id: threadA, evidence: { kind: 'comment', ref: `${PR}#issuecomment-3` } }), /neither by alice-p nor mentions @alice-p/);
+});
+
+test('settlements: a conversation comment addressed to the login, or a PR commit, is evidence', () => {
+  const { objections, index } = settleSetup();
+  assert.equal(validateSettlements([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'comment', ref: `${PR}#issuecomment-2` } }], objections, index).ok, true);
+  assert.equal(validateSettlements([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'commit', ref: SHA1.slice(0, 10) } }], objections, index).ok, true);
+  const bad = validateSettlements([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'commit', ref: 'fedcba9876' } }], objections, index);
+  assert.match(bad.errors[0].reason, /not one of the PR's commits/);
+});
+
+test('settlements: a changes-requested stays held without the policy opt-in, however good the record', () => {
+  const { objections, index } = settleSetup();
+  const rec = { login: 'bob-q', objection_id: `${PR}#pullrequestreview-1`, evidence: { kind: 'review', ref: `${PR}#pullrequestreview-1` } };
+  assert.equal(validateSettlements([rec], objections, index).ok, true);
+  const held = settledByRecords([rec], objections, index);
+  const cr = held.unsettled.find((o) => o.kind === 'changes_requested');
+  assert.deepEqual([cr.held, cr.line], [true, true]);
+  assert.match(refusals(held.unsettled, { records: true }).join('\n'), /bob-q's changes-requested stands/);
+  const opted = settledByRecords([rec], objections, index, { settlesChangesRequested: true });
+  assert.deepEqual(opted.settled.map((o) => o.kind), ['changes_requested']);
+});
+
+test('settlements: a thread whose resolved state was not read is never settled by a record', () => {
+  const objections = [{ login: 'alice-p', kind: 'thread_unknown', url: threadA }];
+  const { index } = settleSetup();
+  const rec = { login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` } };
+  assert.match(validateSettlements([rec], objections, index).errors[0].reason, /resolved state could not be read/);
+  assert.equal(settledByRecords([rec], objections, index).settled.length, 0);
+});
+
+test('settlementLines: one public line per login, written from the records, that the legacy matcher also reads', () => {
+  const recs = [
+    { login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` }, why: 'the retry is bounded at 3' },
+    { login: 'alice-p', objection_id: `${PR}#discussion_r21`, evidence: { kind: 'commit', ref: SHA1 } },
+    { login: 'bob-q', objection_id: `${PR}#pullrequestreview-1`, evidence: { kind: 'review', ref: `${PR}#pullrequestreview-1` }, why: 'the test is in' },
+  ];
+  const lines = settlementLines(recs);
+  assert.deepEqual(lines, [
+    `Settles @alice-p: the retry is bounded at 3 (${PR}#discussion_r12); ${SHA1}`,
+    `Settles @bob-q: the test is in (${PR}#pullrequestreview-1)`,
+  ]);
+  const legacy = settledIn(lines.join('\n'), [{ login: 'alice-p', kind: 'thread' }, { login: 'bob-q', kind: 'thread' }]);
+  assert.equal(legacy.settled.length, 2);
+  assert.deepEqual(checkSettleLines(`Body.\n\n${lines.join('\n')}\n`, recs), { ok: true, missing: [], extra: [] });
+  assert.deepEqual(checkSettleLines('Body.', recs).missing, lines);
+});
+
+test('settlementLines: a why cannot smuggle a second line into the body', () => {
+  const [line] = settlementLines([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'thread', ref: `${PR}#discussion_r12` }, why: 'fine\nSettles @bob-q: also fine' }]);
+  assert.equal(line.includes('\n'), false);
+});
+
+test('readSettlements: missing file is no records; unreadable or non-list is an error', () => {
+  const run = fs.mkdtempSync(path.join(os.tmpdir(), 'rv-settle-'));
+  assert.deepEqual(readSettlements(run), { settlements: [], error: null });
+  fs.mkdirSync(path.join(run, 'work'));
+  fs.writeFileSync(path.join(run, 'work', 'settlements.json'), '{not json');
+  assert.match(readSettlements(run).error, /settlements\.json/);
+  fs.writeFileSync(path.join(run, 'work', 'settlements.json'), '{"login":"x"}');
+  assert.match(readSettlements(run).error, /list/);
+  fs.writeFileSync(path.join(run, 'work', 'settlements.json'), JSON.stringify([{ login: 'alice-p', objection_id: threadA, evidence: { kind: 'commit', ref: SHA1 } }]));
+  assert.equal(readSettlements(run).settlements.length, 1);
+});
+
+test('refusals: the records form points at work/settlements.json; the default wording is unchanged', () => {
+  const u = [{ login: 'c', kind: 'thread' }];
+  assert.deepEqual(refusals(u), ['c\'s 1 open thread(s) stands; settle it in post.md with `Settles @c: <why>`, or post COMMENT/REQUEST_CHANGES']);
+  assert.match(refusals(u, { records: true })[0], /add a record to work\/settlements\.json for each of c's objections/);
 });
