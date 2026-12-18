@@ -80,6 +80,9 @@ export function findings(candidates, { ledgerText, claimsText, label }) {
     title: c.text,
     file_line: (decisions.get(c.row) ?? '').match(FILE_LINE)?.[1] ?? '?',
     blast: `not assessed (${label})`,
+    // Unassessed: nothing ruled out that it blocks, so it holds the verdict
+    // at COMMENT (verdict.mjs). Written, not left for the gate to assume.
+    could_block: true,
     rows: [c.row],
     claims: claims.get(c.row) ?? [],
   }));

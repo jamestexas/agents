@@ -620,11 +620,12 @@ dispatched), and the gates run unchanged. The format it writes:
   Revised: 0.**`).
 - `work/findings.json`: every candidate as `{"tag":"Question", "title":
   <candidate text>, "file_line": <from the row's decision, or "?">,
-  "blast": "not assessed (light)", "rows":[N], "claims":[<ids in
+  "blast": "not assessed (light)", "could_block": true, "rows":[N], "claims":[<ids in
   claims.jsonl with that row>]}`.
 
-No model is dispatched for either file. A light run can never produce a
-Blocking finding; if a candidate reads like one, rerun without `--light`.
+No model is dispatched for either file. An unassessed Question could block,
+so a light run with any candidate computes COMMENT, never APPROVE. A light
+run can never produce a Blocking finding; if a candidate reads like one, rerun without `--light`.
 
 **`--fast`** is a first look, not a review: phases 1–3 and the early signal
 run, then the orchestrator stops. `passthrough.mjs <run> fast` writes
