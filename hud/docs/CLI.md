@@ -628,9 +628,12 @@ a session a person supervises:
   the policy's `approve_gate_wait_min` (10 minutes by default) and an MCP
   client gives up on a call after about 120 seconds. The call waits a short
   settle window (20 seconds): a send that ends inside it answers with its
-  outcome, as before. Otherwise the answer is `posting; waiting on <checks>`
-  when the staged event is an APPROVE the policy gates, or `posting; still
-  running`, and the job finishes the post and its close-out on its own. A
+  outcome, as before. Otherwise the answer is `posting; waiting on the
+  approval gate (required checks and <policy checks>)` when the staged event
+  is an APPROVE the policy gates (the policy's `approve_gate_check` and
+  `approve_gate_block_checks` names; the PR's required checks, bar
+  review-gated ones, are resolved only by `post.mjs`, so they are named as a
+  class, not listed), or `posting; still running`, and the job finishes the post and its close-out on its own. A
   second `review_post` while the job runs reports that job and starts no
   other. The job is recorded in the run's `work/post.job.json` (pid, start
   time, and the paths of its stdout log and stderr), and its outcome in

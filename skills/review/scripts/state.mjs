@@ -24,6 +24,10 @@
 //          the evidence, or exit 1; with no mode= it is that one (or an open
 //          run's non-default `init --pending` mode, checked the same way).
 //          state.json records mode_reason, mode_auto and mode_flags.
+//          fresh=<reason> marks a /review --fresh (or --deep) run at a head an
+//          ended run already covered: state.json gets fresh: true and
+//          fresh_reason, the `no reuse:` line prior-context.mjs reuse printed.
+//          (Not init --pending's --fresh, which is about a stale open run.)
 //          prior-only is held to prior-context.mjs's plan by check.mjs.
 //          evidence/target.json + evidence/manifest.json (+ core/pr-shas.out,
 //          pr/context.json for title and author) -> a fresh state.json.
@@ -391,7 +395,8 @@ const ops = {
       append('init-pending', data);
       return;
     }
-    const { mode, viewer: viewerArg, flags: flagsArg } = kv(['mode', 'viewer', 'flags']);
+    const { mode, viewer: viewerArg, flags: flagsArg, fresh } = kv(['mode', 'viewer', 'flags', 'fresh']);
+    if (fresh !== undefined && !fresh.trim()) { console.error('state.mjs init: fresh= needs a reason (the `no reuse:` line prior-context.mjs reuse printed)'); process.exit(2); }
     let models;
     try { models = resolveAll(); } catch (err) { console.error(`state.mjs init: ${err.message}`); process.exit(2); }
     const target = jsonIf(ev('target.json'));
@@ -416,6 +421,7 @@ const ops = {
       probes: { total: probes.length, ran: count('RAN'), failed: count('FAILED'), unavailable: count('UNAVAILABLE') },
       viewer, evidence_started: starts[0] ?? null, models,
       ...(target.pinned ? { pinned: target.pinned, live_head: target.live_head ?? null } : {}),
+      ...(fresh !== undefined ? { fresh: true, fresh_reason: fresh.trim() } : {}),
       ...(context ? { review_state: reviewState(context, viewer, target.head ?? null) } : {}),
     };
     if (replayed('init', data)) return;

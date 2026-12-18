@@ -18,7 +18,8 @@
 //       may wait up to the policy's approve_gate_wait_min, past an MCP
 //       client's ~120s timeout. The call waits a short settle window; a send
 //       that ends inside it answers with its outcome, otherwise the answer is
-//       `posting; waiting on <checks>` (or `posting; still running`) and
+//       `posting; waiting on the approval gate (required checks and
+//       <policy checks>)` (or `posting; still running`) and
 //       review_post_status has the outcome. A second review_post while a job
 //       runs reports that job and starts nothing.
 //   review_post_status { pr: "owner/repo#N" }
@@ -179,7 +180,7 @@ export const TOOLS = [
   },
   {
     name: 'review_post',
-    description: 'Post the review that review_preview staged for this pull request, only if the PR is still open at the given head. Pass the full head sha shown by review_preview. The send runs as a background job: a quick one answers with its outcome; one held in the approval gate answers "posting; waiting on <checks>", and review_post_status reports the outcome. Calling again while it runs reports the running job.',
+    description: 'Post the review that review_preview staged for this pull request, only if the PR is still open at the given head. Pass the full head sha shown by review_preview. The send runs as a background job: a quick one answers with its outcome; one held in the approval gate answers "posting; waiting on the approval gate (required checks and <policy checks>)", and review_post_status reports the outcome. Calling again while it runs reports the running job.',
     inputSchema: { type: 'object', properties: { pr: { type: 'string' }, head: { type: 'string', description: 'full 40-character head sha' } }, required: ['pr', 'head'] },
   },
   {

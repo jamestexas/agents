@@ -62,7 +62,9 @@ export function tail(file, n = 20) {
  * The approval gate's names and wait from the policy frontmatter
  * (<root>/review-policy.md): approve_gate_check and approve_gate_block_checks,
  * a bare name or a [list], quoted or not. Read for the "waiting on" reply only;
- * post.mjs reads the policy itself for every decision.
+ * post.mjs reads the policy itself for every decision. These are not all the
+ * gate waits on: it also waits on the PR's required checks (bar review-gated
+ * ones), so the reply names them as a class beside these.
  */
 export function gateChecks(root) {
   let text = '';
@@ -134,7 +136,9 @@ export function statusText(st, { ref, root, files }) {
     const { checks, waitMin } = gateChecks(root);
     const head = `pid ${job.pid ?? 'starting'}, started ${job.started}`;
     const first = payload?.event === 'APPROVE' && checks.length
-      ? `posting; waiting on ${checks.join(', ')} (${head}; the approval gate waits up to ${waitMin} min, then posts a COMMENT if they have not cleared)`
+      // The policy's names are not the whole gate: it also waits on the PR's
+      // required checks (bar review-gated ones), which only post.mjs resolves.
+      ? `posting; waiting on the approval gate (required checks and ${checks.join(', ')}) (${head}; the gate waits up to ${waitMin} min, then posts a COMMENT if they have not cleared)`
       : `posting; still running (${head})`;
     return { text: `${first}\nreview_post_status ${ref} reports the outcome. Log: ${job.log}, stderr: ${job.stderr}`, isError: false };
   }

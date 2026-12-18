@@ -624,8 +624,12 @@ turns that into light work:
 - **Escalation.** A draft whose verdict is FULL REVIEW (its done mark says
   `escalates: true`, or `verdict: "FULL REVIEW"`) is never posted, so it is
   not held as one. The next pass runs a full review of the head instead, in
-  the mode `--engage` (it fills `{mode}` and `HUD_REVIEW_MODE`, so
-  `/review {url} {mode}` reads `/review <url> --engage`), at the follow-up's
+  the mode `--engage --fresh` (it fills `{mode}` and `HUD_REVIEW_MODE`, so
+  `/review {url} {mode}` reads `/review <url> --engage --fresh`). `--fresh`
+  is what makes it run: the head is one `/review` already covered, and
+  `/review` hands that run back instead of reviewing the same head again
+  unless told to (`prior-context.mjs reuse`); with `--engage` alone the act
+  returns in seconds, writes no new mark and fails. It runs at the follow-up's
   generation, ranked in the lanes a review matches rather than the
   follow-ups lane (so its budget is a review's, not a follow-up's), and
   within `caps.per_day`, `caps.concurrent`, `caps.per_item_per_day`,
@@ -641,7 +645,7 @@ turns that into light work:
 - **A request at a head you reviewed.** With nothing to follow up, a hand
   request (`hud loop request`, `review_request`; not a Slack ask, which
   slack-watch queues for every mention) goes past `you reviewed this head`
-  as a full review in the same mode, at the generation
+  as a full review in the same mode (`--engage --fresh`), at the generation
   `<head>:again:<HUD_LOOP_REQUEST_AT>`: one request, one full review, by the
   same rules (fresh mark, caps, spend). Its other holds still apply.
 
