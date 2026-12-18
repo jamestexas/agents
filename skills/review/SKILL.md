@@ -1077,6 +1077,24 @@ long. An open run with no event and no heartbeat for `REVIEW_STALE_MINUTES`
 can be (below), otherwise abandoned with reason `stale: no activity for Nm`,
 and the new run takes the directory. A younger open run is still refused.
 
+### After pulling a new version
+
+A run rendered under an older `check.mjs` can fail a gate added since, and
+nothing says so until someone previews it. After pulling a new version of
+the skill, re-check every rendered-but-not-posted run:
+
+```bash
+node $SKILL/scripts/recheck-rendered.mjs [--root <runs dir>]   # default: $HUD_ROOT/projects and /tmp/review
+```
+
+It re-runs `check.mjs` on each run whose phase is `rendered` (posted, open,
+`--fast` and pinned runs are skipped), writes `check_stale: {at, lines}` (the
+failing gate lines) into a failing run's `state.json`, removes it from a run
+that now passes, and prints the stale runs. It is data only: it blocks
+nothing. The mark sits outside `events.jsonl`, so the next `state.mjs` op on
+that run drops it; fix the run and `finish` it again, which re-runs
+`check.mjs`.
+
 ### Resume
 
 A stale run of the same PR, in the same mode, whose evidence finished, whose
@@ -1183,6 +1201,16 @@ writes `work/freshness.json`:
   the same file for its `--ci` hold, so edit the file, not a script. Do not lower the verdict for a check
   yourself: `check.mjs`'s `checks` gate fails a verdict line that names any
   check, and a body that does not approve but cites a review-gated check. A
+  check is named only by its exact name from the run's checks probe
+  (`core/pr-checks` or `core/pr-checks-rest`): in backticks; bare, as a whole
+  bounded name, when the name cannot be an ordinary word (it has a space,
+  digit or punctuation, like `codeowners-gate`); a one-word name only in
+  backticks or as "`<name>` check". The `REVIEW_GATED` pattern picks which
+  real checks are review-gated and never searches prose, so "no one has
+  approved yet" cites nothing even when a check is named `approved`. The
+  verdict parser reads the **Verdict** line only; a verdict word on the line
+  below it is not seen, and the `verdict` gate says to put the verdict word
+  on the **Verdict** line itself. A
   policy with
   `failed_checks: cap_if_automerge` caps only while auto-merge is on (or its
   state is unknown); with it off, `post.mjs` keeps the approval and names the

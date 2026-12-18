@@ -94,6 +94,7 @@ import { REVIEW_GATED as DEFAULT_REVIEW_GATED } from './freshness.mjs';
 import { checkVerdict, parseVerdict, runInputs, verdictLine as lineOfVerdict } from './verdict.mjs';
 import { parsePolicy } from './post.mjs';
 
+const VERDICT_WORD = /(?<!\w)(APPROVE|REQUEST_CHANGES|COMMENT)(?!\w)/;
 const REVIEW_GATED = process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : DEFAULT_REVIEW_GATED;
 
 // The posting policy post.mjs reads; only its
@@ -445,7 +446,13 @@ if (classified?.some((f) => f.disposition !== 'post')) {
       if (!inputs.classified) return fail('work/findings.json missing or not a JSON array; the verdict cannot be computed');
       const r = checkVerdict({ summary, ...inputs });
       if (summary === null) return fail(`work/summary.md missing; expected ${r.expected.verdict}: ${r.expected.reasons.join('; ')}`);
-      for (const p of r.problems) fail(p);
+      // The parser reads the **Verdict** line only, and stays strict; a
+      // verdict word on the next non-blank line is the usual slip, so say so.
+      const lines = summary.split('\n');
+      const at = lines.findIndex((l) => l.includes('**Verdict**'));
+      const next = at === -1 ? '' : (lines.slice(at + 1).find((l) => l.trim()) ?? '');
+      const slipped = r.actual === null && VERDICT_WORD.test(next);
+      for (const p of r.problems) fail(slipped && /states no verdict/.test(p) ? `${p}; put the verdict word on the **Verdict** line itself` : p);
       if (r.ok) pass(`${r.actual}, as the findings give`);
     });
   }
@@ -764,16 +771,31 @@ const probeChecks = (() => {
   }
   return null;
 })();
+// Whether `text` cites the check `name`. Only the exact names the probe read
+// count, never the REVIEW_GATED pattern's words: the pattern decides which of
+// those real checks are review-gated, it does not search prose. A name counts
+// in backticks; bare, as a whole bounded name, only when it cannot be an
+// ordinary word (it has a space, digit or punctuation, like `codeowners-gate`
+// or `unit tests`); a one-word name like `approved` bare only as "approved
+// check". So "no person has approved since" cites nothing.
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const citesCheck = (text, name) => {
+  if (text.includes(`\`${name}\``)) return true;
+  const n = escapeRe(name);
+  const bounded = (re) => new RegExp(`(?<![\\w/-])${re}(?![\\w/-])`).test(text);
+  if (/[^A-Za-z]/.test(name)) return bounded(n);
+  return bounded(`${n} checks?`);
+};
 if (probeChecks) {
   gate('checks', (fail, pass) => {
     const summary = read('summary.md') ?? '';
     const verdictLine = lineOfVerdict(summary) ?? '';
-    const named = probeChecks.filter((n) => verdictLine.includes(n));
+    const named = probeChecks.filter((n) => citesCheck(verdictLine, n));
     for (const n of named) fail(`the verdict line names ${n}; checks never decide the verdict (post.mjs caps an approval over a failing check), so decide it on the code; list checks under **Checks**`);
     const verdict = parseVerdict(summary);
     const post = read('post.md');
     if (post !== null && verdict && verdict !== 'APPROVE') {
-      for (const n of probeChecks.filter((c) => REVIEW_GATED.test(c) && post.includes(c))) fail(`post.md cites ${n}, which waits on a review and turns green when the approval lands; it never holds an approval`);
+      for (const n of probeChecks.filter((c) => REVIEW_GATED.test(c) && citesCheck(post, c))) fail(`post.md cites ${n}, which waits on a review and turns green when the approval lands; it never holds an approval`);
     }
     pass(`${probeChecks.length} check(s) read, none deciding the verdict`);
   });
