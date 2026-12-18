@@ -37,12 +37,41 @@
 // it the approval is refused; the ways on are a COMMENT or REQUEST_CHANGES,
 // asking them to re-review or dismiss their review, or the policy key.
 //
+// Settlement records (work/settlements.json): the evidence-backed path.
+// A Settles line is free text, and any text after the colon passes
+// settledIn. The records path takes the judgment ("this reply settles
+// that objection") from the model and checks the reference:
+//
+//   [{ "login": "octo-reviewer",
+//      "objection_id": "<objectionId(o): the thread's or review's url>",
+//      "evidence": { "kind": "thread|review|comment|commit", "ref": "<url or sha>" },
+//      "why": "optional: the one-line reason shown publicly" }]
+//
+// validateSettlements checks each reference exists in the evidence index
+// (postable.mjs evidenceIndex: context.json, objections.json, the PR's
+// commits) and belongs to that objection: a thread reply must be in the
+// objection's own thread (for a changes-requested, a thread that login
+// started), a review must be that login's, a conversation comment must be
+// by that login or mention them, a commit must be one of the PR's commits.
+// settledByRecords is settledIn over records: each objection needs its own
+// valid record, not one line per login. settlementLines writes the public
+// `Settles @login: ...` lines from the records, so the body says exactly
+// what the records hold, and checkSettleLines compares a body against them.
+//
+// post.mjs should switch from settledIn(body, ...) to settledByRecords
+// (readSettlements(run), objections, index, opts) plus checkSettleLines(body,
+// settlements), and pass { records: true } to refusals. settledIn stays for
+// existing callers (post.mjs, followup.mjs) until then.
+//
 //   objections.mjs evidence <context.json>   print the objections.json
 //                                            evidence/pr/ keeps (exit 127
 //                                            when there is no PR context)
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import path from 'node:path';
 import { isBotLogin } from './bots.mjs';
+import { mentions } from './logins.mjs';
+import { normalizeUrl } from './postable.mjs';
 
 const POSITION = new Set(['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED']);
 
@@ -107,8 +136,12 @@ export function settleLines(body, logins) {
   return lines.filter((l) => logins.some((who) => settleLine(who).test(l)));
 }
 
-/** One refusal per login with an unsettled objection. */
-export function refusals(unsettled) {
+/**
+ * One refusal per login with an unsettled objection. `records: true` words
+ * the fix for the settlement-records path (work/settlements.json) instead of
+ * a Settles line in post.md.
+ */
+export function refusals(unsettled, { records = false } = {}) {
   const by = new Map();
   for (const o of unsettled) {
     const k = o.login;
@@ -133,8 +166,162 @@ export function refusals(unsettled) {
     const what = [e.cr ? 'changes-requested' : null, e.threads ? `${e.threads} open thread(s)` : null].filter(Boolean).join(' and ');
     const verb = !e.cr && e.threads === 1 ? 'stands' : e.cr && !e.threads ? 'stands' : 'stand';
     const held = e.held ? `; a Settles line alone does not go over a changes-requested: ${ways}` : '';
-    return [`${who}'s ${what} ${verb}; settle it in post.md with \`Settles @${who}: <why>\`, or post COMMENT/REQUEST_CHANGES${held}${older}`, ...unknown];
+    const how = records ? `add a record to work/settlements.json for each of ${who}'s objections, naming the reply, review, comment or commit that settles it` : `settle it in post.md with \`Settles @${who}: <why>\``;
+    return [`${who}'s ${what} ${verb}; ${how}, or post COMMENT/REQUEST_CHANGES${held}${older}`, ...unknown];
   });
+}
+
+// ---- settlement records
+
+const EVIDENCE_KINDS = new Set(['thread', 'review', 'comment', 'commit']);
+const sameLogin = (a, b) => Boolean(a && b && String(a).toLowerCase() === String(b).toLowerCase());
+const oneLine = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
+
+/**
+ * An objection's identity, as a settlement record names it: the thread's or
+ * review's url, else `<kind>:<login>` (a review read without a url; one
+ * changes-requested per login stands, so that is unique), with path and
+ * line for a thread.
+ */
+export function objectionId(o) {
+  if (o?.url) return o.url;
+  return o?.kind === 'changes_requested' ? `changes_requested:${o.login}` : `${o?.kind}:${o?.login}:${o?.path ?? ''}:${o?.line ?? ''}`;
+}
+
+const sameId = (a, b) => normalizeUrl(a) === normalizeUrl(b);
+
+/** Why this evidence item does not belong to this objection, or null when it does. */
+function notBelonging(hit, o) {
+  const who = o.login;
+  if (hit.kind === 'thread') {
+    if (o.kind === 'thread') return hit.thread?.url && o.url && sameId(hit.thread.url, o.url) ? null : `the reply is in another thread (${hit.thread?.url ?? 'unknown'}), not the objection's own (${o.url ?? 'no url'})`;
+    return sameLogin(hit.thread?.starter, who) ? null : `the thread was started by ${hit.thread?.starter ?? 'someone unknown'}, not ${who}`;
+  }
+  if (hit.kind === 'review') return sameLogin(hit.login, who) ? null : `the review is ${hit.login ?? 'someone unknown'}'s, not ${who}'s`;
+  if (hit.kind === 'comment') return sameLogin(hit.login, who) || mentions(hit.body, who) ? null : `the comment is neither by ${who} nor mentions @${who}`;
+  return `unknown evidence kind ${hit.kind}`;
+}
+
+/**
+ * Checks settlement records against the standing objections and the
+ * evidence index.
+ * @param {object[]} settlements work/settlements.json
+ * @param {object[]} objections standingObjections(...)
+ * @param {ReturnType<import('./postable.mjs').evidenceIndex>} index
+ * @returns {{ok: boolean, records: object[], errors: {index: number, login: string|null, objection_id: string|null, reason: string}[]}}
+ *   records: the valid ones, each with `objection` (the matched objection)
+ *   and `resolved` (the evidence item, or `{kind: 'commit', sha}`).
+ */
+export function validateSettlements(settlements, objections = [], index) {
+  const errors = []; const records = [];
+  if (!Array.isArray(settlements)) return { ok: false, records, errors: [{ index: -1, login: null, objection_id: null, reason: 'settlements must be a list of records' }] };
+  settlements.forEach((rec, i) => {
+    const login = typeof rec?.login === 'string' && rec.login.trim() ? rec.login.trim().replace(/^@/, '') : null;
+    const id = typeof rec?.objection_id === 'string' && rec.objection_id.trim() ? rec.objection_id.trim() : null;
+    const fail = (reason) => errors.push({ index: i, login, objection_id: id, reason });
+    if (!login) return fail('no login');
+    if (!id) return fail('no objection_id');
+    const ev = rec.evidence;
+    if (!ev || typeof ev !== 'object') return fail('no evidence: a settlement must name the reply, review, comment or commit that settles it');
+    if (!EVIDENCE_KINDS.has(ev.kind)) return fail(`evidence.kind must be one of ${[...EVIDENCE_KINDS].join(', ')}, not ${JSON.stringify(ev.kind ?? null)}`);
+    if (typeof ev.ref !== 'string' || !ev.ref.trim()) return fail('no evidence.ref');
+    const o = objections.find((x) => sameId(objectionId(x), id));
+    if (!o) return fail(`no standing objection ${id}`);
+    if (!sameLogin(o.login, login)) return fail(`objection ${id} belongs to ${o.login}, not ${login}`);
+    if (o.kind === 'thread_unknown') return fail(`objection ${id} is a thread whose resolved state could not be read; no record settles it`);
+    if (ev.kind === 'commit') {
+      const sha = index?.commit(ev.ref);
+      if (!sha) return fail(`${ev.ref} is not one of the PR's commits`);
+      records.push({ ...rec, login, objection_id: id, objection: o, resolved: { kind: 'commit', sha } });
+      return undefined;
+    }
+    const hit = index?.resolve(ev.ref) ?? null;
+    if (!hit) return fail(`${ev.ref} is not in the evidence (no such thread comment, review or conversation comment)`);
+    if (hit.kind !== ev.kind) return fail(`${ev.ref} is a ${hit.kind}, not a ${ev.kind}`);
+    const why = notBelonging(hit, o);
+    if (why) return fail(`${ev.ref} does not belong to objection ${id}: ${why}`);
+    records.push({ ...rec, login, objection_id: id, objection: o, resolved: hit });
+    return undefined;
+  });
+  return { ok: errors.length === 0, records, errors };
+}
+
+/**
+ * settledIn over settlement records: an objection is settled only by a
+ * valid record naming it. A thread_unknown is never settled; a
+ * changes_requested only when settlesChangesRequested, and otherwise stays
+ * unsettled with `held: true` and `line: true` when a valid record names it
+ * (so refusals() says the policy, not the record, stands in the way).
+ * @returns {{settled: object[], unsettled: object[], errors: object[]}} errors as validateSettlements gives them
+ */
+export function settledByRecords(settlements, objections = [], index, { settlesChangesRequested = false } = {}) {
+  const v = validateSettlements(settlements, objections, index);
+  const named = (o) => v.records.some((r) => r.objection === o);
+  const settled = []; const unsettled = [];
+  for (const o of objections) {
+    if (o.kind === 'changes_requested' && !settlesChangesRequested) { unsettled.push({ ...o, held: true, line: named(o) }); continue; }
+    (o.kind !== 'thread_unknown' && named(o) ? settled : unsettled).push(o);
+  }
+  return { settled, unsettled, errors: v.errors };
+}
+
+const evidenceText = (rec) => oneLine(rec?.evidence?.ref);
+
+/**
+ * The public settle lines, one per login in order of first appearance:
+ * `Settles @login: <why> (<ref>); <ref>` — each record's why (when given)
+ * and its reference. Validate the records first; this only writes them.
+ * @param {object[]} settlements
+ * @returns {string[]}
+ */
+export function settlementLines(settlements = []) {
+  const by = new Map();
+  for (const rec of Array.isArray(settlements) ? settlements : []) {
+    const login = oneLine(rec?.login).replace(/^@/, '');
+    const ref = evidenceText(rec);
+    if (!login || !ref) continue;
+    const k = login.toLowerCase();
+    const e = by.get(k) ?? { login, parts: [] };
+    const why = oneLine(rec.why);
+    e.parts.push(why ? `${why} (${ref})` : ref);
+    by.set(k, e);
+  }
+  return [...by.values()].map((e) => `Settles @${e.login}: ${e.parts.join('; ')}`);
+}
+
+const ANY_SETTLE = /^\s*[-*]?\s*Settles\s+@[\w[\]-]+\s*:/i;
+const bare = (l) => l.trim().replace(/^[-*]\s*/, '').trim();
+
+/**
+ * Whether the body's settle lines are exactly the ones the records write:
+ * `missing` are generated lines the body lacks, `extra` are Settles lines in
+ * the body no record supports (trimmed, as written).
+ */
+export function checkSettleLines(body, settlements = []) {
+  const expected = settlementLines(settlements);
+  const have = String(body ?? '').split('\n').filter((l) => ANY_SETTLE.test(l)).map((l) => l.trim());
+  const haveBare = new Set(have.map(bare));
+  const want = new Set(expected);
+  const missing = expected.filter((l) => !haveBare.has(l));
+  const extra = have.filter((l) => !want.has(bare(l)));
+  return { ok: missing.length === 0 && extra.length === 0, missing, extra };
+}
+
+/**
+ * work/settlements.json for a run: `{settlements, error}`. No file is no
+ * records (an empty list), not an error.
+ */
+export function readSettlements(run) {
+  const file = path.join(run, 'work', 'settlements.json');
+  let text;
+  try { text = fs.readFileSync(file, 'utf8'); } catch (e) {
+    if (e.code === 'ENOENT') return { settlements: [], error: null };
+    return { settlements: [], error: `work/settlements.json: ${e.message}` };
+  }
+  let doc;
+  try { doc = JSON.parse(text); } catch (e) { return { settlements: [], error: `work/settlements.json is not JSON: ${e.message}` }; }
+  if (!Array.isArray(doc)) return { settlements: [], error: 'work/settlements.json must be a list of settlement records' };
+  return { settlements: doc, error: null };
 }
 
 /**
