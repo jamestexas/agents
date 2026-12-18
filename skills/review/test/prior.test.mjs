@@ -20,17 +20,27 @@ const prFolder = () => {
 
 // Pack an ended run the way state.mjs does: work/ inside a runs/<stamp>.tar.gz,
 // one history line naming it.
-const archive = (raw, { findings, post, head = 'abc1234', posted = null }) => {
+// `context` is the run's evidence/pr/context.json, which the posted
+// classification is computed against; `state` its state.json.
+const archive = (raw, { findings, post, head = 'abc1234', posted = null, context = { threads: { items: [] }, reviews: { items: [] } }, state, postedKey = true }) => {
   const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-'));
   fs.mkdirSync(path.join(stage, 'work'));
   fs.writeFileSync(path.join(stage, 'work', 'findings.json'), JSON.stringify(findings));
   fs.writeFileSync(path.join(stage, 'work', 'summary.md'), '**Verdict** APPROVE\n');
   if (post) fs.writeFileSync(path.join(stage, 'work', 'post.md'), post);
+  const members = ['work'];
+  if (context) {
+    fs.mkdirSync(path.join(stage, 'evidence', 'pr'), { recursive: true });
+    fs.writeFileSync(path.join(stage, 'evidence', 'pr', 'context.json'), JSON.stringify(context));
+    members.push('evidence');
+  }
+  if (state) { fs.writeFileSync(path.join(stage, 'state.json'), JSON.stringify(state)); members.push('state.json'); }
   fs.mkdirSync(path.join(raw, 'runs'), { recursive: true });
   const name = 'runs/2026-11-24T00-00-00-000Z.tar.gz';
-  const r = spawnSync('tar', ['-czf', path.join(raw, name), '-C', stage, 'work']);
+  const r = spawnSync('tar', ['-czf', path.join(raw, name), '-C', stage, ...members]);
   assert.equal(r.status, 0);
-  fs.appendFileSync(path.join(raw, 'runs', 'history.jsonl'), `${JSON.stringify({ archive: name, mode: 'deep', verdict: 'APPROVE', head, posted })}\n`);
+  const line = { archive: name, mode: 'deep', verdict: 'APPROVE', head, ...(postedKey ? { posted } : {}) };
+  fs.appendFileSync(path.join(raw, 'runs', 'history.jsonl'), `${JSON.stringify(line)}\n`);
 };
 
 test('head: empty with no history, the last line\'s head otherwise', () => {
@@ -66,6 +76,63 @@ test('write: an unposted run marks its findings not posted and writes no post.md
   archive(raw, { findings: [{ tag: 'Non-blocking', title: 't', file_line: 'x.go:1' }] });
   assert.match(run(raw, 'write').stdout, /\(not posted\)\n$/);
   assert.equal(fs.existsSync(path.join(raw, 'evidence', 'prior', 'post.md')), false);
+});
+
+test('write: an unposted rendered run with post.md yields no posted findings', () => {
+  // post.md is rendered before anything is sent: its presence in the archive
+  // proves nothing about what the author saw.
+  const { raw } = prFolder();
+  archive(raw, {
+    findings: [{ tag: 'Blocking', title: 'drops the error', file_line: 'x.go:4' }],
+    post: '🤖 never sent\n',
+    state: { phase: 'rendered', posted: null },
+  });
+  const r = run(raw, 'write');
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(r.stdout, /\(posted\)/);
+  assert.match(r.stdout, /drops the error \(not posted\)\n$/);
+  assert.equal(fs.existsSync(path.join(raw, 'evidence', 'prior', 'post.md')), false, 'an unsent post.md is not what the author was answering');
+});
+
+test('write: a published run marks only its public findings posted', () => {
+  const { raw } = prFolder();
+  archive(raw, {
+    findings: [
+      { tag: 'Blocking', title: 'public one', file_line: 'a.go:3' },
+      { tag: 'Non-blocking', title: 'merge order', file_line: 'b.go:1', audience: 'reviewer' },
+      { tag: 'Non-blocking', title: 'someone else raised it', file_line: 'c.go:7' },
+    ],
+    post: '🤖 body\n',
+    posted: { url: 'https://example/pull/1#pullrequestreview-5', state: 'COMMENTED' },
+    context: { pr: { author: 'dev' }, threads: { items: [{ path: 'c.go', line: 7, state: 'unresolved', comments: [{ url: 'https://example/t1', author: 'peer', body: 'hm' }] }] }, reviews: { items: [] } },
+  });
+  const r = run(raw, 'write');
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.split('\n').filter((l) => l.startsWith('- prior finding')).join('\n'),
+    '- prior finding [Blocking] a.go:3 — public one (posted)\n'
+    + '- prior finding [Non-blocking] b.go:1 — merge order (not posted)\n'
+    + '- prior finding [Non-blocking] c.go:7 — someone else raised it (not posted)');
+  const meta = JSON.parse(fs.readFileSync(path.join(raw, 'evidence', 'prior', 'meta.json'), 'utf8'));
+  assert.deepEqual(meta.publication.findings.map((f) => f.status), ['posted', 'not posted', 'not posted']);
+});
+
+test('write: a posted record with no classification in the archive is unknown, never posted', () => {
+  const { raw } = prFolder();
+  archive(raw, {
+    findings: [{ tag: 'Blocking', title: 'b', file_line: 'a.go:1' }, { tag: 'Question', title: 'q', file_line: 'a.go:2', audience: 'reviewer' }],
+    post: '🤖 body\n',
+    posted: { url: 'https://example/pull/1#pullrequestreview-5', state: 'COMMENTED' },
+    context: null,
+  });
+  const out = run(raw, 'write').stdout;
+  assert.match(out, /a\.go:1 — b \(publication unknown\)/);
+  assert.match(out, /a\.go:2 — q \(not posted\)/, 'a reviewer-only finding is never public, context or not');
+});
+
+test('write: a history line from before posts were recorded is unknown', () => {
+  const { raw } = prFolder();
+  archive(raw, { findings: [{ tag: 'Blocking', title: 'b', file_line: 'a.go:1' }], post: 'x', postedKey: false });
+  assert.match(run(raw, 'write').stdout, /\(publication unknown\)\n$/);
 });
 
 test('write: legacy artifacts become rows; review.md counts as legacy only before any history', () => {
@@ -148,7 +215,7 @@ const blocking = { tag: 'Blocking', title: 'leaks the count', file_line: 'a.go:1
 const POSTED = { url: 'https://example/pull/1#pullrequestreview-9', state: 'CHANGES_REQUESTED' };
 // A re-review's run dir once evidence has run: the last run archived, its
 // posted review on GitHub at the old head, someone else's approval at the new.
-const planFixture = ({ findings = [blocking], posted = POSTED, reviews, since = '## commits since the last review (old..new)\nabc fix\n', sinceStatus = 'RAN' } = {}) => {
+const planFixture = ({ findings = [blocking], posted = POSTED, reviews, since = '## commits since the last review (old..new)\nabc fix\n', sinceStatus = 'RAN', sinceMeta = { truncated: false, limit: 3000 } } = {}) => {
   const { raw } = prFolder();
   archive(raw, { findings, post: '🤖 blocked\n', head: 'old0000', posted });
   withState(raw, { head: 'new1111', ended: null, phase: 'pending', viewer: 'me' });
@@ -157,6 +224,7 @@ const planFixture = ({ findings = [blocking], posted = POSTED, reviews, since = 
   fs.mkdirSync(path.join(ev, 'probes', 'core'), { recursive: true });
   fs.writeFileSync(path.join(ev, 'target.json'), JSON.stringify({ head: 'new1111' }));
   fs.writeFileSync(path.join(ev, 'probes', 'core', 'since-last-review.out'), since);
+  if (sinceMeta) fs.writeFileSync(path.join(ev, 'probes', 'core', 'since-last-review.meta.json'), JSON.stringify(sinceMeta));
   fs.writeFileSync(path.join(ev, 'manifest.json'), JSON.stringify({ probes: [{ name: 'core/since-last-review', status: sinceStatus }] }));
   fs.writeFileSync(path.join(ev, 'pr', 'context.json'), JSON.stringify({ pr: { author: 'dev' }, reviews: { items: reviews ?? [
     { kind: 'review', author: 'me', state: 'CHANGES_REQUESTED', at: '2026-11-24T01:00:00Z', url: POSTED.url, commit: 'old0000', body: 'blocked', is_bot: false },
@@ -185,11 +253,62 @@ test('plan: a full re-review whenever any condition fails, saying which', () => 
     [{ sinceStatus: 'UNAVAILABLE' }, /since-last-review is UNAVAILABLE/],
     [{ since: '## history rewritten: x\n' }, /history was rewritten/],
     [{ since: 'none: the head has not moved since the last review\n' }, /head has not moved/],
-    [{ since: `## commits\n${'x\n'.repeat(3000)}` }, /truncated/],
+    [{ sinceMeta: { truncated: true, limit: 3000 } }, /truncated at its 3000-line limit/],
+    [{ sinceMeta: null }, /records no truncation flag/],
   ];
   for (const [over, want] of cases) {
     const got = plan(planFixture(over));
     assert.match(got, /^full: /, `${JSON.stringify(over).slice(0, 80)} -> ${got}`);
     assert.match(got, want, got);
   }
+});
+
+test('plan: a long delta is not truncated unless the probe says so', () => {
+  // The ancestor branch of since-last-review is never cut; only the probe
+  // knows whether it cut its output, so the plan reads its flag.
+  const raw = planFixture({ since: `## commits since the last review (old..new)\n${'x\n'.repeat(3500)}` });
+  assert.match(plan(raw), /^prior-only: /);
+});
+
+test('plan: APPROVED then CHANGES_REQUESTED at the same head is no prior-only', () => {
+  const base = planFixture();
+  const ctx = JSON.parse(fs.readFileSync(path.join(base, 'evidence', 'pr', 'context.json'), 'utf8')).reviews.items;
+  const later = { ...ctx[1], state: 'CHANGES_REQUESTED', at: '2026-11-25T02:00:00Z', url: 'https://example/r4' };
+  const got = plan(planFixture({ reviews: [...ctx, later] }));
+  assert.match(got, /^full: /, got);
+  assert.match(got, /peer.*CHANGES_REQUESTED/, got);
+});
+
+test('plan: a COMMENTED review after an approval leaves the approval standing', () => {
+  const base = planFixture();
+  const ctx = JSON.parse(fs.readFileSync(path.join(base, 'evidence', 'pr', 'context.json'), 'utf8')).reviews.items;
+  const note = { ...ctx[1], state: 'COMMENTED', at: '2026-11-25T02:00:00Z', url: 'https://example/r5', body: 'nit' };
+  assert.match(plan(planFixture({ reviews: [...ctx, note] })), /^prior-only: /);
+});
+
+test('plan: an approval from a bot login is ignored even when is_bot is false', () => {
+  const base = planFixture();
+  const ctx = JSON.parse(fs.readFileSync(path.join(base, 'evidence', 'pr', 'context.json'), 'utf8')).reviews.items;
+  const got = plan(planFixture({ reviews: [ctx[0], { ...ctx[1], author: 'helper[bot]' }] }));
+  assert.match(got, /^full: nobody else approved/, got);
+});
+
+test('plan --json: the plan comes back as data with each reviewer\'s latest position', () => {
+  const base = planFixture();
+  const ctx = JSON.parse(fs.readFileSync(path.join(base, 'evidence', 'pr', 'context.json'), 'utf8')).reviews.items;
+  const raw = planFixture({ reviews: [...ctx, { ...ctx[1], author: 'helper[bot]', state: 'CHANGES_REQUESTED' }] });
+  const r = runArgs(raw, 'plan', '--json');
+  assert.equal(r.status, 0, r.stderr);
+  const doc = JSON.parse(r.stdout);
+  assert.equal(doc.plan, 'prior-only');
+  assert.match(doc.reason, /peer approved new1111/);
+  assert.deepEqual(doc.standing, { me: 'CHANGES_REQUESTED', peer: 'APPROVED' });
+});
+
+test('planPrior: importable, same answer as the CLI', async () => {
+  const { planPrior } = await import('../scripts/prior-context.mjs');
+  const got = planPrior(planFixture({ posted: null }));
+  assert.equal(got.plan, 'full');
+  assert.match(got.reason, /not posted/);
+  assert.deepEqual(Object.keys(got).sort(), ['plan', 'reason', 'standing']);
 });
