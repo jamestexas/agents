@@ -39,9 +39,13 @@ import { fileURLToPath } from 'node:url';
 import { isBot } from './bots.mjs';
 import { recordFallback } from './fallbacks.mjs';
 
-const FAILING = new Set(['FAILURE', 'ERROR', 'CANCELLED', 'TIMED_OUT', 'ACTION_REQUIRED', 'STARTUP_FAILURE']);
-const PASSING = new Set(['SUCCESS', 'NEUTRAL', 'SKIPPED']);
-export const REVIEW_GATED = /codeowners|review[- ]?gate|approval|approved/i;
+// The rule itself is data, ../data/checks.json, shared with the hud's
+// pull-request command (hud/loops/github-prs.mjs), which reads the same file:
+// which check names wait on a review, and which states fail or pass.
+const RULES = JSON.parse(fs.readFileSync(new URL('../data/checks.json', import.meta.url), 'utf8'));
+const FAILING = new Set(RULES.failing_states);
+const PASSING = new Set(RULES.passing_states);
+export const REVIEW_GATED = new RegExp(RULES.review_gated, RULES.review_gated_flags);
 
 const firstLine = (s) => String(s ?? '').split('\n').find((l) => l.trim())?.trim().slice(0, 120) ?? '';
 

@@ -1117,7 +1117,10 @@ writes `work/freshness.json`:
   mechanical: `post.mjs stage` applies it from `freshness.json`, whose
   `failing` list leaves out checks that only wait on a review (a codeowners or
   approval gate, matched by `REVIEW_GATED` or `FRESHNESS_REVIEW_GATED`; they go
-  to `awaiting_review` and never cap). Do not lower the verdict for a check
+  to `awaiting_review` and never cap). `REVIEW_GATED`, the failing and passing
+  states, and the bot login rule in `bots.mjs` are built from
+  `data/checks.json`, the canonical rule: the hud's pull-request command reads
+  the same file for its `--ci` hold, so edit the file, not a script. Do not lower the verdict for a check
   yourself: `check.mjs`'s `checks` gate fails a verdict line that names any
   check, and a body that does not approve but cites a review-gated check. A
   policy with

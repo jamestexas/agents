@@ -30,7 +30,7 @@ import {
   strList,
 } from "./config.mjs";
 import { awaitingMark, discoverWaitLine, globFiles, median, readActs, readDiscoverWait, readState, stateFile } from "./state.mjs";
-import { isClosed, isFresh, prState, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
+import { followupCutoff, isClosed, isFresh, prState, readSnapshot, snapshotLine, waitingFromSnapshot } from "./snapshot.mjs";
 import { fallbackStatusLine, outcomeFallbacks } from "./fallbacks.mjs";
 import { diagLine } from "./timeout-diag.mjs";
 
@@ -490,7 +490,11 @@ export async function pending(root, { kinds, check = true, listStores, runCheck 
     const awCheck = doneFor(def, recVars(rec, row.id)).awaiting?.check;
     // The snapshot settles what it can: closed, moved on or posted at this
     // head drops the row; open at this head with nothing posted is checked.
-    const known = snap ? waitingFromSnapshot(snap, row.id, row.head) : null;
+    // A follow-up is settled only by a review after its draft, dated from
+    // its own done mark; without a usable date the snapshot cannot tell and
+    // the check below decides.
+    const followup = mark.data?.mode === "followup" || recVars(rec, row.id).mode === "followup";
+    const known = snap ? waitingFromSnapshot(snap, row.id, row.head, followup ? { after: followupCutoff(mark.data) } : {}) : null;
     if (known && !known.waiting) {
       row.handled = known.why;
       return;
