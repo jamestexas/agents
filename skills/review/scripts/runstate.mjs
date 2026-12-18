@@ -130,12 +130,31 @@ export function checkTransition(s, target) {
   return { ok: true, skipped };
 }
 
-// What each model phase leaves behind; a phase is complete when this exists.
-// state.mjs's `output` counts the same files.
-export const PHASE_FILES = Object.freeze({
-  questions: 'work/ledger.md', settle: 'work/candidates.md', refute: 'work/refutations.md',
-  triage: 'work/findings.json', teach: 'work/summary.md',
+// A row of a markdown table body: a `|` line that is neither the header (the
+// line above a separator) nor the separator itself.
+const bodyRows = (t) => {
+  const lines = t.split('\n');
+  const sep = (l) => /^\|[\s:|-]+\|?\s*$/.test(l ?? '');
+  return lines.filter((l, i) => l.startsWith('|') && !sep(l) && !sep(lines[i + 1])).length;
+};
+
+/**
+ * What each model phase leaves behind, and how to count it: the one source of
+ * the phase → output mapping. A phase is complete when `file` exists under the
+ * run directory; `count(text)` is the row count `state.mjs output` records and
+ * the next phase is gated on. Key order is phase order.
+ */
+export const PHASE_OUTPUTS = Object.freeze({
+  questions: Object.freeze({ file: 'work/ledger.md', count: (t) => t.split('\n').filter((l) => /^\|\s*\d+\s*\|/.test(l)).length }),
+  settle: Object.freeze({ file: 'work/candidates.md', count: (t) => t.split('\n').filter((l) => l.trim()).length }),
+  refute: Object.freeze({ file: 'work/refutations.md', count: bodyRows }),
+  triage: Object.freeze({ file: 'work/findings.json', count: (t) => { try { const a = JSON.parse(t); return Array.isArray(a) ? a.length : 0; } catch { return 0; } } }),
+  teach: Object.freeze({ file: 'work/summary.md', count: (t) => (t.trim() ? 1 : 0) }),
 });
+/** The phases that leave an output, in phase order. */
+export const OUTPUT_PHASES = Object.freeze(Object.keys(PHASE_OUTPUTS));
+/** phase → file only, derived from PHASE_OUTPUTS. */
+export const PHASE_FILES = Object.freeze(Object.fromEntries(OUTPUT_PHASES.map((p) => [p, PHASE_OUTPUTS[p].file])));
 
 /**
  * Where a resumed run picks up. `exists(rel)` says whether a file exists under
