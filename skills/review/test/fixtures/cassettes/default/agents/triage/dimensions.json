@@ -1,0 +1,42 @@
+[
+  {
+    "dimension": "correctness",
+    "result": "FINDING",
+    "evidence": "row 1"
+  },
+  {
+    "dimension": "security",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "performance",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "code quality",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "testing",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "edge cases",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "breaking changes",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  },
+  {
+    "dimension": "documentation",
+    "result": "NOT ASSESSED",
+    "evidence": "Synthetic cassette does not assess this dimension."
+  }
+]

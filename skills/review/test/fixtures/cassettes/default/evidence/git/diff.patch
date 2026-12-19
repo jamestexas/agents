@@ -1,0 +1,7 @@
+diff --git a/handler.go b/handler.go
+--- a/handler.go
++++ b/handler.go
+@@ -87,2 +87,2 @@
+-verify()
+ parse()
++verify()

@@ -1,0 +1,53 @@
+# Token-free file replay
+
+These two commands replay synthetic files. They do not select phases, fill
+prompts, run a model, fetch evidence, or interpret the golden sequences.
+
+```sh
+node skills/review/test/harness/fake-evidence.mjs <cassette-directory> <run-directory>
+node skills/review/test/harness/fake-agent.mjs <agent-id> <cassette-directory> <run-directory>
+node --test skills/review/test/harness.test.mjs
+```
+
+Use a **temporary run directory**, never a real HUD run. The black-box test
+creates a temp HOME/HUD_ROOT and puts a fake `gh` alone on PATH. It passes no
+credentials or model environment to subprocesses. All scripts use Node stdlib.
+No test sleeps: every `await.mjs` call in the replay sees files already present.
+The existing suite's wait tests still exercise its real timer separately.
+
+`cassette.json` has `version: 1`, `agents: {id: {files: [...]}}`, and
+`evidence: {exit: 0, files: [...]}`. A file entry has a cassette-relative `source`
+and run-relative `target`. The explain agent alone uses `scope: "pr"` and
+`target: "explain.md"` to write beside the run. No path substitution occurs in
+file contents. Paths must be relative without dot/dot-dot segments; declared
+source/destination descendants cannot be symlinks. These are trusted local test
+fixtures, not a sandbox for arbitrary third-party cassettes.
+
+An explicit `files: []` simulates an agent that leaves no output. Unknown IDs
+are errors, so a typo cannot silently simulate a dead agent. Repeating a call
+replaces, never appends, the same files. Files are validated/read before any is
+published, and each write uses a temporary sibling followed by rename; this is
+per-file atomicity, not a transaction across the whole set. The caller owns
+clearing partial files before retry; an empty agent does not delete earlier
+outputs.
+
+Success prints one JSON line (`agent`/`written`, or `exit`/`written`). Invalid
+input or replay failure exits 1 with stderr; bad CLI usage exits 2. Evidence
+writes its `evidence.exit` marker after its files and exits with the cassette's
+exit code; a valid failure cassette can therefore report a nonzero script exit.
+
+The default cassette is derived from `fixtures/good`: its finding, three
+candidates, triage and teaching artifacts are retained, with three more ledger
+rows for an explicit 2/2/2 reader partition. Evidence placeholders are expanded
+to synthetic files; the unavailable deployment and deep-skip questions carry
+manifest tags; reader/refute claim IDs have the prompt's naming shape; triage
+adds the dimension sweep and shape. The call-order claim is a claim about the
+synthetic diff text, not a claim that code was executed. No production HUD data
+was read or copied. Paths, authors, head and repository are synthetic.
+
+`harness.test.mjs` replays the default cassette through the **existing** state,
+manifest, merge, early-signal, postable, render, check and focus-map commands. It
+asserts the final verdict, recorded outputs/gates and artifacts, then removes
+one reader's decision and proves the ledger gate fails. That fixed test is not
+stage 1's `drive.mjs`: no action loop is implemented. Other shapes are golden
+data only at this stage.

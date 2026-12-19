@@ -1,0 +1,48 @@
+{
+  "schema": "review.sequence/0",
+  "shape": "resume-teach-dispatch",
+  "derived_from": "50360289bd98404f3926483675450e2ab0924ad1",
+  "status": "proposed; unresolved questions require operator review before stage 1",
+  "assumptions": [
+    "Synthetic example/replay#1; no posting, follow-up, pinned replay or deep mode.",
+    "No model overrides; models.json defaults. Mechanical commands use argv without a shell.",
+    "Unless overridden: first review, no elsewhere/reuse hit, stable head, three candidates, six rows grouped 2/2/2, no conflicts, all agents write, gates pass.",
+    "{run}, {prdir}, {clone}, {skill}, {head}, {note} are normalized paths/values, not literal filenames.",
+    "Stale same-PR/default-mode/same-head run; evidence complete; worktree exists; explain.md absent, so re-dispatched.",
+    "Existing files satisfy the stated resume branch. Resume prefix does not run evidence or evidence-time init again."
+  ],
+  "questions": [
+    "Q01",
+    "Q02",
+    "Q04",
+    "Q05",
+    "Q06",
+    "Q07",
+    "Q08",
+    "Q09",
+    "Q03",
+    "Q18",
+    "Q19",
+    "Q20"
+  ],
+  "transcript": [
+    {"id": "takeover","source": "SKILL.md:Resume","command": {"argv": ["node","{skill}/scripts/state.mjs","{run}","init","--pending","--new","pr=example/replay#1","mode=default"]}},
+    {"id": "resume-plan","source": "SKILL.md:Resume / scripts/runstate.mjs:resumePlan","operation": {"name": "consume RESUME phase=teach step=dispatch; init backfills earlier output records, never re-init evidence"}},
+    {"id": "resume-read","source": "SKILL.md:Resume","operation": {"name": "read manifest and operator.md; recover invocation bindings","unresolved": ["Q18"]}},
+    {"id": "model-explain","source": "SKILL.md:Model and effort per stage","command": {"argv": ["node","{skill}/scripts/stage-models.mjs","explain"]}},
+    {"id": "dispatch-explain","source": "SKILL.md:Phase prompts / Model and effort","action": {"action": "dispatch","agents": [{"id": "explain","prompt_file": "work/prompts/explain.md","template": "prompts/explain.md","bindings": {"EVIDENCE": "{run}/evidence","RUN": "{run}","AUTHORSHIP": "peer","CONTEXT": "(none)","OUT": "{prdir}/explain.md"},"model": "sonnet","effort": null}],"background": true}},
+    {"id": "model-teach","source": "SKILL.md:Model and effort per stage","command": {"argv": ["node","{skill}/scripts/stage-models.mjs","teach"]}},
+    {"id": "dispatch-teach","source": "SKILL.md:Phase prompts / Model and effort","action": {"action": "dispatch","agents": [{"id": "teach","prompt_file": "work/prompts/teach.md","template": "prompts/teach.md","bindings": {"EVIDENCE": "{run}/evidence","WORK": "{run}/work","AUTHORSHIP": "peer","CONTEXT": "(none)","POLICY": "(none)"},"model": "sonnet","effort": null}],"background": true}},
+    {"id": "wait-teach","source": "SKILL.md:Wait table / Phase teach","action": {"action": "wait","files": ["work/summary.md","work/post.md"],"max_s": 540,"observed_exit": 0,"budget_s": 1800},"questions": ["Q03"]},
+    {"id": "output-teach","source": "SKILL.md:Phase teach","command": {"argv": ["node","{skill}/scripts/state.mjs","{run}","output","teach"]}},
+    {"id": "render","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/render.mjs","{run}","--title","PR 1 — Synthetic replay","--out","{prdir}/review.md"]}},
+    {"id": "check","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/check.mjs","{run}"],"expect_exit": 0}},
+    {"id": "gate-repairs","source": "SKILL.md:Phase 6","operation": {"name": "no repair needed on this path; fast is intentionally non-postable","unresolved": ["Q07"]}},
+    {"id": "finish","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/state.mjs","{run}","finish","note={note}"]}},
+    {"id": "wait-explain","source": "SKILL.md:Wait table / Phase explain","action": {"action": "wait","files": ["{prdir}/explain.md"],"max_s": 540,"observed_exit": 0,"budget_s": 1800}},
+    {"id": "focus","source": "SKILL.md:Phase 6 / Join","command": {"argv": ["node","{skill}/scripts/focus-map.mjs","{prdir}","--run","{run}"]}},
+    {"id": "log","source": "SKILL.md:Phase 6","operation": {"name": "append one review line to HUD_ROOT/log.md when HUD_ROOT resolves","unresolved": ["Q08"]}},
+    {"id": "handover","source": "SKILL.md:Phase 6 / The hand-over","operation": {"name": "assemble prescribed hand-over from artifacts, including paths and gate failures","output": "work/handover.md"}},
+    {"id": "done","source": "Task brief:Action protocol / SKILL.md:Hand-over","action": {"action": "done","handover_file": "work/handover.md"}}
+  ]
+}

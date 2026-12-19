@@ -1,0 +1,50 @@
+name: Review tests
+
+on:
+  pull_request:
+    paths:
+      - 'skills/review/**'
+      - 'scripts/**'
+      - '_shared/**'
+      - '.github/workflows/review.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'skills/review/**'
+      - 'scripts/**'
+      - '_shared/**'
+      - '.github/workflows/review.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+      # These tools are supplied by the hosted Ubuntu image. The suite's
+      # synthetic Go module has no dependencies to fetch.
+      - name: Check suite prerequisites
+        run: |
+          yq --version | grep mikefarah
+          jq --version
+          go version
+      - name: Run the review suite (no model or GitHub calls)
+        env:
+          GIT_AUTHOR_NAME: review ci
+          GIT_AUTHOR_EMAIL: review-ci@example.invalid
+          GIT_COMMITTER_NAME: review ci
+          GIT_COMMITTER_EMAIL: review-ci@example.invalid
+          GIT_CONFIG_COUNT: '1'
+          GIT_CONFIG_KEY_0: commit.gpgsign
+          GIT_CONFIG_VALUE_0: 'false'
+          GOPROXY: 'off'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+        run: bash skills/review/test/run.sh

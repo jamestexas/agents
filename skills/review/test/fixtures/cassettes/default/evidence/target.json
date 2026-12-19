@@ -1,0 +1,7 @@
+{
+  "kind": "pr",
+  "repo": "example/replay",
+  "pr": 1,
+  "base": "main",
+  "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+}
