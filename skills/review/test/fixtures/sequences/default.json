@@ -76,7 +76,7 @@
     {"id": "output-teach","source": "SKILL.md:Phase teach","command": {"argv": ["node","{skill}/scripts/state.mjs","{run}","output","teach"]}},
     {"id": "render","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/render.mjs","{run}","--title","PR 1 — Synthetic replay","--out","{prdir}/review.md"]}},
     {"id": "check","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/check.mjs","{run}"],"expect_exit": 0}},
-    {"id": "gate-repairs","source": "SKILL.md:Phase 6","operation": {"name": "no repair needed on this path; fast is intentionally non-postable","unresolved": ["Q07"]}},
+    {"id": "gate-repairs","source": "SKILL.md:Phase 6","operation": {"name": "no repair needed on this path; all gates pass","unresolved": ["Q07"]}},
     {"id": "finish","source": "SKILL.md:Phase 6","command": {"argv": ["node","{skill}/scripts/state.mjs","{run}","finish","note={note}"]}},
     {"id": "wait-explain","source": "SKILL.md:Wait table / Phase explain","action": {"action": "wait","files": ["{prdir}/explain.md"],"max_s": 540,"observed_exit": 0,"budget_s": 1800}},
     {"id": "focus","source": "SKILL.md:Phase 6 / Join","command": {"argv": ["node","{skill}/scripts/focus-map.mjs","{prdir}","--run","{run}"]}},

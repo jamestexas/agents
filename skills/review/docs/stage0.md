@@ -20,6 +20,45 @@ HUD tree was accessed. Existing fixtures remain untouched. The JSON transcripts
 are a proposed specification for review, not a claim that today's procedure can
 already be driven without an orchestrator.
 
+## Review decisions before merge
+
+The default transcript's gate-repairs annotation is corrected: all gates pass
+on that path. The fast-only non-postable annotation remains in `fast.json`.
+This is a documentation correction; commands, outcomes and budgets are unchanged.
+
+The operator's review settles these stage-1 rules. They take precedence over the
+original questions below; question IDs remain stable so trace references survive.
+
+- **Q06, Q14 — script behavior is the spec when prose disagrees.** Preserve
+  `state.mjs output refute` filtering/raw archival and `prior-context.gather()`
+  thread selection. Correct the conflicting prose in a later implementation PR.
+- **Q05, Q07 — judgment is dispatched.** Conflict resolution and gate repair
+  each need their own prompt. Persistence of resolutions, repair attempt counting
+  and re-rendering still need explicit contracts in the stage-1 design note.
+- **Q17 — charge budgets from dispatch, except explain.** Explain retains its
+  existing first-wait clock so the sidecar does not time out earlier than today.
+  Per-call waits remain capped at 540 seconds; the whole-phase budgets and retry
+  counts in the transcripts do not change.
+- **Q01, Q04, Q09, Q23 — carry to the design note.** Invocation/context ties,
+  reader grouping and the missing design source remain open. Record `full` →
+  `default` as the proposed loop mapping, not a confirmed parser contract; bare
+  `fast` and `HUD_REVIEW_MODE` still need explicit treatment. No missing design
+  document has been supplied or reconstructed.
+- Other resume/retry questions belong in the stage-1 design note and do not
+  block this stage-0 merge. This review does not authorize starting stage 1.
+
+Source inspection confirms the mechanisms behind three bug follow-ups (not new
+black-box reproductions, and not fixes in this PR):
+
+| Question | Evidence in the current pipeline | Follow-up acceptance condition |
+| --- | --- | --- |
+| Q05 | `merge-decisions.mjs` rebuilds each Decision cell and candidates from reader files. Phase 4 re-runs it after Phase 3's manual conflict edit. | Add a black-box regression proving a resolved conflict and its candidate selection survive the later merge; define the dispatched resolution's durable output. |
+| Q11 | Pending `state.mjs init` records no viewer; `prior-context.mjs planPrior()` falls back to full when `state.viewer` is missing. The documented re-review calls plan before evidence-time init records the viewer. | Add a black-box re-review regression proving planning knows the operator before choosing full versus prior-only. |
+| Q22 | `state.mjs` archives note-adjacent explain output but deletes only run members; `await.mjs` tests existence. An old explain file can therefore satisfy a new run's wait. | Add a black-box regression proving an earlier run's explain output cannot satisfy a new run's join, while preserving legitimate resume and explain's first-wait clock. |
+
+Validation for this documentation-only follow-up uses the existing sequence
+contract tests; no production or harness implementation changes are involved.
+
 ## Test-first evidence
 
 - `node --test skills/review/test/harness.test.mjs`: run before adding the
@@ -78,7 +117,8 @@ Nothing here imports or copies HUD code across the license boundary.
 
 ## Questions for stage 1
 
-These are intentionally unanswered. Scenario annotations expose them rather than
+These are the original questions; the review decisions above settle the stated
+parts. Remaining scenario annotations expose open details rather than
 quietly selecting a new behavior. Where a happy-path trace lists one ordering,
 its stated assumptions ensure the dispute is not exercised; it does not settle
 the general case.

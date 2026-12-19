@@ -59,7 +59,11 @@ without ending the turn or resetting the overall budget. Failure scenarios
 represent exhaustion of the entire budget (exit 4), not a 540-second timeout.
 Questions/refute/triage/teach retry once, then fail; readers retry only missing
 IDs once, then merge; explain never retries at the final join. Q17 records the
-first-wait-versus-dispatch clock disagreement with the proposed engine design.
+original first-wait-versus-dispatch clock disagreement. The accepted stage-1
+rule charges from dispatch except explain, which retains its first-wait clock.
+See the [review decisions](../../../docs/stage0.md#review-decisions-before-merge)
+for this and the other settled rules; unresolved implementation details keep
+their question IDs.
 
 `work/handover.md` is the task brief's proposed delivery artifact. Today the
 orchestrator speaks the hand-over; these files do not claim it already exists.
