@@ -803,3 +803,21 @@ test('init: with no mode= the resolved mode is taken; prior-only is left to its 
   assert.equal(read(p).mode, 'prior-only');
   assert.equal(run(withFiles(['a.go']), ['init', 'flags=--light,--deep', 'viewer=v']).status, 2);
 });
+
+// B01 known defect: an informational waiver line used to poison a passing gate.
+test('B01: finish ignores waiver notices but preserves real rules failures', () => {
+  const notice = 'rules: row 4 violates db/AGENTS.md, waived by the operator: rollout flag is off';
+  const ok = 'rules: 1 rule row(s): 1 violates, 0 complies, 0 unclear — ok';
+  for (const [lines, expected] of [
+    [[notice, ok], 'ok'],
+    [[notice], undefined],
+    [[notice, 'rules: row 5 is an unwaived violation', ok], 'fail'],
+    [[ok, notice, 'rules: invalid waiver entry'], 'fail'],
+  ]) {
+    const dir = copyGood();
+    assert.equal(run(dir, ['init']).status, 0); walk(dir);
+    const r = run(dir, ['finish', 'gates=-'], lines.join('\n') + '\n');
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(read(dir).gates.rules, expected);
+  }
+});

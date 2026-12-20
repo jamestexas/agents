@@ -571,7 +571,8 @@ function parseGates(text) {
   for (const line of String(text).split('\n')) {
     const m = line.match(/^([a-z][a-z-]*):\s*(.*)$/);
     if (!m || m[1] === 'fast' || m[1] === 'pinned') continue;
-    if (!m) continue;
+    // A waiver notice is informational; only the gate summary decides pass.
+    if (m[1] === 'rules' && /^row \d+ violates .+, waived by the operator: .+/.test(m[2])) continue;
     const ok = /— ok\s*$/.test(m[2]);
     // Several lines may name one gate (gate 3 reports per finding); one
     // failure makes the gate fail.
