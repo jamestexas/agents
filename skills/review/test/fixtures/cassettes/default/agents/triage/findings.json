@@ -1,0 +1,16 @@
+[
+  {
+    "tag": "Blocking",
+    "title": "parse before signature check",
+    "file_line": "handler.go:88",
+    "blast": "every inbound webhook",
+    "rows": [
+      1
+    ],
+    "claims": [
+      "reader-git-1",
+      "reader-probes-1"
+    ],
+    "dimension": "correctness"
+  }
+]

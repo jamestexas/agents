@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'hud/**'
+      - 'skills/review/data/checks.json'
       - '.github/workflows/hud.yml'
   push:
     branches: [main]
     paths:
       - 'hud/**'
+      - 'skills/review/data/checks.json'
       - '.github/workflows/hud.yml'
 
 permissions:

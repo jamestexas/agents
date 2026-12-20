@@ -1,0 +1,1 @@
+{"id": "reader-git-1", "class": "READ", "text": "parse() called at handler.go:88 before verify at :104", "source": "git/diff.patch hunk 1", "row": 1, "kind": "text"}

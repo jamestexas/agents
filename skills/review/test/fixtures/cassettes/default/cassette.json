@@ -1,0 +1,182 @@
+{
+  "version": 1,
+  "evidence": {
+    "exit": 0,
+    "files": [
+      {
+        "source": "evidence/git/diff.patch",
+        "target": "evidence/git/diff.patch"
+      },
+      {
+        "source": "evidence/git/files",
+        "target": "evidence/git/files"
+      },
+      {
+        "source": "evidence/git/pack-files",
+        "target": "evidence/git/pack-files"
+      },
+      {
+        "source": "evidence/manifest.json",
+        "target": "evidence/manifest.json"
+      },
+      {
+        "source": "evidence/manifest.sha256",
+        "target": "evidence/manifest.sha256"
+      },
+      {
+        "source": "evidence/owners.json",
+        "target": "evidence/owners.json"
+      },
+      {
+        "source": "evidence/packs.json",
+        "target": "evidence/packs.json"
+      },
+      {
+        "source": "evidence/pr/context.json",
+        "target": "evidence/pr/context.json"
+      },
+      {
+        "source": "evidence/probes/core/diff.err",
+        "target": "evidence/probes/core/diff.err"
+      },
+      {
+        "source": "evidence/probes/core/diff.out",
+        "target": "evidence/probes/core/diff.out"
+      },
+      {
+        "source": "evidence/probes/deploy/staging.err",
+        "target": "evidence/probes/deploy/staging.err"
+      },
+      {
+        "source": "evidence/probes/deploy/staging.out",
+        "target": "evidence/probes/deploy/staging.out"
+      },
+      {
+        "source": "evidence/probes/go-graph/modmap-impact.err",
+        "target": "evidence/probes/go-graph/modmap-impact.err"
+      },
+      {
+        "source": "evidence/probes/go-graph/modmap-impact.out",
+        "target": "evidence/probes/go-graph/modmap-impact.out"
+      },
+      {
+        "source": "evidence/replay.txt",
+        "target": "evidence/replay.txt"
+      },
+      {
+        "source": "evidence/target.json",
+        "target": "evidence/target.json"
+      }
+    ]
+  },
+  "agents": {
+    "questions": {
+      "files": [
+        {
+          "source": "agents/questions/ledger.md",
+          "target": "work/ledger.md"
+        }
+      ]
+    },
+    "reader-git": {
+      "files": [
+        {
+          "source": "agents/reader-git/claims.jsonl",
+          "target": "work/claims/reader-git.jsonl"
+        },
+        {
+          "source": "agents/reader-git/decisions.md",
+          "target": "work/decisions/reader-git.md"
+        }
+      ]
+    },
+    "reader-probes": {
+      "files": [
+        {
+          "source": "agents/reader-probes/claims.jsonl",
+          "target": "work/claims/reader-probes.jsonl"
+        },
+        {
+          "source": "agents/reader-probes/decisions.md",
+          "target": "work/decisions/reader-probes.md"
+        }
+      ]
+    },
+    "reader-pr": {
+      "files": [
+        {
+          "source": "agents/reader-pr/claims.jsonl",
+          "target": "work/claims/reader-pr.jsonl"
+        },
+        {
+          "source": "agents/reader-pr/decisions.md",
+          "target": "work/decisions/reader-pr.md"
+        }
+      ]
+    },
+    "refute": {
+      "files": [
+        {
+          "source": "agents/refute/claims.jsonl",
+          "target": "work/claims/refute.jsonl"
+        },
+        {
+          "source": "agents/refute/refutations.md",
+          "target": "work/refutations.md"
+        }
+      ]
+    },
+    "triage": {
+      "files": [
+        {
+          "source": "agents/triage/dimensions.json",
+          "target": "work/dimensions.json"
+        },
+        {
+          "source": "agents/triage/findings.json",
+          "target": "work/findings.json"
+        },
+        {
+          "source": "agents/triage/shape.json",
+          "target": "work/shape.json"
+        },
+        {
+          "source": "agents/triage/triage.md",
+          "target": "work/triage.md"
+        }
+      ]
+    },
+    "teach": {
+      "files": [
+        {
+          "source": "agents/teach/impact.md",
+          "target": "work/impact.md"
+        },
+        {
+          "source": "agents/teach/post.md",
+          "target": "work/post.md"
+        },
+        {
+          "source": "agents/teach/summary.md",
+          "target": "work/summary.md"
+        },
+        {
+          "source": "agents/teach/teach.md",
+          "target": "work/teach.md"
+        }
+      ]
+    },
+    "explain": {
+      "files": [
+        {
+          "source": "agents/explain/explain.md",
+          "target": "explain.md",
+          "scope": "pr"
+        }
+      ]
+    },
+    "dead": {
+      "files": []
+    }
+  }
+}

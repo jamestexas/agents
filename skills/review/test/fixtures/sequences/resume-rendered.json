@@ -1,0 +1,30 @@
+{
+  "schema": "review.sequence/0",
+  "shape": "resume-rendered",
+  "derived_from": "50360289bd98404f3926483675450e2ab0924ad1",
+  "status": "proposed; unresolved questions require operator review before stage 1",
+  "assumptions": [
+    "Synthetic example/replay#1; no posting, follow-up, pinned replay or deep mode.",
+    "No model overrides; models.json defaults. Mechanical commands use argv without a shell.",
+    "Unless overridden: first review, no elsewhere/reuse hit, stable head, three candidates, six rows grouped 2/2/2, no conflicts, all agents write, gates pass.",
+    "{run}, {prdir}, {clone}, {skill}, {head}, {note} are normalized paths/values, not literal filenames.",
+    "Ended rendered at unchanged head, no --fresh/--deep/--post: reuse, not resume."
+  ],
+  "questions": [
+    "Q01",
+    "Q02",
+    "Q04",
+    "Q05",
+    "Q06",
+    "Q07",
+    "Q08",
+    "Q09",
+    "Q03"
+  ],
+  "transcript": [
+    {"id": "live-head","source": "SKILL.md:Re-review / Same head","command": {"argv": ["gh","pr","view","1","-R","example/replay","--json","headRefOid","--jq",".headRefOid"]}},
+    {"id": "reuse","source": "SKILL.md:Re-review / Same head","command": {"argv": ["node","{skill}/scripts/prior-context.mjs","{run}","reuse","{head}"],"expect_exit": 0}},
+    {"id": "handover","source": "SKILL.md:Re-review / Same head","operation": {"name": "return existing verdict, review.md, posted status; say no new review ran","output": "work/handover.md"}},
+    {"id": "done","source": "Task brief:Action protocol","action": {"action": "done","handover_file": "work/handover.md"}}
+  ]
+}

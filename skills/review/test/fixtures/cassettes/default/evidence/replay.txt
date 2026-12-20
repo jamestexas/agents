@@ -1,0 +1,1 @@
+Synthetic stage-0 cassette, derived from fixtures/good. No network or model.

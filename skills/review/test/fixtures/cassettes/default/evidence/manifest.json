@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "probes": [
+    {
+      "name": "core/diff",
+      "status": "RAN",
+      "file": "probes/core/diff.out",
+      "err": "probes/core/diff.err",
+      "sha256": "13786d9fb5cfd6084953fab86b9563359e13b308aa057a314e9367c9218f2af9",
+      "reason": "",
+      "exit": 0,
+      "cmd": "synthetic fixture; not executed",
+      "started": "2026-01-01T00:00:00Z",
+      "ended": "2026-01-01T00:00:00Z"
+    },
+    {
+      "name": "deploy/staging",
+      "status": "UNAVAILABLE",
+      "file": "probes/deploy/staging.out",
+      "err": "probes/deploy/staging.err",
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "reason": "REVIEW_STAGING_WORKFLOW unset",
+      "exit": null,
+      "cmd": "synthetic fixture; not executed",
+      "started": "2026-01-01T00:00:00Z",
+      "ended": "2026-01-01T00:00:00Z"
+    },
+    {
+      "name": "go-graph/modmap-impact",
+      "status": "RAN",
+      "file": "probes/go-graph/modmap-impact.out",
+      "err": "probes/go-graph/modmap-impact.err",
+      "reason": "",
+      "exit": 0,
+      "cmd": "synthetic fixture; not executed",
+      "started": "2026-01-01T00:00:00Z",
+      "ended": "2026-01-01T00:00:00Z",
+      "sha256": "5ef8766fe37bc878f0225e189eacab9204c0ad39fa3d98116fa6704e8f628b44"
+    }
+  ]
+}
