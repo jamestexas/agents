@@ -1,10 +1,38 @@
 # Review sequencing: stage 1 design
 
-Status: design proposal after stage 0, based on merged PR #183 (`f5affd6`).
-No engine, driver, new prompt or production behavior is implemented by this
-note. Stage 1 is not complete. The implementation will update this document to
-say what shipped. Work is tracked here and in PRs under the operator's existing
-file-tracking waiver; no bead IDs are invented.
+Status: first implementation slice after the design merged in PR #184
+(`7cf1373`). The deterministic planning core now exists under `engine/`.
+It proposes journal events and actions; it does not yet run the review procedure.
+Stage 1 is not complete. Work is tracked here and in PRs under the operator's
+existing file-tracking waiver; no bead IDs are invented.
+
+## Implemented so far
+
+- `engine/plan.mjs`: a subprocess interface taking definition files and
+  a snapshot (clock, journal, file inventory and optional receipt), returning
+  proposed journal events and the next action/effect. No writes or execution.
+- `engine/definition.mjs`: strict named-unit layering, whole replacement,
+  phase/sidecar validation and disjoint output ownership. Template declarations
+  are loaded, but template content binding is not implemented yet.
+- Dispatch/exec receipts, internal command/cleanup effects, stable action IDs,
+  cancellation before retry, missing-job-only retry, dispatch and first-join
+  clocks, and terminal results with live handles for the host to clean up.
+- 18 subprocess contract tests. First run: **15 failed** before implementation;
+  then **15 passed**. Three additional edge regressions first gave **15 passed,
+  3 failed**, then **18 passed**: disappeared completed outputs, live sidecar
+  handles on stop, and action-specific receipt fields.
+
+The core is deliberately a planner rather than another state writer: the future
+host must commit its proposed events through `state.mjs` before performing its
+action. This preserves the single-journal boundary without changing production
+state code in this slice. See [the core contract](../engine/README.md).
+Journal locking/CAS, execution, prompt snapshots/binding, review-specific steps,
+conditions/fan-out, the real cassette driver and golden comparisons remain open.
+No production review command, prompt, skill or golden sequence changed here.
+The initial full-suite run exposed two existing scanners that read every entry
+of `scripts/` as a file. The core therefore lives alongside that directory at
+`skills/review/engine/`; the existing tests remain unchanged. This is a layout
+adjustment to the design, not a new import or license boundary.
 
 ## Scope and accepted decisions
 
@@ -40,7 +68,7 @@ and extension inventory remain in [stage0.md](stage0.md).
 
 | Part | Responsibility | Boundary |
 | --- | --- | --- |
-| `scripts/engine/` (new) | Definition loading, ordered command execution, prompt binding, actions, deadlines, retries and replay | No review phases, artifact names, prompt names or gate logic; only Node builtins and generic local modules |
+| `engine/` (new) | Definition loading, ordered command execution, prompt binding, actions, deadlines, retries and replay | No review phases, artifact names, prompt names or gate logic; only Node builtins and generic local modules |
 | Skill-owned JSON definition (new) | Named phases/templates, conditions, argv steps, bindings, fan-out, output ownership, budgets and failure branches | Only the shipped file loads in stages 1–3; ordered-file loader replaces a named unit whole without enabling repo/operator layers |
 | Review CLI and steps | Argument/destination resolution, review-specific fan-out and contracts, existing state/merge/check/render commands | No imports or copied code from `hud/`; existing scripts remain subprocesses |
 
@@ -267,8 +295,9 @@ Minimum validation matrix before stage 1a is complete:
 
 ## Delivery order and open decisions
 
-This first PR is documentation only. Next, review the action receipt/cancellation
-contract, grouping proposal, and executable golden changes. Then land narrowly
+The design PR was documentation only; this first implementation PR adds the
+planning core described above. Grouping, invariant discovery, production adapter
+capabilities and executable golden changes still require closure. Next land narrowly
 scoped known-defect regressions/fixes and the generic engine/driver plus review
 1a definition. Those can be smaller independently mergeable PRs; do not report
 stage 1a finished until the full matrix passes. Stage 1b follows separately.
