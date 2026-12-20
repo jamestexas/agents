@@ -1,11 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
 
 export const canonical = value => Array.isArray(value) ? value.map(canonical)
   : value !== null && typeof value === 'object'
     ? Object.fromEntries(Object.keys(value).sort().map(k => [k, canonical(value[k])])) : value;
-export const digest = value => createHash('sha256').update(JSON.stringify(canonical(value))).digest('hex');
 export const equal = (a, b) => JSON.stringify(canonical(a)) === JSON.stringify(canonical(b));
 export const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 export const own = (value, key) => Object.hasOwn(value, key);
@@ -67,9 +65,8 @@ export function loadDefinition(files) {
       joined.add(p.task); continue;
     }
     if (p.kind === 'command') {
-      keys(p, ['name', 'kind', 'argv', 'replay', 'accept_exit'], p.name);
+      keys(p, ['name', 'kind', 'argv', 'accept_exit'], p.name);
       argv(p.argv);
-      if (!['safe', 'never'].includes(p.replay)) fail(`${p.name}: explicit replay contract required`);
       if (p.accept_exit !== undefined && (!Array.isArray(p.accept_exit) || !p.accept_exit.length || !p.accept_exit.every(c => Number.isInteger(c) && c >= 0 && c <= 255))) fail('invalid accept_exit');
       continue;
     }
