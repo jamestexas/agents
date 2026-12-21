@@ -79,7 +79,11 @@ test('the default cassette expressed as entries renders back byte for byte', (t)
   script('merge-decisions.mjs');
 
   replay('refute');
-  status('refute', 0);
+  // The cassette refutes candidate 1 only. No gate requires every candidate,
+  // but the prompt asks for each, and status holds refute to the prompt: this
+  // golden would not complete refute under entries. Pinned so a change to
+  // either side is a visible decision.
+  assert.equal(status('refute', 1).stdout, 'open: candidates 2 and 3 still need a verdict\n');
   assert.deepEqual(render('refute'), { agent: 'refute', written: ['work/refutations.md', 'work/claims/refute.jsonl'] });
   same('work/refutations.md', 'agents/refute/refutations.md');
   same('work/claims/refute.jsonl', 'agents/refute/claims.jsonl');
@@ -244,7 +248,9 @@ test('claims: kind is required (B03), sources must exist, ids and rows are the a
   rejects(ctx, 'refute', 'claim', { ...claim, id: 'reader-git-9' }, /claim ids are refute-<n>/);
   rejects(ctx, 'refute', 'claim', { ...claim, row: 2 }, /row 2 is no candidate's row/);
   rejects(ctx, 'refute', 'claim', { ...claim, unobservable: 'needs prod' }, /only on a READ behavior claim/);
-  rejects(ctx, 'reader-git', 'claim', { ...fixture.agents['reader-git'][1].entry, row: 2 }, /row 2 is not assigned to reader-git/);
+  // A reader's claim names any ledger row: the cassette's reader-probes-1 is
+  // about row 1, which reader-git was assigned. Only decide is row-scoped.
+  rejects(ctx, 'reader-git', 'claim', { ...fixture.agents['reader-git'][1].entry, row: 9 }, /row 9 is not a ledger row/);
   // A worktree file is not the run's to check; a recording that exists is accepted.
   fs.mkdirSync(path.join(ctx.run, 'work/observe'), { recursive: true });
   fs.writeFileSync(path.join(ctx.run, 'work/observe/refute-2.json'), '{}\n');
