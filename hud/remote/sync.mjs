@@ -66,6 +66,16 @@ async function verify(backend, o, buf, verb) {
 // Machine-private config: it is where the remote URL itself lives.
 const PRIVATE_FILES = new Set(["hud.local.toml"]);
 
+// A loop's caches that it rebuilds on its own (loops/<name>/<file>): the PR
+// snapshot a full discover sweep remakes, and the GraphQL quota readings.
+// Rewritten every pass, they would add a version to a versioned bucket each
+// time (the snapshot runs to megabytes) and buy nothing on another machine.
+const LOOP_CACHES = new Set(["prs-snapshot.json", "graphql-quota.json"]);
+const isLoopCache = (rel) => {
+  const segs = rel.split("/");
+  return segs.length === 3 && segs[0] === "loops" && LOOP_CACHES.has(segs[2]);
+};
+
 export function hostPrefix(host) {
   if (typeof host !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host) || host.includes("..")) {
     throw new Error(`host must be one path segment of letters, digits, '.', '_' or '-': ${JSON.stringify(host)}`);
@@ -75,8 +85,9 @@ export function hostPrefix(host) {
 
 /**
  * Every file a push would send, as {rel, abs}. Skips what the tree walk
- * skips (dot-prefixed segments, `_hud`, `.git`), symlinks, and the private
- * overlay.
+ * skips (dot-prefixed segments, `_hud`, `.git`), symlinks, the private
+ * overlay, and the loops' rebuildable caches (LOOP_CACHES). A copy already in
+ * the bucket is then deleted by the push, as any file gone from the tree is.
  */
 export function localFiles(root) {
   const out = [];
@@ -86,7 +97,7 @@ export function localFiles(root) {
       const r = rel ? `${rel}/${d.name}` : d.name;
       if (!rel && PRIVATE_FILES.has(d.name)) continue;
       if (d.isDirectory()) walk(path.join(dir, d.name), r);
-      else if (d.isFile()) out.push({ rel: r, abs: path.join(dir, d.name) });
+      else if (d.isFile() && !isLoopCache(r)) out.push({ rel: r, abs: path.join(dir, d.name) });
     }
   };
   walk(root, "");
