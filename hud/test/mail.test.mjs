@@ -193,6 +193,41 @@ test("hud mail end to end: a sends, b sees it after a pull, b marks it done, a's
   assert.equal(fs.existsSync(path.join(roots.a, "mail", "archive", "to-b", `${id}.md`)), true);
 });
 
+test("hud mail done - reads the reply from stdin; a bare - with nothing on stdin is refused; read is show", (t) => {
+  const bucket = tmp(t, "bucket");
+  const env = { HUD_REMOTE_CACHE: tmp(t, "cache") };
+  const roots = {};
+  for (const [me, other] of [["a", "b"], ["b", "a"]]) {
+    roots[me] = tmp(t, me);
+    fs.writeFileSync(path.join(roots[me], "hud.toml"), `[read.${other}]\nremote = "${other}"\n`);
+    fs.writeFileSync(path.join(roots[me], "hud.local.toml"), `[remote]\nurl = "file://${bucket}"\nhost = "${me}"\n`);
+  }
+  const ok = (r) => assert.equal(r.status, 0, r.stderr + r.stdout);
+  const idOf = (r) => /sent to b: (\S+)/.exec(r.stdout)[1];
+  const one = idOf(hud(roots.a, ["mail", "send", "b", "First"], env, "One.\n"));
+  const two = idOf(hud(roots.a, ["mail", "send", "b", "Second"], env, "Two.\n"));
+  ok(hud(roots.a, ["remote", "push"], env));
+  ok(hud(roots.b, ["remote", "pull"], env));
+
+  const read = hud(roots.b, ["mail", "read", one], env);
+  ok(read);
+  assert.match(read.stdout, /One\./);
+
+  const empty = hud(roots.b, ["mail", "done", one, "-"], env, "");
+  assert.notEqual(empty.status, 0, "a bare - with an empty stdin is refused");
+  assert.match(empty.stderr, /stdin/);
+  assert.equal(fs.existsSync(path.join(roots.b, "mail", "done", "a", `${one}.md`)), false, "nothing marked done");
+
+  ok(hud(roots.b, ["mail", "done", one, "-"], env, "Folded both boards.\nSee the note.\n"));
+  const reply = fs.readFileSync(path.join(roots.b, "mail", "done", "a", `${one}.md`), "utf8");
+  assert.match(reply, /Folded both boards\.\nSee the note\./);
+  assert.doesNotMatch(reply, /^-$/m);
+
+  // A note that merely contains a dash is still taken literally.
+  ok(hud(roots.b, ["mail", "done", two, "-", "and", "more"], env));
+  assert.match(fs.readFileSync(path.join(roots.b, "mail", "done", "a", `${two}.md`), "utf8"), /- and more/);
+});
+
 test("hud mail with no [remote] host says so and the hook stays silent", (t) => {
   const root = tmp(t, "solo");
   const r = hud(root, ["mail"], { HUD_REMOTE_CACHE: tmp(t, "cache") });
