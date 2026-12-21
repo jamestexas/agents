@@ -382,7 +382,8 @@ function claimLine(v) {
 const claimsFile = (state) => live(state, 'claim').map((x) => `${claimLine(x.entry)}\n`).join('');
 const json = (v) => `${JSON.stringify(v, null, 2)}\n`;
 
-/** The files an agent's entries render to: [[run-relative path, contents]]. */
+/** The files an agent's entries render to: [[run-relative path, contents]].
+ * A null content removes an optional artifact withdrawn from the live entries. */
 export function render(run, agent, role) {
   const state = load(run, agent);
   if (role === 'questions') {
@@ -418,7 +419,7 @@ export function render(run, agent, role) {
       ['work/triage.md', triage],
       ['work/findings.json', json(live(state, 'finding').map((x) => x.entry))],
       ['work/dimensions.json', json(dimensions)],
-      ...(shape ? [['work/shape.json', json({ shape })]] : []),
+      ['work/shape.json', shape ? json({ shape }) : null],
     ];
   }
   throw new Error(`no renderer for role ${role}`);

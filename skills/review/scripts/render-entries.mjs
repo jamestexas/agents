@@ -3,7 +3,7 @@
 // agent's structured entries (entries.mjs), so merge-decisions.mjs, check.mjs
 // and render.mjs read what they always read. Writes only that agent's files,
 // each through a temporary sibling and a rename, and prints one JSON line:
-// {"agent", "written": [run-relative paths]}. Deterministic: the same entries
+// {"agent", "written": [run-relative paths], "removed"?: [paths]}. Deterministic: the same entries
 // always render the same bytes. It renders what is recorded; whether that is
 // complete is `record.mjs status`'s answer, asked first.
 //
@@ -25,12 +25,15 @@ function main(argv) {
     const files = render(run, agent, role);
     for (const [rel, text] of files) {
       const out = path.join(run, rel);
+      if (text === null) { fs.rmSync(out, { force: true }); continue; }
       fs.mkdirSync(path.dirname(out), { recursive: true });
       const tmp = `${out}.${process.pid}.tmp`;
       fs.writeFileSync(tmp, text);
       fs.renameSync(tmp, out);
     }
-    console.log(JSON.stringify({ agent, written: files.map(([rel]) => rel) }));
+    const written = files.filter(([, text]) => text !== null).map(([rel]) => rel);
+    const removed = files.filter(([, text]) => text === null).map(([rel]) => rel);
+    console.log(JSON.stringify({ agent, written, ...(removed.length ? { removed } : {}) }));
     return 0;
   } catch (e) {
     console.error(`render-entries: ${e.message}`);

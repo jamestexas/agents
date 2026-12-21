@@ -337,3 +337,24 @@ test('usage errors exit 2', (t) => {
   assert.equal(ctx.node(path.join(scripts, 'render-entries.mjs'), []).status, 2);
   assert.equal(ctx.node(path.join(scripts, 'render-entries.mjs'), [ctx.run, '--agent', 'reader-zzz']).status, 1);
 });
+
+test('withdrawing shape removes its previously rendered file without touching other output', (t) => {
+  const ctx = setup(t);
+  ctx.upTo('refute');
+  ctx.replay('triage');
+  ctx.render('triage');
+  const findings = ctx.read('work/findings.json');
+  const history = ctx.entriesOf('triage');
+  assert.equal(ctx.exists('work/shape.json'), true);
+  ctx.record('triage', 'withdraw', { verb: 'shape', key: 'shape' });
+  assert.match(ctx.status('triage', 1).stdout, /shape still needs a value/);
+  ctx.render('triage');
+  assert.equal(ctx.exists('work/shape.json'), false);
+  assert.equal(ctx.read('work/findings.json'), findings);
+  assert.ok(ctx.entriesOf('triage').startsWith(history));
+  ctx.render('triage'); // removal is idempotent
+  assert.equal(ctx.exists('work/shape.json'), false);
+  ctx.record('triage', 'shape', { shape: 'refactor' });
+  ctx.render('triage');
+  assert.deepEqual(JSON.parse(ctx.read('work/shape.json')), { shape: 'refactor' });
+});
