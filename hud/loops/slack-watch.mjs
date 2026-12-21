@@ -73,6 +73,7 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { ackStart, addSource, askOutcome, danglingAcks, normRef, settleAsk, settleAttempts } from "../review-sources.mjs";
+import { expandHome } from "../loop/config.mjs";
 import { readState } from "../loop/state.mjs";
 import { readJSON } from "../readjson.mjs";
 import { admits, applyEmailReads, applyProfiles, authorsToLookUp, loadCache, refreshCommands, saveCache, senderWarnings, sendersConfig, vipSet } from "./slack-senders.mjs";
@@ -618,6 +619,9 @@ export function forOperator(info, { login, teams }) {
   return (info.requested ?? []).some((q) => (me && String(q).toLowerCase() === me) || want.has(teamKey(q)));
 }
 
+/** The hud command the watch runs: the config's "hud" (a leading ~/ is the home directory), else hud on PATH. */
+export const hudCommand = (cfg) => expandHome(cfg?.hud) || "hud";
+
 /** Handles one item; leaves done/<key>.json. */
 export async function act({
   root,
@@ -634,7 +638,7 @@ export async function act({
 }) {
   const cfg = typeof config === "string" ? readJSON(config) : config;
   if (!cfg) throw new Error(`no watch config at ${config}`);
-  const hud = runHud ?? ((args) => exec([cfg.hud ?? "hud", ...args], { cwd: root, env: { HUD_ROOT: root } }));
+  const hud = runHud ?? ((args) => exec([hudCommand(cfg), ...args], { cwd: root, env: { HUD_ROOT: root } }));
   const threadsDir = dirOf(root, name, "threads");
   const threadFile = (channel, ts) => path.join(threadsDir, `${safe(`${channel}-${ts}`)}.json`);
   // A reply's PRs are the watched thread's, which the request act recorded;

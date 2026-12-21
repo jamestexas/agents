@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { act, advanceCursors, detectorArgv, discover, HISTORY_PAGES, historyHits, parseChannelRead, parseHits, prInfoFrom, prStateFrom, refsIn, toItems } from "../loops/slack-watch.mjs";
+import { act, advanceCursors, detectorArgv, discover, HISTORY_PAGES, hudCommand, historyHits, parseChannelRead, parseHits, prInfoFrom, prStateFrom, refsIn, toItems } from "../loops/slack-watch.mjs";
 import { validateDef } from "../loop.mjs";
 
 const CONFIG = {
@@ -554,4 +554,10 @@ test("discover after a long stop: requests posted while stopped are found, and t
   assert.deepEqual(items.map((i) => i.refs), ["o/r#7", "o/r#8"]);
   const saved = JSON.parse(fs.readFileSync(path.join(r, "watch", "w", "cursors.json"), "utf8"));
   assert.equal(saved.requests, "1765320000.000002");
+});
+
+test("the watch config's hud path may start with ~/; unset, it is hud on PATH", () => {
+  assert.equal(hudCommand({ hud: "~/.local/bin/hud" }), path.join(os.homedir(), ".local/bin/hud"));
+  assert.equal(hudCommand({ hud: "/opt/hud/hud" }), "/opt/hud/hud");
+  assert.equal(hudCommand({}), "hud");
 });

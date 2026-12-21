@@ -1244,6 +1244,10 @@ and the config:
 }
 ```
 
+`hud` is the command the watch runs for the review loop: `hud` on `PATH` when
+unset, or a path, where a leading `~/` is your home directory
+(`"~/.local/bin/hud"`), so the config needs no absolute home path.
+
 ### Who an ask counts from
 
 `senders` (slack-senders.mjs) decides which messages are asks:
