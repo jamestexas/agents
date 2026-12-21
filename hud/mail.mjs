@@ -26,7 +26,7 @@
 //                                  the fast poller (default every 5s); one per
 //                                  host, held by a lock
 //   hud mail show <id>
-//   hud mail done <id> [note...]
+//   hud mail done <id> [note... | -]       "-" reads the reply from stdin
 //   hud mail --hook                the SessionStart text; silent when empty
 //   hud mail --hook --event prompt|stop [--session <name>]
 //                                  UserPromptSubmit / Stop hook output for one
@@ -867,7 +867,8 @@ async function main(argv) {
   }
   if (verb === "poll") return pollMain(ctx, args);
   if (verb === "watch") return watchMain(ctx, args);
-  if (verb === "show") {
+  // `read` is what people reach for; `show` is the verb.
+  if (verb === "show" || verb === "read") {
     const m = show({ ...ctx, id: args[0] ?? "" });
     const who = m.fromSession ? `${m.from}/${m.fromSession}` : m.from;
     process.stdout.write(`From ${who}${m.toSession ? ` to ${ctx.host}/${m.toSession}` : ""}, ${m.date}: ${m.subject}\n\n${m.body}`);
@@ -875,7 +876,15 @@ async function main(argv) {
   }
   if (verb === "done") {
     const [id, ...words] = args;
-    const d = done({ ...ctx, id: id ?? "", note: words.join(" ") });
+    // A lone "-" reads the reply from stdin, as `send` reads its body. Sent
+    // literally it closes the mail with a reply of "-", so an empty stdin is
+    // refused before anything is marked done.
+    let note = words.join(" ");
+    if (words.length === 1 && words[0] === "-") {
+      note = readStdin();
+      if (!note.trim()) throw new Error('done <id> - reads the reply from stdin, and stdin was empty; nothing marked done');
+    }
+    const d = done({ ...ctx, id: id ?? "", note });
     const up = await uploadNow(ctx, d.path);
     process.stdout.write(
       up.ok

@@ -733,8 +733,9 @@ the other: a handoff that can wait until the other side next starts a session.
 ```
 echo "Fold the two CES boards; details below." | hud mail send laptop "Board cleanup"
 hud mail                 # what is waiting here, what this host sent, and its state
-hud mail show <id>
+hud mail show <id>       # `read` works too
 hud mail done <id> "Folded; see projects/ces/boards/ces-in-depth."
+printf 'Folded.\nDetails: ...\n' | hud mail done <id> -   # a longer reply from stdin
 ```
 
 A message is `mail/to-<host>/<id>.md` in the sender's tree. The receiver reads it
