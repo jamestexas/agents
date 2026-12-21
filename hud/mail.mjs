@@ -752,6 +752,8 @@ async function pollMain(ctx, args) {
     return;
   }
   let lastFailed = false;
+  const { codeWatcher } = await import("./code-change.mjs");
+  const codeChanged = codeWatcher();
   await withLock(
     path.join(remoteCacheBase(), `mail-poll-${ctx.host}.lock`),
     async () => {
@@ -772,6 +774,11 @@ async function pollMain(ctx, args) {
         }
         if (once) {
           if (r.status !== "ok") process.exitCode = 1;
+          return;
+        }
+        const why = codeChanged();
+        if (why) {
+          process.stdout.write(why);
           return;
         }
         await new Promise((res) => setTimeout(res, interval * 1000));

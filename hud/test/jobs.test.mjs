@@ -241,6 +241,22 @@ test("a failing command is recorded by its name and exit code; its stderr goes t
   assert.match(err, /went wrong/);
 });
 
+test("a long-running job exits 0 after a pass once its hud code changed, so its supervisor restarts it on the new code", async (t) => {
+  const root = tree(t, {
+    "loops/reviews.json": LOOP,
+    [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["hello", "reviews"]\n[jobs.hello]\nkind = "command"\nevery = "5m"\ncmd = ["node", "-e", "console.log(1)"]\n',
+  });
+  const { jobs } = loadJobs(root);
+  const codeChanged = () => "hud code changed under x; exiting\n";
+  const out = [];
+  // Not --once: without the code check each of these would run forever.
+  assert.equal(await runJob(root, jobs.get("hello"), { stdout: (s) => out.push(s), codeChanged }), 0);
+  assert.match(out.join(""), /hud code changed/);
+  assert.equal(readHeartbeat(root, "hello").runs, 1);
+  assert.equal(await runJob(root, jobs.get("reviews"), { stdout: () => {}, codeChanged }), 0);
+  assert.equal(readHeartbeat(root, "reviews").runs, 1);
+});
+
 test("a loop job runs its loop pass by pass, and the heartbeat records each pass", async (t) => {
   const root = tree(t, { "loops/reviews.json": LOOP, [CONFIG_LOCAL_TOML]: '[jobs]\nrun = ["reviews"]\n' });
   const { jobs } = loadJobs(root);

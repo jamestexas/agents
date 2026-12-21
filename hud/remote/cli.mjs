@@ -32,6 +32,7 @@ import { archive, archiveDay, fetchArchive, listArchives } from "./archive.mjs";
 import { openBackend } from "./backend.mjs";
 import { remoteCacheBase, remoteCacheDir, remoteConfig } from "./config.mjs";
 import { pull, push, restore } from "./sync.mjs";
+import { codeWatcher } from "../code-change.mjs";
 
 const DEFAULT_INTERVAL_S = 60;
 
@@ -268,6 +269,7 @@ async function main(argv) {
     process.stderr.write("hud remote run: --interval must be at least 5 seconds\n");
     return 2;
   }
+  const codeChanged = codeWatcher();
   for (;;) {
     // Re-read the config each cycle, as the server does per request, so an
     // edited hud.local.toml takes effect without restarting the loop.
@@ -276,6 +278,12 @@ async function main(argv) {
     const okPull = await doPull(cycle, false);
     const okArchive = await doArchive(cycle, false, { daily: true });
     if (flag("--once")) return okPush && okPull && okArchive ? 0 : 1;
+    // The config is re-read each cycle; the code is not, so exit for a restart.
+    const why = codeChanged();
+    if (why) {
+      process.stdout.write(why);
+      return 0;
+    }
     await new Promise((r) => setTimeout(r, interval * 1000));
   }
 }

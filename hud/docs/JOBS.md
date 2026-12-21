@@ -135,6 +135,25 @@ one's leftovers: SIGTERM first, then SIGKILL after the job's `stop_grace`, on
 a stop and on a run that outlasts its `every` alike, so a command that ignores
 TERM cannot outlive its runner.
 
+### Picking up new code
+
+A job's runner is one node process that loads its code when it starts, so
+updating the checkout (a `git pull`, a fast-forward) does not reach a job
+that is already running. Under a service manager a runner notices for
+itself: after each cycle it compares the hud code on disk with the code it
+started with, and on a difference it logs `hud code changed under <dir> ...`
+and exits 0. The unit starts it again (`Restart=always`, `KeepAlive`) on the
+new code, `RestartSec` or `ThrottleInterval` later. A loop waits until no
+act is in flight, since an act's exit handler lives in the runner. `hud
+remote run`, `hud mail poll` and `hud loop run` do the same, under a `sync`,
+`mail` or `loop` job or an older unit alike. The server does not: restart
+`serve` (or `hud stop`, `hud start`) to serve new code.
+
+"Under a service manager" is read from the environment: systemd's
+`INVOCATION_ID`, or a hud launchd label in `XPC_SERVICE_NAME`. Run by hand in
+a terminal, nothing would start a job again, so it never exits for this.
+`HUD_RESTART_ON_CODE_CHANGE=0` turns the check off and `=1` forces it on.
+
 ### What start and restart refuse
 
 `restart` is checked like `start`: a service manager's restart starts a

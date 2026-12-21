@@ -400,6 +400,11 @@ hud remote archive --list         # this host's archives
 hud remote archive --get [<day>] --to <file>   # one archive (the newest without <day>)
 ```
 
+`run` re-reads the config each cycle but not its code. Under systemd or a
+hud launchd agent it exits 0 after a cycle once the hud code on disk has
+changed, so the unit restarts it on the new code; by hand in a terminal it
+keeps going. See "Picking up new code" in [JOBS.md](JOBS.md).
+
 `restore` is the first-boot step on a machine whose home disk is new: write
 `hud.local.toml` (restore needs it to find the remote), then
 `hud remote restore <this host>`. Unlike `pull`, its target is a working tree,
