@@ -41,7 +41,9 @@ candidates, triage and teaching artifacts are retained, with three more ledger
 rows for an explicit 2/2/2 reader partition. Evidence placeholders are expanded
 to synthetic files; the unavailable deployment and deep-skip questions carry
 manifest tags; reader/refute claim IDs have the prompt's naming shape; triage
-adds the dimension sweep and shape. The call-order claim is a claim about the
+adds the dimension sweep and shape. Each reader's claims are on its own rows
+(`reader-probes-1` settles row 4), and refute gives every candidate a verdict, as
+`record.mjs status` requires. The call-order claim is a claim about the
 synthetic diff text, not a claim that code was executed. No production HUD data
 was read or copied. Paths, authors, head and repository are synthetic.
 

@@ -24,7 +24,7 @@
       { "verb": "decide", "entry": { "row": 3, "decision": "Yes — 1k via `config.go:41`.", "candidate": "helper could be generic" } }
     ],
     "reader-probes": [
-      { "verb": "claim", "entry": { "id": "reader-probes-1", "class": "RAN", "text": "modmap impact lists 3 consumers of handler", "source": "probes/go-graph/modmap-impact.out", "row": 1, "kind": "history" } },
+      { "verb": "claim", "entry": { "id": "reader-probes-1", "class": "RAN", "text": "modmap impact lists 3 consumers of handler", "source": "probes/go-graph/modmap-impact.out", "row": 4, "kind": "history" } },
       { "verb": "decide", "entry": { "row": 4, "decision": "No — callers are reached (`probes/go-graph/modmap-impact.out`); rerun deep." } },
       { "verb": "claim", "entry": { "id": "reader-probes-2", "class": "ASSUMED", "text": "staging includes base sha", "source": "probes/deploy/staging.out UNAVAILABLE", "row": 2, "kind": "history" } },
       { "verb": "decide", "entry": { "row": 2, "decision": "**Unresolved** — deploy probe UNAVAILABLE (`probes/deploy/staging.err`)." } }
@@ -36,6 +36,8 @@
     ],
     "refute": [
       { "verb": "refute", "entry": { "finding": "parse before signature check", "verdict": "stands", "why": "re-read `git/diff.patch` hunk 1; order unchanged" } },
+      { "verb": "refute", "entry": { "finding": "helper could be generic", "verdict": "stands", "why": "re-read `git/diff.patch` hunk 1; the helper has one call site" } },
+      { "verb": "refute", "entry": { "finding": "naming inconsistent", "verdict": "stands", "why": "re-read `pr/context.json` title; wording unchanged" } },
       { "verb": "claim", "entry": { "id": "refute-1", "class": "READ", "kind": "text", "text": "Call order is unchanged in the diff", "source": "git/diff.patch hunk 1", "row": 1 } }
     ],
     "triage": [

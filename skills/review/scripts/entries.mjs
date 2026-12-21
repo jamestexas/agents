@@ -247,15 +247,9 @@ export function validate(run, agent, role, verb, entry) {
     else for (const s of sources) { const m = unheld(run, s.trim().split(/\s+/)[0], probes); if (m) no(`source ${m}`); }
     row();
     if (isRowNum(entry.row)) {
-      // A reader decides only its assigned rows, but a claim may name any
-      // ledger row it rests on: the default cassette's reader-probes-1 is
-      // about row 1, assigned to reader-git. The claim stays in this agent's
-      // own file under its own id, so no other agent's entry is touched.
-      if (role === 'reader') {
-        const rows = ledgerRows(run);
-        if (rows === null) no('work/ledger.md is missing');
-        else if (!rows.has(entry.row)) no(`row ${entry.row} is not a ledger row`);
-      }
+      // A reader's claims, like its decisions, stay on its assigned rows: the
+      // prompt forbids widening scope to a question nobody assigned it.
+      if (role === 'reader' && !assignedRows(run, agent).includes(entry.row)) no(`row ${entry.row} is not assigned to ${agent}`);
       if (role === 'refute') {
         const c = candidates(run);
         if (c.error) no(c.error);
