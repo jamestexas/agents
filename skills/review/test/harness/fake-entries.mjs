@@ -15,6 +15,9 @@ function main([id,fixture,run,shape='default']){
     const r=spawnSync(process.execPath,[path.resolve(import.meta.dirname,'../../scripts/record.mjs'),verb,run,'--agent',id],{input:JSON.stringify(entry),encoding:'utf8',env:process.env});
     if(r.status!==0)throw new Error(r.stderr);
   }
+  // A finished agent says so, last: status passing is not completion.
+  const ready=spawnSync(process.execPath,[path.resolve(import.meta.dirname,'../../adapter/ready.mjs'),run,'--agent',id],{encoding:'utf8',env:process.env});
+  if(ready.status!==0)throw new Error(`${id} is not ready: ${ready.stdout}${ready.stderr}`);
   console.log(JSON.stringify({agent:id,recorded:calls.length}));
 }
 if(process.argv[1]&&fs.realpathSync(process.argv[1])===fileURLToPath(import.meta.url))try{main(process.argv.slice(2));}catch(e){console.error(e.message);process.exitCode=1;}

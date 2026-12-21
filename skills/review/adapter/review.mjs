@@ -5,7 +5,7 @@ import path from 'node:path';
 import {randomUUID} from 'node:crypto';
 import {plan} from '../engine/plan.mjs';
 import {loadDefinition,jobs} from '../engine/definition.mjs';
-import {skill,read,json,write,writeJSON,command,script,state,events,record} from './io.mjs';
+import {skill,read,json,write,command,script,state,events,record,finished} from './io.mjs';
 import {preparePrompt,handover} from './steps.mjs';
 const stop=reason=>({action:'stop',reason});
 function parse(args) {
@@ -64,7 +64,11 @@ export function start(args){
       write(path.join(c.run,'work/handover.md'),`No new review ran. ${reused.stdout.trim()}\n\n${read(path.join(c.run,'work/handover.md'))}`);
       return {action:'done',run:c.run,handover_file:'work/handover.md'};
     }
-    return stop('re-review requires stage 1b; use the old procedure');
+    // Starting over after a run that produced no review has no reviewed
+    // sequence yet either; say which run this is rather than call it a re-review.
+    return stop(['failed','abandoned'].includes(old.phase)
+      ?`the last run here ${old.phase} (${old.failed??old.abandoned}); starting over after it requires stage 1b; use the old procedure`
+      :'re-review requires stage 1b; use the old procedure');
   }
   if(!old){
     const head=command(['gh','pr','view',String(c.number),'-R',c.repo,'--json','headRefOid','--jq','.headRefOid'],{accept:[0,1,99,null]}).stdout.trim();
@@ -74,7 +78,17 @@ export function start(args){
     let found=[];try{found=JSON.parse(elsewhere.stdout);}catch{}
     if(found.length)return stop(`already reviewed elsewhere: ${JSON.stringify(found)}; use the old procedure with --again`);
   }
-  state(c.run,'init','--pending','--new',`pr=${c.pr}`,`mode=${old?.mode??c.mode}`);
+  try{state(c.run,'init','--pending','--new',`pr=${c.pr}`,`mode=${old?.mode??c.mode}`);}
+  catch(e){
+    // state.mjs refuses to start over a run that is open and not yet stale.
+    // Its own caller starting again gets the current action: that call is no
+    // replay of the pending one once auto-light has changed the mode. Any
+    // other caller stands down with state.mjs's reason.
+    const live=json(path.join(c.run,'state.json'));
+    if(e.status!==1||!live?.engine_config||live.ended)throw e;
+    if(live.owner?.session_id&&live.owner.session_id!==process.env.CLAUDE_CODE_SESSION_ID)return stop(e.message.replace(/^state\.mjs: /,'').trim());
+    return next(c.run);
+  }
   if(!json(path.join(c.run,'state.json'))?.engine_config){
     c.run_id=randomUUID();record(c.run,'engine-start',c);
     fs.rmSync(path.join(c.run,'evidence.exit'),{force:true});
@@ -87,13 +101,18 @@ export function next(directory){
   const c=s.engine_config;
   if(['failed','abandoned'].includes(s.phase))return {...stop(s.failed??s.abandoned),run,handover_file:'work/handover.md'};
   if(s.owner?.session_id && process.env.CLAUDE_CODE_SESSION_ID!==s.owner.session_id)return stop('run belongs to another session; use start for existing stale takeover');
+  // The planner's cursor is an index into the phases selected below, so a
+  // condition may only add or drop phases the cursor has not reached when it
+  // is decided. fast is fixed at start. bypass is decided by init (auto-light)
+  // and at the latest by settle-close (zero candidates): later phases only.
+  const source=json(path.join(skill,'adapter/definition.json')),fast=c.mode==='fast';
+  const decided=source.phases.findIndex(p=>p.name==='settle-close');
+  if(decided<0||source.phases.some((p,i)=>i<=decided&&[p.when,p.unless].includes('bypass')))throw new Error('definition: bypass may only select phases after settle-close');
   let result;
   for(let count=0;count<100;count++){
     const current=json(path.join(run,'state.json'));
-    const fast=c.mode==='fast';
     const bypass=fast||current.mode==='light'||current.outputs?.settle?.rows===0;
     const conditions={fast,bypass};
-    const source=json(path.join(skill,'adapter/definition.json'));
     const selected=source.phases.filter(p=>(!p.when||conditions[p.when])&&(!p.unless||!conditions[p.unless]));
     const definition={version:1,phases:selected.map(p=>{
       if(p.step)return {name:p.name,kind:'command',argv:[process.execPath,path.join(skill,'adapter/step.mjs'),run,p.step]};
@@ -110,17 +129,19 @@ export function next(directory){
         return {id:g.id,prompt_file:`work/prompts/${g.id}.md`,model:null,effort:null,files:completion,owned};
       })};
     })};
-    const file=path.join(run,'work/engine-definition.json');writeJSON(file,definition);
+    // The planner loads files; a call that only waits leaves this one as it is.
+    const file=path.join(run,'work/engine-definition.json'),text=JSON.stringify(definition,null,2)+'\n';
+    if(read(file)!==text)write(file,text);
     const d=loadDefinition([file]);const log=events(run);
     const files=[];
     for(const p of d.phases.filter(p=>['task','exec'].includes(p.kind))){
-      // Only an emitted phase may complete; leftover markdown is never a
-      // substitute for the current agent's structured status.
+      // Only an emitted phase may complete. A structured agent completes by
+      // its own ready step over entries that pass status: leftover markdown
+      // is no substitute, and neither is status passing while it still records.
       if(current.engine?.tasks?.[p.name]?.status!=='running')continue;
       for(const j of jobs(p))for(const f of j.files){
         if(f.startsWith('work/entries-ready/')){
-          const status=script('record.mjs',['status',run,'--agent',j.id],{accept:[0,1]});
-          if(status.status===0){script('render-entries.mjs',[run,'--agent',j.id]);files.push(f);}
+          if(finished(run,j.id)){script('render-entries.mjs',[run,'--agent',j.id]);files.push(f);}
         }else if(f==='work/explain.ready'?fs.existsSync(path.join(c.prdir,'explain.md')):fs.existsSync(path.join(run,f)))files.push(f);
       }
     }

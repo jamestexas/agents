@@ -291,7 +291,14 @@ const takeOverStale = ({ repo, pr, mode, fresh }) => {
       append('output', { phase: p, file, rows: count(fs.readFileSync(path.join(run, file), 'utf8')) });
     }
     const o = owner();
-    append('resume', { phase: s.phase, idle_m, ...(o ? { owner: o } : {}) });
+    // An engine run acts on a takeover through this event: the adapter hands
+    // the latest resume id to the planner, which restarts missing work once per
+    // id. Ids hash the data, so a second takeover in the same phase with the
+    // same idle minutes and owner would be dropped as a replay and re-dispatch
+    // nothing. `n`, the run's takeover count, makes each one its own event. A
+    // pre-engine run acts on the plan printed below and keeps its event shape.
+    const n = s.engine_config ? { n: (s.resumed?.length ?? 0) + 1 } : {};
+    append('resume', { phase: s.phase, idle_m, ...(o ? { owner: o } : {}), ...n });
     return { ...plan, idle_m };
   }
   const reason = `stale: no activity for ${idle_m}m`;

@@ -57,8 +57,9 @@ one reader's decision and proves the ledger gate fails. That fixed test remains 
 
 `node test/harness/drive.mjs <shape> <temporary-directory>` drives the public
 review CLI with fake gh and isolated HOME/HUD_ROOT. Structured phases use
-`fake-entries.mjs` and the entries fixture through record.mjs; explain/teach
-use the file cassette. Shape-specific prose is in cassettes/variants.json.
+`fake-entries.mjs` and the entries fixture through record.mjs, and finish as
+a real agent must, with `adapter/ready.mjs` last; explain/teach use the file
+cassette. Shape-specific prose is in cassettes/variants.json.
 The driver writes result.json containing actions, final state, check text and
 review.md. It never executes the emitted evidence argv against GitHub.
 
@@ -71,12 +72,19 @@ shared cassette corrections, not from the adapter. Timestamps and paths are
 normalized for comparison.
 
 `--kill <phase>/dispatch` and `--kill <phase>/closing` kill a caller process
-with SIGKILL at the phase boundary. Every next is a fresh subprocess. Dispatch
-recovery uses state.mjs's existing stale takeover (the test sets its stale
-threshold negative instead of sleeping). Standalone resume shapes additionally
-assert their golden action projection; the evidence case restores the actual
-journal prefix before questions opens. These tests do not claim recovery at
-every internal instruction or cancellation of old agents.
+with SIGKILL at the phase boundary, once next has handed it an action; the
+action dies with it and is never read back. Every next is a fresh subprocess.
+Both sides recover as a new caller would: `start` again, through state.mjs's
+existing stale takeover (the test sets its stale threshold negative instead of
+sleeping). That call must itself return the lost work; a wait would only reach
+the same end later through the budget's retry. The launches the callers acted
+on are then compared with the default golden, so a kill may neither repeat nor
+skip one. The exception is `pending/closing`: a run stale in pending is
+abandoned and started again (resume-pending.json), which runs evidence twice.
+Standalone resume shapes additionally assert their golden action projection;
+the evidence case restores the actual journal prefix before questions opens.
+These tests do not claim recovery at every internal instruction, a kill inside
+next, or cancellation of old agents.
 
 The generic engine is unchanged. The remaining judgment branches (notably
 gate repair) are recorded in docs/engine.md; action projection is not a claim

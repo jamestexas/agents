@@ -16,8 +16,10 @@
 // same key replaces the older. History is never rewritten.
 //
 // `status` prints `complete` and exits 0 when the agent's required entries are
-// all there; otherwise it prints each `open:` line and exits 1. That is the
-// phase's completion signal, in place of an output file existing.
+// all there; otherwise it prints each `open:` line and exits 1. It says the
+// entries are complete, not that the agent has stopped recording, so a phase
+// closes on the agent's own last step (adapter/ready.mjs) over a passing
+// status. Together those stand in for an output file existing.
 //
 // Isolation: a call is scoped to one agent id. It reads the run's shared
 // inputs and that agent's own entries, and prints nothing from another
