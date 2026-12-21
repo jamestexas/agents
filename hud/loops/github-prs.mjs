@@ -936,20 +936,34 @@ function writeWait(file, rec) {
   fs.renameSync(tmp, file);
 }
 
-/** One GraphQL call, retried twice on GitHub's own 502/503/504, a few seconds apart. */
-async function graphql(args, tries = 3) {
+/**
+ * One GraphQL call, retried twice a few seconds apart on GitHub's own
+ * 502/503/504 and on an answer that is not JSON (gh can hand back an empty or
+ * truncated body), which then fails as a GhError naming the status and size
+ * rather than a bare "unexpected end of JSON input".
+ */
+export async function graphql(args, { tries = 3, call = ghApi, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
   for (let i = 1; ; i++) {
     try {
-      return await graphqlOnce(args);
+      return await graphqlOnce(args, call);
     } catch (e) {
-      if (i >= tries || !([502, 503, 504].includes(e.response?.status) || /HTTP 50[234]/.test(e.message))) throw e;
-      await new Promise((r) => setTimeout(r, 3000 * i));
+      const transient = e.notJson === true || [502, 503, 504].includes(e.response?.status) || /HTTP 50[234]/.test(e.message);
+      if (i >= tries || !transient) throw e;
+      await sleep(3000 * i);
     }
   }
 }
 
-async function graphqlOnce(args) {
-  return JSON.parse((await ghApi(args)).body).data;
+async function graphqlOnce(args, call = ghApi) {
+  const res = await call(args);
+  try {
+    return JSON.parse(res.body).data;
+  } catch {
+    const bytes = Buffer.byteLength(String(res.body ?? ""));
+    const e = new GhError({ args, ...res, stderr: "" }, `GraphQL answered${res.status ? ` HTTP ${res.status}` : ""} with ${bytes} bytes that are not JSON`);
+    e.notJson = true;
+    throw e;
+  }
 }
 
 /** Counts a call and the points GraphQL charged for it (its `rateLimit { cost }`). */
@@ -990,7 +1004,7 @@ function gh({ q, pr }, { followup = false, ci = false, since = null, account = n
     const [, owner, name, number] = PR_REF.exec(pr);
     args = ["api", "graphql", "-f", `query=${oneQuery({ followup, ci })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
   } else return searchAll(since ? `${q} updated:>=${String(since).replace(/\.\d{3}Z$/, "Z")}` : q, { followup, ci, account, first: since ? SINCE_PAGE : PAGE });
-  return graphqlOnce(args).then((data) => {
+  return graphql(args).then((data) => {
     const one = data?.repository?.pullRequest;
     // A closed or merged pull request is not a candidate, the same as a search for open ones.
     return { viewer: data?.viewer, search: { nodes: one && one.state !== "MERGED" && one.state !== "CLOSED" ? [one] : [] } };

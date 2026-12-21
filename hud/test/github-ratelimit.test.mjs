@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { GhError, MAX_WAIT_S, SECONDARY_WAIT_S, ghMessage, main, rateLimitOf, splitInclude, splitPages } from "../loops/github-prs.mjs";
+import { GhError, MAX_WAIT_S, SECONDARY_WAIT_S, ghMessage, graphql, main, rateLimitOf, splitInclude, splitPages } from "../loops/github-prs.mjs";
 import { tick } from "../loop/tick.mjs";
 import { statusText } from "../loop/report.mjs";
 
@@ -275,4 +275,30 @@ test("the reserve guard acts on a 0 kept from an earlier pass, though the latest
   fs.writeFileSync(path.join(dir, "graphql-quota.json"), JSON.stringify([{ remaining: 0, limit: 5000, reset: ZERO_RESET }]));
   const deps = { search: async () => ({ viewer: { login: "me" }, search: { nodes: [] } }), members: async () => [], quota: async () => ({ remaining: 4011, limit: 5000, reset: RESET }), waitFile: file, now: () => NOW };
   await assert.rejects(main(["--query", "q"], deps), /GitHub GraphQL budget low: 0 of 5000 left until 12:27 UTC/);
+});
+
+// ------------------------------------------------- a truncated GraphQL answer
+
+test("graphql retries an answer that is not JSON (gh's truncated or empty body), and names it when it gives up", async () => {
+  const waits = [];
+  const sleep = async (ms) => { waits.push(ms); };
+  const answers = [{ status: 200, headers: {}, body: "" }, { status: 200, headers: {}, body: '{"data":{"viewer":{"lo' }, { status: 200, headers: {}, body: '{"data":{"viewer":{"login":"octo-cat"}}}' }];
+  const calls = [];
+  const call = async (args) => { calls.push(args); return answers[calls.length - 1]; };
+  assert.deepEqual(await graphql(["api", "graphql"], { call, sleep }), { viewer: { login: "octo-cat" } });
+  assert.equal(calls.length, 3);
+  assert.deepEqual(waits, [3000, 6000]);
+
+  const never = async () => ({ status: 502, headers: {}, body: "<html>bad gateway" });
+  await assert.rejects(graphql(["api", "graphql"], { call: never, sleep }), (e) => {
+    assert.ok(e instanceof GhError);
+    assert.equal(e.message, "gh: GraphQL answered HTTP 502 with 17 bytes that are not JSON");
+    return true;
+  });
+
+  // A real error is not retried: gh's own message passes through at once.
+  let n = 0;
+  const notFound = async () => { n += 1; throw new GhError({ args: [], status: 404, headers: {}, body: "", stderr: "gh: Not Found (HTTP 404)" }); };
+  await assert.rejects(graphql(["api", "graphql"], { call: notFound, sleep }), { message: "gh: Not Found (HTTP 404)" });
+  assert.equal(n, 1);
 });
