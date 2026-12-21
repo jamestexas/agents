@@ -50,6 +50,34 @@ was read or copied. Paths, authors, head and repository are synthetic.
 `harness.test.mjs` replays the default cassette through the **existing** state,
 manifest, merge, early-signal, postable, render, check and focus-map commands. It
 asserts the final verdict, recorded outputs/gates and artifacts, then removes
-one reader's decision and proves the ledger gate fails. That fixed test is not
-stage 1's `drive.mjs`: no action loop is implemented. Other shapes are golden
-data only at this stage.
+one reader's decision and proves the ledger gate fails. That fixed test remains the independent legacy baseline. The experimental
+`drive.mjs` below exercises the new adapter separately.
+
+## Experimental adapter driver
+
+`node test/harness/drive.mjs <shape> <temporary-directory>` drives the public
+review CLI with fake gh and isolated HOME/HUD_ROOT. Structured phases use
+`fake-entries.mjs` and the entries fixture through record.mjs; explain/teach
+use the file cassette. Shape-specific prose is in cassettes/variants.json.
+The driver writes result.json containing actions, final state, check text and
+review.md. It never executes the emitted evidence argv against GitHub.
+
+The tests compare external action order, agent IDs/models/effort/prompt paths
+with the original sequence files. The four ordinary shapes also compare
+mechanical command order. Already-ready waits are omitted from this projection;
+missing-output tests advance REVIEW_NOW without sleeping. The default result
+oracle was captured from the independent stage-0 script replay, after #187's
+shared cassette corrections, not from the adapter. Timestamps and paths are
+normalized for comparison.
+
+`--kill <phase>/dispatch` and `--kill <phase>/closing` kill a caller process
+with SIGKILL at the phase boundary. Every next is a fresh subprocess. Dispatch
+recovery uses state.mjs's existing stale takeover (the test sets its stale
+threshold negative instead of sleeping). Standalone resume shapes additionally
+assert their golden action projection; the evidence case restores the actual
+journal prefix before questions opens. These tests do not claim recovery at
+every internal instruction or cancellation of old agents.
+
+The generic engine is unchanged. The remaining judgment branches (notably
+gate repair) are recorded in docs/engine.md; action projection is not a claim
+that each unresolved prose operation in a golden has been implemented.

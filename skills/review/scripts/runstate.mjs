@@ -42,6 +42,8 @@ const open = (s, name, at) => { closeOpen(s, at); s.phases[name] = { started: at
 const addSkipped = (s, list) => { if (list?.length) s.skipped = [...(s.skipped ?? []), ...list]; };
 
 const apply = {
+  'engine-start'(s, d) { s.engine_config = d; },
+  engine(s, d) { s.engine = d; },
   'init-pending'(s, d, at) {
     Object.assign(s, { repo: d.repo ?? null, pr: d.pr ?? null, mode: d.mode ?? 'default', started: at });
     if (d.owner) s.owner = d.owner;

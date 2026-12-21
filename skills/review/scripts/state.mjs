@@ -373,6 +373,29 @@ const printResume = (p) => {
 };
 
 const ops = {
+  // Adapter metadata and planner checkpoints use the existing event writer.
+  // No launch receipts, locks or new journal format.
+  'engine-start'() {
+    kv([]); const s = current();
+    const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (s.phase !== 'pending' || data?.version !== 1 || typeof data.run_id !== 'string'
+        || typeof data.pr !== 'string' || !path.isAbsolute(data.note ?? '')) {
+      console.error('state.mjs engine-start: invalid configuration or phase'); process.exit(2);
+    }
+    if (s.engine_config && JSON.stringify(s.engine_config) !== JSON.stringify(data)) {
+      console.error('state.mjs engine-start: configuration already recorded'); process.exit(1);
+    }
+    append('engine-start', data);
+  },
+  engine() {
+    kv([]); const s = current();
+    const data = JSON.parse(fs.readFileSync(0, 'utf8'));
+    if (!s.engine_config || data?.version !== 1 || data.recovery !== 'phase-boundaries'
+        || data.run_id !== s.engine_config.run_id || !Number.isInteger(data.cursor) || data.cursor < 0) {
+      console.error('state.mjs engine: invalid checkpoint'); process.exit(2);
+    }
+    append('engine', data);
+  },
   init() {
     if (rest[0] === '--pending') {
       rest.shift();

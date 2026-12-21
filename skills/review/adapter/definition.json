@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "phases": [
+    {"name":"evidence","exec":true,"files":["evidence.exit"],"budget_s":null,"retries":0,"timeout":"stop"},
+    {"name":"evidence-ready","step":"evidence-ready"},
+    {"name":"explain","template":"explain","unless":"fast","files":["work/explain.ready"],"budget_s":1800,"retries":0,"timeout":"continue","sidecar":true,"clock":"join"},
+    {"name":"init","step":"init"},
+    {"name":"questions-open","step":"questions-open"},
+    {"name":"questions","template":"questions","files":["work/ledger.md"],"budget_s":1800,"retries":1,"timeout":"stop"},
+    {"name":"questions-close","step":"questions-close"},
+    {"name":"settle-open","step":"settle-open"},
+    {"name":"settle","template":"reader","fanout":true,"budget_s":2700,"retries":1,"timeout":"continue"},
+    {"name":"settle-close","step":"settle-close"},
+    {"name":"early","step":"early"},
+    {"name":"passthrough","step":"passthrough","when":"bypass"},
+    {"name":"refute-open","step":"refute-open","unless":"bypass"},
+    {"name":"refute","template":"refute","unless":"bypass","files":["work/refutations.md"],"owned":["work/refutations.md","work/claims/refute.jsonl","work/refutations.raw.md","work/refutations.json"],"budget_s":1800,"retries":1,"timeout":"stop"},
+    {"name":"refute-close","step":"refute-close","unless":"bypass"},
+    {"name":"triage-open","step":"triage-open","unless":"bypass"},
+    {"name":"triage","template":"triage","unless":"bypass","files":["work/triage.md","work/findings.json"],"owned":["work/triage.md","work/findings.json","work/dimensions.json","work/shape.json"],"budget_s":1800,"retries":1,"timeout":"stop"},
+    {"name":"triage-close","step":"triage-close","unless":"bypass"},
+    {"name":"teach-open","step":"teach-open","unless":"fast"},
+    {"name":"teach","template":"teach","unless":"fast","files":["work/summary.md","work/post.md"],"owned":["work/summary.md","work/post.md","work/teach.md","work/impact.md","work/settlements.json"],"budget_s":1800,"retries":1,"timeout":"stop"},
+    {"name":"teach-close","step":"teach-close","unless":"fast"},
+    {"name":"render","step":"render"},
+    {"name":"finish","step":"finish"},
+    {"name":"join","join":"explain","unless":"fast"},
+    {"name":"focus","step":"focus","unless":"fast"},
+    {"name":"handover","step":"handover"}
+  ]
+}
