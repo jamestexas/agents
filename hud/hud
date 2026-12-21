@@ -2337,6 +2337,30 @@ init_git() {
     fi
 }
 
+# The OS init asks about a service for: macos (launchd), linux (systemd user
+# units, when systemctl is there), or other (nothing to ask). HUD_UNAME stands
+# in for `uname -s` in tests.
+init_os() {
+    case "${HUD_UNAME:-$(uname -s)}" in
+        Darwin) printf 'macos\n' ;;
+        Linux) if command -v systemctl >/dev/null 2>&1; then printf 'linux\n'; else printf 'other\n'; fi ;;
+        *) printf 'other\n' ;;
+    esac
+}
+
+# The tree's [remote], as "<url>\t<host>", or nothing: read from the root init
+# just scaffolded (its hud.local.toml), which may not be the one load_config
+# probed before the root was asked for.
+INIT_REMOTE_PROBE='
+import { pathToFileURL } from "node:url";
+const m = await import(pathToFileURL(process.env.HUD_CFG_SERVER).href);
+const rc = m.remoteConfig(m.loadConfigDetail(m.defaultRoot()).data || {});
+if (rc.url) process.stdout.write(rc.url + "\t" + (rc.host ?? "") + "\n");
+'
+init_remote() {
+    HUD_ROOT="$INIT_ROOT" HUD_CFG_SERVER="$SERVER_JS" node --input-type=module -e "$INIT_REMOTE_PROBE" 2>/dev/null || true
+}
+
 init_closing() {
     local sections_hint="${KNOWN_SECTIONS:-projects playbooks peers inbox archive}"
     printf '\nnext\n'
@@ -2347,9 +2371,22 @@ init_closing() {
     printf '  hud start                  serve it, then open the printed URL\n'
     printf '  hud status                 what it is wired to, and what is grey\n'
     [[ "$INIT_DO_LINK" == yes ]] || printf '  hud link                   put this command on your PATH\n'
-    [[ "$INIT_DO_INSTALL" == yes ]] || printf '  hud install                keep it serving without you (launchd)\n'
+    case "$INIT_OS" in
+        macos) [[ "$INIT_DO_INSTALL" == yes ]] || printf '  hud install                keep it serving without you (launchd)\n' ;;
+        linux) [[ "$INIT_DO_JOBS" == yes ]] || printf '  hud job start --all        keep its jobs running (systemd user units)\n' ;;
+    esac
 
     printf '\nbackup\n'
+    # A tree that already names a [remote] (hud.local.toml, as a setup script
+    # writes it before calling init) is reported as it is, not advised as if
+    # it were local-only.
+    local remote url host
+    remote="$(init_remote)"
+    if [[ -n "$remote" ]]; then
+        url="${remote%%$'\t'*}" host="${remote#*$'\t'}"
+        printf '  This tree syncs to %s as host %s: '"'"'hud remote run'"'"' pushes it\n' "$url" "${host:-(unset: set [remote] host)}"
+        printf '  and keeps a daily archive there ([remote] in %s/hud.local.toml).\n' "$INIT_ROOT"
+    else
     printf '  This tree is local-only: '"'"'hud sync'"'"' commits here and copies it nowhere.\n'
     printf '  init creates no remote and configures no backup — sending notes off this\n'
     printf '  machine is your decision. To push to a private remote:\n\n'
@@ -2357,6 +2394,7 @@ init_closing() {
     printf '      --remote origin --push\n'
     printf '    # then put  [backup] push = true  in %s/hud.local.toml\n\n' "$INIT_ROOT"
     printf '  Or set [backup] cmd there to run a copy command after each sync.\n'
+    fi
 
     printf '\nwhere things go\n'
     printf '  content    %s/{%s}\n' "$INIT_ROOT" "${sections_hint// /,}"
@@ -2404,7 +2442,13 @@ cmd_init() {
 
     INIT_TICKET="$(ask 'ticket url template ({id} is substituted)' "$INIT_TICKET_TEMPLATE")"
     INIT_DO_LINK="$(ask_yn 'put the hud command on your PATH' n)"
-    INIT_DO_INSTALL="$(ask_yn 'install the launchd service' n)"
+    # The service question is the OS's own: launchd on macOS, the jobs'
+    # systemd user units on Linux (as `hud job start` runs them), none else.
+    INIT_OS="$(init_os)" INIT_DO_INSTALL=no INIT_DO_JOBS=no
+    case "$INIT_OS" in
+        macos) INIT_DO_INSTALL="$(ask_yn 'install the launchd service' n)" ;;
+        linux) INIT_DO_JOBS="$(ask_yn 'start the jobs as systemd user units (hud job start --all)' n)" ;;
+    esac
 
     printf '\ndetecting sources (probing, not assuming)\n'
     detect_sources
@@ -2424,7 +2468,10 @@ cmd_init() {
     printf '  %-28s %s\n' 'root' "$INIT_ROOT"
     printf '  %-28s %s\n' 'ticket_url_template' "$INIT_TICKET"
     printf '  %-28s %s\n' 'link the hud command' "$INIT_DO_LINK"
-    printf '  %-28s %s\n' 'install the service' "$INIT_DO_INSTALL"
+    case "$INIT_OS" in
+        macos) printf '  %-28s %s\n' 'install the launchd service' "$INIT_DO_INSTALL" ;;
+        linux) printf '  %-28s %s\n' 'start the jobs as systemd user units' "$INIT_DO_JOBS" ;;
+    esac
 
     printf '\nscaffold at %s\n' "$INIT_ROOT"
     if [[ -e "$INIT_ROOT" ]]; then
@@ -2462,6 +2509,10 @@ cmd_init() {
     if [[ "$INIT_DO_INSTALL" == yes ]]; then
         printf '\n'
         HUD_ROOT="$INIT_ROOT" bash "$MACHINERY_DIR/service/install.sh"
+    fi
+    if [[ "$INIT_DO_JOBS" == yes ]]; then
+        printf '\n'
+        HUD_ROOT="$INIT_ROOT" bash "$MACHINERY_DIR/hud" job start --all
     fi
 
     init_closing

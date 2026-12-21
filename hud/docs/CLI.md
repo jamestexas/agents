@@ -41,7 +41,12 @@ loopback-only.
   overwrite a `hud.toml`, clobber an existing scaffold, create a git remote, or
   accept `/` or `$HOME` as a tree. Those are stated where the reader meets them
   rather than repeated here: see
-  [SOURCES.md](SOURCES.md#what-hud-init-probes-and-what-it-writes).
+  [SOURCES.md](SOURCES.md#what-hud-init-probes-and-what-it-writes). Its
+  service question follows the OS: the launchd service on macOS, the jobs as
+  systemd user units (`hud job start --all`) on Linux when `systemctl` is
+  there, and none elsewhere. Its closing `backup` lines report a `[remote]`
+  already set in `hud.local.toml` (the url and host it syncs to) instead of
+  advising as if the tree were local-only. `--yes` takes every default.
 - **`hud status`** always exits 0, which is a contract rather than an
   oversight; see [STATUS-JSON.md](STATUS-JSON.md#the-exit-code-rule).
 - **`hud pull`** refuses any store it cannot advance without losing something:
