@@ -572,6 +572,16 @@ test("a tick runs the act, and an act that leaves its mark is done", async (t) =
   assert.equal(again.dispatch.length, 0);
 });
 
+test("a leading ~/ in act.env is the home directory, so a loop file needs no absolute home path", async (t) => {
+  const write = "require('fs').mkdirSync('out',{recursive:true});require('fs').writeFileSync('out/'+process.argv[1]+'.json',JSON.stringify({tmp:process.env.GOTMPDIR,mid:process.env.MID,plain:process.env.PLAIN}))";
+  const root = loopTree(t, { act: { cmd: ["node", "-e", write, "{number}"], timeout: "1m", env: { GOTMPDIR: "~/.cache/gotmp", MID: "a~/b", PLAIN: "x" } } });
+  await tickAndSettle(root, [item("o/r#5", { number: 5 })]);
+  const got = JSON.parse(fs.readFileSync(path.join(root, "out/5.json"), "utf8"));
+  assert.equal(got.tmp, path.join(os.homedir(), ".cache/gotmp"));
+  assert.equal(got.mid, "a~/b", "only a leading ~/ expands");
+  assert.equal(got.plain, "x");
+});
+
 test("an act that leaves no mark fails, backs off, and is deadlettered after its attempts", async (t) => {
   const root = loopTree(t, { caps: { per_day: 10, concurrent: 2, attempts: 2 }, act: { cmd: ["node", "-e", "process.exit(3)"], timeout: "1m" } });
   await tickAndSettle(root, [item("a", { number: 1 })]);

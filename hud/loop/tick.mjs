@@ -749,7 +749,9 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   // The generation goes to the act too, so a mark it writes can name the
   // generation it was for (the review skill's follow-up does).
   const env = childEnv(root, { HUD_LOOP_GENERATION: String(item.generation), ...(mode ? { HUD_REVIEW_MODE: mode } : {}) });
-  for (const [k, v] of Object.entries(def.act.env)) env[k] = fill(v, vars);
+  // A leading ~/ is the home directory, as in act.cwd: a loop file copied
+  // between people needs no absolute home path.
+  for (const [k, v] of Object.entries(def.act.env)) env[k] = expandHome(fill(v, vars));
   const dir = logDir(root, def.name);
   fs.mkdirSync(dir, { recursive: true });
   const log = path.join(dir, `${item.id.replace(/[^A-Za-z0-9._-]+/g, "_")}-${session.slice(0, 8)}.log`);
