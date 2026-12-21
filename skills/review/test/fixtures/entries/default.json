@@ -1,0 +1,59 @@
+{
+  "version": 1,
+  "about": "The default cassette's structured agent outputs as record.mjs calls, in call order. Rendered, they must reproduce the cassette's files byte for byte.",
+  "assignments": {
+    "version": 1,
+    "readers": {
+      "reader-git": [1, 3],
+      "reader-probes": [2, 4],
+      "reader-pr": [5, 6]
+    }
+  },
+  "agents": {
+    "questions": [
+      { "verb": "ledger-row", "entry": { "row": 1, "question": "Does the new guard run before the signature check?", "settled_by": "call order in `git/diff.patch` hunk 1 vs `probes/go-graph/modmap-impact.out`" } },
+      { "verb": "ledger-row", "entry": { "row": 2, "question": "Is the migration safe for a rolling deploy?", "sources": ["probe:deploy/staging"], "settled_by": "`probes/deploy/staging.out` and `.err`" } },
+      { "verb": "ledger-row", "entry": { "row": 3, "question": "Is the retry budget bounded?", "settled_by": "`config.go` default in worktree" } },
+      { "verb": "ledger-row", "entry": { "row": 4, "question": "Is skipping deep safe for the callers?", "sources": ["deep-skip"], "settled_by": "`git/files`, `git/diff.patch`, `probes/go-graph/modmap-impact.out`" } },
+      { "verb": "ledger-row", "entry": { "row": 5, "question": "Does the PR describe its scope?", "settled_by": "`pr/context.json` title" } },
+      { "verb": "ledger-row", "entry": { "row": 6, "question": "Are there existing thread asks?", "settled_by": "`pr/context.json` threads" } }
+    ],
+    "reader-git": [
+      { "verb": "decide", "entry": { "row": 1, "decision": "No — `handler.go:88` parses before verify at :104 (`git/diff.patch` hunk 1).", "candidate": "parse before signature check" } },
+      { "verb": "claim", "entry": { "id": "reader-git-1", "class": "READ", "text": "parse() called at handler.go:88 before verify at :104", "source": "git/diff.patch hunk 1", "row": 1, "kind": "text" } },
+      { "verb": "decide", "entry": { "row": 3, "decision": "Yes — 1k via `config.go:41`.", "candidate": "helper could be generic" } }
+    ],
+    "reader-probes": [
+      { "verb": "claim", "entry": { "id": "reader-probes-1", "class": "RAN", "text": "modmap impact lists 3 consumers of handler", "source": "probes/go-graph/modmap-impact.out", "row": 4, "kind": "history" } },
+      { "verb": "decide", "entry": { "row": 4, "decision": "No — callers are reached (`probes/go-graph/modmap-impact.out`); rerun deep." } },
+      { "verb": "claim", "entry": { "id": "reader-probes-2", "class": "ASSUMED", "text": "staging includes base sha", "source": "probes/deploy/staging.out UNAVAILABLE", "row": 2, "kind": "history" } },
+      { "verb": "decide", "entry": { "row": 2, "decision": "**Unresolved** — deploy probe UNAVAILABLE (`probes/deploy/staging.err`)." } }
+    ],
+    "reader-pr": [
+      { "verb": "decide", "entry": { "row": 6, "decision": "None — `pr/context.json` threads list is empty." } },
+      { "verb": "decide", "entry": { "row": 5, "decision": "Yes — `pr/context.json` title.", "candidate": "naming inconsistent" } },
+      { "verb": "claim", "entry": { "id": "reader-pr-1", "class": "READ", "kind": "text", "text": "Title is Synthetic replay", "source": "pr/context.json", "row": 5 } }
+    ],
+    "refute": [
+      { "verb": "refute", "entry": { "finding": "parse before signature check", "verdict": "stands", "why": "re-read `git/diff.patch` hunk 1; order unchanged" } },
+      { "verb": "refute", "entry": { "finding": "helper could be generic", "verdict": "stands", "why": "re-read `git/diff.patch` hunk 1; the helper has one call site" } },
+      { "verb": "refute", "entry": { "finding": "naming inconsistent", "verdict": "stands", "why": "re-read `pr/context.json` title; wording unchanged" } },
+      { "verb": "claim", "entry": { "id": "refute-1", "class": "READ", "kind": "text", "text": "Call order is unchanged in the diff", "source": "git/diff.patch hunk 1", "row": 1 } }
+    ],
+    "triage": [
+      { "verb": "disposition", "entry": { "candidate": 1, "disposition": "confirmed", "reason": "`handler.go:88` vs `:104`; every inbound webhook" } },
+      { "verb": "disposition", "entry": { "candidate": 2, "disposition": "dropped", "reason": "fails MATTERS — no second caller in `probes/go-graph/modmap-impact.out`" } },
+      { "verb": "disposition", "entry": { "candidate": 3, "disposition": "dropped", "reason": "status quo — same shape at `other.go:40`, `:67` (read in worktree)" } },
+      { "verb": "finding", "entry": { "tag": "Blocking", "title": "parse before signature check", "file_line": "handler.go:88", "blast": "every inbound webhook", "rows": [1], "claims": ["reader-git-1", "reader-probes-1"], "dimension": "correctness" } },
+      { "verb": "dimension", "entry": { "dimension": "correctness", "result": "FINDING", "evidence": "row 1" } },
+      { "verb": "dimension", "entry": { "dimension": "security", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "performance", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "code quality", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "testing", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "edge cases", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "breaking changes", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "dimension", "entry": { "dimension": "documentation", "result": "NOT ASSESSED", "evidence": "Synthetic cassette does not assess this dimension." } },
+      { "verb": "shape", "entry": { "shape": "refactor" } }
+    ]
+  }
+}

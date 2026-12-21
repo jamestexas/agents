@@ -1,2 +1,2 @@
-{"id": "reader-probes-1", "class": "RAN", "text": "modmap impact lists 3 consumers of handler", "source": "probes/go-graph/modmap-impact.out", "row": 1, "kind": "history"}
+{"id": "reader-probes-1", "class": "RAN", "text": "modmap impact lists 3 consumers of handler", "source": "probes/go-graph/modmap-impact.out", "row": 4, "kind": "history"}
 {"id": "reader-probes-2", "class": "ASSUMED", "text": "staging includes base sha", "source": "probes/deploy/staging.out UNAVAILABLE", "row": 2, "kind": "history"}
