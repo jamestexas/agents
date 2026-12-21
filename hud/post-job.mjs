@@ -1,8 +1,9 @@
 // post-job.mjs — review_post's send, run as a detached job, and what it came to.
 //
-// `post.mjs send` can sit in the approval gate's wait for up to the policy's
-// approve_gate_wait_min (10 minutes by default), far past the ~120s an MCP
-// client waits on a tool call. So hud mcp starts the send as a detached job
+// `post.mjs send --background` can sit in the approval gate's wait for up to
+// the policy's approve_gate_pending_max_min (240 minutes by default) while a
+// check is still pending, far past the ~120s an MCP client waits on a tool
+// call. So hud mcp starts the send as a detached job
 // (`node hud/mcp.mjs --post-job <run>`) and answers at once; this module is the
 // record of that job and the reading of its outcome.
 //
@@ -74,12 +75,13 @@ export function gateChecks(root) {
   const unquote = (v) => v.trim().replace(/^(["'])(.*)\1$/, '$2');
   const names = (v) => (/^\[.*\]$/.test(v.trim()) ? (v.trim().slice(1, -1).match(/"[^"]*"|'[^']*'|[^,]+/g) ?? []) : [v]).map(unquote).filter(Boolean);
   const checks = [];
-  let waitMin = 10;
+  let waitMin = 240;
   for (const line of fm[1].split('\n')) {
     const m = line.match(/^(\w+):\s*(.*?)\s*(#.*)?$/);
     if (!m) continue;
     if (m[1] === 'approve_gate_check' || m[1] === 'approve_gate_block_checks') checks.push(...names(m[2]));
-    else if (m[1] === 'approve_gate_wait_min' && unquote(m[2]) !== '' && Number.isFinite(Number(unquote(m[2])))) waitMin = Number(unquote(m[2]));
+    // The job sends with --background, so its wait is the pending maximum.
+    else if (m[1] === 'approve_gate_pending_max_min' && unquote(m[2]) !== '' && Number.isFinite(Number(unquote(m[2])))) waitMin = Number(unquote(m[2]));
   }
   return { checks, waitMin: checks.length ? waitMin : null };
 }
@@ -138,7 +140,7 @@ export function statusText(st, { ref, root, files }) {
     const first = payload?.event === 'APPROVE' && checks.length
       // The policy's names are not the whole gate: it also waits on the PR's
       // required checks (bar review-gated ones), which only post.mjs resolves.
-      ? `posting; waiting on the approval gate (required checks and ${checks.join(', ')}) (${head}; the gate waits up to ${waitMin} min, then posts a COMMENT if they have not cleared)`
+      ? `posting; waiting on the approval gate (required checks and ${checks.join(', ')}) (${head}; the gate waits up to ${waitMin} min for checks still pending: a failing one posts a COMMENT, and one still pending then holds the post)`
       : `posting; still running (${head})`;
     return { text: `${first}\nreview_post_status ${ref} reports the outcome. Log: ${job.log}, stderr: ${job.stderr}`, isError: false };
   }
