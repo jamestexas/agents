@@ -69,6 +69,29 @@ test("localFiles skips dotfiles, machinery, symlinks and the private overlay", (
   );
 });
 
+test("localFiles skips the loops' rebuildable caches (PR snapshot, GraphQL quota); push deletes an earlier copy", async (t) => {
+  const root = tmp(t, "root");
+  write(root, {
+    "inbox/a.md": "a",
+    "loops/reviews/state.json": "{}",
+    "loops/reviews/events.jsonl": "{}\n",
+    "loops/reviews/prs-snapshot.json": "{\"big\":true}",
+    "loops/reviews/graphql-quota.json": "{}",
+    "projects/p/prs-snapshot.json": "kept: not under loops/<name>/",
+    "loops/prs-snapshot.json": "kept: not a loop's own file",
+  });
+  assert.deepEqual(
+    localFiles(root).map((f) => f.rel).sort(),
+    ["inbox/a.md", "loops/prs-snapshot.json", "loops/reviews/events.jsonl", "loops/reviews/state.json", "projects/p/prs-snapshot.json"],
+  );
+  // A bucket that already holds a snapshot from before loses it at the next push.
+  const { backend } = setup(t);
+  await backend.put("hosts/h/loops/reviews/prs-snapshot.json", Buffer.from("old"));
+  const r = await push({ root, backend, host: "h" });
+  assert.equal(r.deleted, 1);
+  assert.ok(!(await backend.list("hosts/h/")).some((o) => o.name.endsWith("prs-snapshot.json") && o.name.includes("/loops/reviews/")));
+});
+
 test("push uploads the tree under hosts/<host>/ and pull reproduces it", async (t) => {
   const { backend } = setup(t);
   const root = tmp(t, "root");

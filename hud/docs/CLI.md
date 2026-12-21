@@ -426,7 +426,12 @@ The existing verbs call these, so nothing new has to be typed:
 
 **Daily archives keep the history.** The push mirrors the working tree,
 deletions included, and skips dot-prefixed paths, so neither `.git` nor
-`boards/.history` reaches the remote through it. Once a day `run` also puts a
+`boards/.history` reaches the remote through it. It also skips each loop's
+rebuildable caches, `loops/<name>/prs-snapshot.json` and
+`loops/<name>/graphql-quota.json`: rewritten every pass, they would add a
+version to a versioned bucket each time (the snapshot runs to megabytes), and
+discover remakes them on any machine. A copy pushed before is deleted at the
+next push. Once a day `run` also puts a
 `git bundle --all` of the tree at `archive/<host>/<YYYY-MM-DD>.bundle`, after
 checking that git reads the bundle back. A bundle is the whole repository in
 one file: `git clone <file> <dir>` rebuilds every commit and branch. Archives
