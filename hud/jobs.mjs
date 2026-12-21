@@ -37,6 +37,7 @@ import { CONFIG_TOML, DEFAULT_PORT, expandHome, loadConfig, loadLocalLayers, par
 import { writeBoard } from "./boards.mjs";
 import { defaultManager } from "./service/manager.mjs";
 import { statusText, summarize } from "./jobs-status.mjs";
+import { codeWatcher } from "./code-change.mjs";
 import { readStores } from "./server.mjs";
 import { loadDef, readState } from "./loop.mjs";
 
@@ -333,7 +334,7 @@ export async function commandPass(root, job, { stdout = (s) => process.stdout.wr
 export async function runJob(
   root,
   job,
-  { once = false, stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date(), signals = process } = {},
+  { once = false, stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date(), signals = process, codeChanged = codeWatcher({ env }) } = {},
 ) {
   const started = new Date().toISOString();
   beat(root, job.name, { kind: job.kind, pid: process.pid, machine: machineId(), started, state: "running" });
@@ -342,6 +343,7 @@ export async function runJob(
     if (job.kind === "loop") {
       await runLoop(root, job.name, {
         once,
+        codeChanged,
         // The pass's own error is in the job's log; the heartbeat is served.
         onPass: (err) => finish({ at: new Date().toISOString(), exit: err ? 1 : 0, ok: !err, ...(err ? { error: `pass failed; see hud job logs ${job.name}` } : {}) }),
       });
@@ -379,6 +381,12 @@ export async function runJob(
         else beat(root, job.name, { waiting: `outside hours at ${now().toISOString()}` });
         if (stopped) return stopped === "SIGINT" ? 130 : 143;
         if (once) return 0;
+        // Each pass is a fresh process, but this runner is not: exit for a restart.
+        const why = codeChanged();
+        if (why) {
+          stdout(why);
+          return 0;
+        }
         await new Promise((r) => {
           const timer = setTimeout(r, job.every);
           wake = () => {

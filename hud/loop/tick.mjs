@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { readStores } from "../server.mjs";
+import { codeWatcher } from "../code-change.mjs";
 import { isClosed, isFresh, readSnapshot } from "./snapshot.mjs";
 import { appendFallback } from "./fallbacks.mjs";
 import {
@@ -1193,8 +1194,14 @@ function runOnDispatch(root, name, def, id, rec) {
 /**
  * Pass after pass until killed. Children outlive a pass; the process waits for
  * none of them. `onPass(error, plan)` hears each pass, for a job's heartbeat.
+ *
+ * Supervised, it returns after a pass once the hud code on disk is not the
+ * code it started with (code-change.mjs), so systemd or launchd starts it
+ * again on the new code. Only with no act in flight: an act's exit handler
+ * lives in this process, and returning with one running would hold the
+ * process open, passing nothing, until the act ends.
  */
-export async function run(root, name, { once = false, onPass } = {}) {
+export async function run(root, name, { once = false, onPass, codeChanged = codeWatcher() } = {}) {
   for (;;) {
     const { def, errors } = loadDef(root, name);
     if (errors.length) throw new Error(`loop ${name} is invalid:\n  ${errors.join("\n  ")}`);
@@ -1211,6 +1218,13 @@ export async function run(root, name, { once = false, onPass } = {}) {
       // Stay until this pass's acts settle, so --once is a whole pass.
       while (children.size) await new Promise((r) => setTimeout(r, 1000));
       return;
+    }
+    if (!children.size) {
+      const why = codeChanged();
+      if (why) {
+        process.stdout.write(why);
+        return;
+      }
     }
     await waitOrRequest(root, name, nextWait(def.every, Date.now() - began));
   }
