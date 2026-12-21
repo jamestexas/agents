@@ -242,3 +242,47 @@ test("init refuses roots that would collapse the code/content split", (t) => {
   assert.throws(() => runInit(os.homedir(), ["--yes"], { PATH: offlinePath() }), /home directory/);
   assert.deepEqual(fs.readdirSync(parent), []);
 });
+
+// ------------------------------------------------- the service question, by OS
+
+test("the service question follows the OS: launchd on macOS, systemd user units on Linux, none elsewhere", (t) => {
+  const mac = runInit(path.join(tmp(t, "mac"), "tree"), ["--dry-run"], { PATH: offlinePath(), HUD_UNAME: "Darwin" });
+  assert.match(mac, /install the launchd service\s+no/);
+  assert.doesNotMatch(mac, /systemd user units/);
+
+  // Linux with systemctl: offered as the jobs' user units, never launchd.
+  const linuxPath = sandboxPath({ omit: ["gh", DIGEST_BIN], provide: ["systemctl"] });
+  const linux = runInit(path.join(tmp(t, "linux"), "tree"), ["--dry-run"], { PATH: linuxPath, HUD_UNAME: "Linux" });
+  assert.match(linux, /start the jobs as systemd user units\s+no/);
+  assert.doesNotMatch(linux, /launchd service/);
+
+  // Linux without systemctl, and any other OS: not asked at all.
+  const bare = runInit(path.join(tmp(t, "bare"), "tree"), ["--dry-run"], { PATH: sandboxPath({ omit: ["gh", DIGEST_BIN, "systemctl", "launchctl"] }), HUD_UNAME: "Linux" });
+  assert.doesNotMatch(bare, /launchd service|systemd user units/);
+  const other = runInit(path.join(tmp(t, "other"), "tree"), ["--dry-run"], { PATH: offlinePath(), HUD_UNAME: "FreeBSD" });
+  assert.doesNotMatch(other, /launchd service|systemd user units/);
+});
+
+test("the closing next steps name the OS's service: hud install on macOS, hud job start --all on Linux", (t) => {
+  const mac = runInit(path.join(tmp(t, "mac2"), "tree"), ["--yes"], { PATH: offlinePath(), HUD_UNAME: "Darwin" });
+  assert.match(mac, /hud install\s+keep it serving without you \(launchd\)/);
+  const linuxPath = sandboxPath({ omit: ["gh", DIGEST_BIN], provide: ["systemctl"] });
+  const linux = runInit(path.join(tmp(t, "linux2"), "tree"), ["--yes"], { PATH: linuxPath, HUD_UNAME: "Linux" });
+  assert.match(linux, /hud job start --all\s+keep its jobs running \(systemd user units\)/);
+  assert.doesNotMatch(linux, /hud install\s+keep it serving/);
+});
+
+// ------------------------------------------------- backup: report what is configured
+
+test("backup reports a configured [remote] (url and host) instead of the local-only advice", (t) => {
+  const root = path.join(tmp(t, "remote"), "tree");
+  fs.mkdirSync(root, { recursive: true });
+  fs.writeFileSync(path.join(root, "hud.local.toml"), '[remote]\nurl = "file:///tmp/example-bucket"\nhost = "octo-host"\n');
+  const out = runInit(root, ["--yes"], { PATH: offlinePath(), HUD_UNAME: "Darwin" });
+  assert.match(out, /backup\n  This tree syncs to file:\/\/\/tmp\/example-bucket as host octo-host/);
+  assert.doesNotMatch(out, /local-only/);
+  assert.doesNotMatch(out, /gh repo create/);
+
+  const plain = runInit(path.join(tmp(t, "plain"), "tree"), ["--yes"], { PATH: offlinePath(), HUD_UNAME: "Darwin" });
+  assert.match(plain, /This tree is local-only/);
+});
