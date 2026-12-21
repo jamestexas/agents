@@ -1,0 +1,149 @@
+{
+  "state": {
+    "version": 1,
+    "repo": "example/replay",
+    "pr": 1,
+    "title": "Synthetic replay",
+    "author": "author",
+    "mode": "default",
+    "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "base": "main",
+    "phase": "rendered",
+    "phases": {
+      "pending": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "evidence": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "questions": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "settle": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "refute": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "triage": {
+        "started": "{time}",
+        "ended": "{time}"
+      },
+      "teach": {
+        "started": "{time}",
+        "ended": "{time}"
+      }
+    },
+    "started": "{time}",
+    "ended": "{time}",
+    "verdict": "REQUEST_CHANGES",
+    "gates": {
+      "ledger": "ok",
+      "triage": "ok",
+      "blocking": "ok",
+      "findings": "ok",
+      "verdict": "ok",
+      "outputs": "ok",
+      "observe": "ok",
+      "taxonomy": "ok",
+      "manifest": "ok",
+      "refute": "ok"
+    },
+    "probes": {
+      "total": 3,
+      "ran": 2,
+      "failed": 0,
+      "unavailable": 1
+    },
+    "findings": {
+      "blocking": 1,
+      "non_blocking": 0,
+      "question": 0,
+      "observation": 0
+    },
+    "note": "{prdir}/review.md",
+    "posted": null,
+    "viewer": "reviewer",
+    "mode_reason": "no auto-light: handler.go, config.go in the PR ends in .go or .tf",
+    "mode_auto": false,
+    "mode_flags": [],
+    "models": {
+      "questions": {
+        "model": "opus",
+        "effort": "medium"
+      },
+      "settle": {
+        "model": "sonnet",
+        "effort": null
+      },
+      "refute": {
+        "model": "sonnet",
+        "effort": null
+      },
+      "triage": {
+        "model": "opus",
+        "effort": "medium"
+      },
+      "teach": {
+        "model": "sonnet",
+        "effort": null
+      },
+      "explain": {
+        "model": "sonnet",
+        "effort": null
+      }
+    },
+    "review_state": {
+      "authorship": "peer",
+      "mine": {
+        "state": null,
+        "at": null,
+        "head_matches": null
+      },
+      "humans": [],
+      "bots": [],
+      "threads": {
+        "total": 0,
+        "unresolved": 0,
+        "awaiting_me": 0,
+        "awaiting_author": 0
+      }
+    },
+    "outputs": {
+      "questions": {
+        "file": "work/ledger.md",
+        "rows": 6
+      },
+      "settle": {
+        "file": "work/candidates.md",
+        "rows": 3
+      },
+      "refute": {
+        "file": "work/refutations.md",
+        "rows": 3
+      },
+      "triage": {
+        "file": "work/findings.json",
+        "rows": 1
+      },
+      "teach": {
+        "file": "work/summary.md",
+        "rows": 1
+      }
+    },
+    "early": [],
+    "shape": "refactor",
+    "size": {
+      "files": 1,
+      "additions": 1,
+      "deletions": 1
+    }
+  },
+  "check": "ledger: 6 asked, 6 decided+unresolved \u2014 ok\ntriage: 3 in, 3 out \u2014 ok\nblocking: 1 finding(s), evidence-backed \u2014 ok\nfindings: 1 finding(s), 5 claim(s), every reference resolves \u2014 ok\nverdict: REQUEST_CHANGES, as the findings give \u2014 ok\noutputs: 5 phase(s) with output, 0 skipped \u2014 ok\nobserve: 0 recording(s) behind RAN claims \u2014 ok\ntaxonomy: 1 finding dimension(s), 8 dimensions swept, shape refactor \u2014 ok\nmanifest: 2 required row(s) covered, 6 of 14 budgeted \u2014 ok\nrefute: 3 refutation(s), each naming a candidate \u2014 ok\n",
+  "note": "# PR 1 \u2014 Synthetic replay\n\n**TL;DR** \u2014 Moves parsing ahead of signature verification. Blocks: one webhook path reads attacker bytes before verifying. Fix: swap the two calls.\n\n**Verdict** \u2014 REQUEST_CHANGES. Turned on ledger row 1.\n\n**What to do next**\n1. Move `verify()` above `parse()` in `handler.go`.\n2. Add the ordering test the diff removed.\n\n## Confirmed findings\n\n- [Blocking] parse before signature check \u2014 `handler.go:88`. Blast: every inbound webhook. Ledger row 1.\n\n## Job-level impact\n\n- Deploy: staging state unknown (`probes/deploy/staging` UNAVAILABLE).\n- Callers: 3 consumers of `handler` (`probes/go-graph/modmap-impact.out`).\n\n---\n\n<details><summary>Decision ledger</summary>\n\n## Decision ledger\n\n| # | Question | Settled by | Decision |\n|---|---|---|---|\n| 1 | Does the new guard run before the signature check? | call order in `git/diff.patch` hunk 1 vs `probes/go-graph/modmap-impact.out` | No \u2014 `handler.go:88` parses before verify at :104 (`git/diff.patch` hunk 1). \u2192 candidate: parse before signature check |\n| 2 | Is the migration safe for a rolling deploy? [`probe:deploy/staging`] | `probes/deploy/staging.out` and `.err` | **Unresolved** \u2014 deploy probe UNAVAILABLE (`probes/deploy/staging.err`). |\n| 3 | Is the retry budget bounded? | `config.go` default in worktree | Yes \u2014 1k via `config.go:41`. \u2192 candidate: helper could be generic |\n| 4 | Is skipping deep safe for the callers? [`deep-skip`] | `git/files`, `git/diff.patch`, `probes/go-graph/modmap-impact.out` | No \u2014 callers are reached (`probes/go-graph/modmap-impact.out`); rerun deep. |\n| 5 | Does the PR describe its scope? | `pr/context.json` title | Yes \u2014 `pr/context.json` title. \u2192 candidate: naming inconsistent |\n| 6 | Are there existing thread asks? | `pr/context.json` threads | None \u2014 `pr/context.json` threads list is empty. |\n\nQuestions asked: 6.\n\n</details>\n\n<details><summary>Triage</summary>\n\n## Triage \u2014 3 candidates in, 3 dispositions out\n\n| # | Candidate (one line) | Disposition | Evidence / reason |\n|---|---|---|---|\n| 1 | parse before signature check | confirmed | `handler.go:88` vs `:104`; every inbound webhook |\n| 2 | helper could be generic | dropped | fails MATTERS \u2014 no second caller in `probes/go-graph/modmap-impact.out` |\n| 3 | naming inconsistent | dropped | status quo \u2014 same shape at `other.go:40`, `:67` (read in worktree) |\n\n**Confirmed: 1. Dropped: 2. Already raised: 0. Already addressed: 0. Revised: 0.**\n\n</details>\n\n<details><summary>Refutations</summary>\n\n| Finding | Verdict | Why |\n|---|---|---|\n| parse before signature check | stands | re-read `git/diff.patch` hunk 1; order unchanged |\n| helper could be generic | stands | re-read `git/diff.patch` hunk 1; the helper has one call site |\n| naming inconsistent | stands | re-read `pr/context.json` title; wording unchanged |\n\n</details>\n\n<details><summary>Claims</summary>\n\n**RAN** (1)\n- reader-probes-1: modmap impact lists 3 consumers of handler \u2014 `probes/go-graph/modmap-impact.out` (row 4)\n\n**READ** (3)\n- reader-git-1: parse() called at handler.go:88 before verify at :104 \u2014 `git/diff.patch hunk 1` (row 1)\n- reader-pr-1: Title is Synthetic replay \u2014 `pr/context.json` (row 5)\n- refute-1: Call order is unchanged in the diff \u2014 `git/diff.patch hunk 1` (row 1)\n\n**ASSUMED** (1)\n- reader-probes-2: staging includes base sha \u2014 `probes/deploy/staging.out UNAVAILABLE` (row 2)\n\n</details>\n\n<details><summary>Evidence manifest</summary>\n\n| Probe | Status | Reason / file |\n|---|---|---|\n| deploy/staging | UNAVAILABLE | REVIEW_STAGING_WORKFLOW unset |\n| core/diff | RAN | `probes/core/diff.out` |\n| go-graph/modmap-impact | RAN | `probes/go-graph/modmap-impact.out` |\n\n</details>\n\n<details><summary>Explain</summary>\n\nPeer's work. The ordering bug is the classic parse-before-verify shape; the test that would have caught it was deleted in hunk 3.\n\n</details>\n\n<details><summary>Replay</summary>\n\n```\nSynthetic stage-0 cassette, derived from fixtures/good. No network or model.\n```\nmanifest sha256: 7f8cd92111a1b72e438a85d5314b69fc17b413160d30bb4e6762a2455db6f9ff\n\n</details>\n"
+}

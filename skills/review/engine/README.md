@@ -89,13 +89,14 @@ The existing late-writer risk is accepted; no stronger guarantee is claimed.
 
 Owned paths are relative and disjoint, contain completion files, and cannot
 overlap prompt files. These checks keep partial-output removal scoped. The
-adapter still owns actual path resolution and removal. Completion is based on
-file existence, not a new worker completion protocol. For exec, an adapter step
+adapter still owns actual path resolution and removal. The planner trusts the supplied
+completion-path set; an adapter can derive it from files or a status command. For exec, an adapter step
 must interpret the exit marker's value; existence alone does not mean success.
 
 ## Validation boundary
 
 The subprocess tests cover emission, repeats, phase-boundary restoration, budgets,
 retry, joins and definition rules. They import no implementation internals and
-use no models, network or sleeps. Review-specific steps, the real cassette driver,
-golden comparisons and the phase-boundary kill matrix remain to be implemented.
+use no models, network or sleeps. The experimental adapter and its separate black-box tests add review-specific
+steps, cassette driving, golden comparisons and caller phase-boundary kills.
+See ../docs/engine.md for the remaining unsupported judgment branches.

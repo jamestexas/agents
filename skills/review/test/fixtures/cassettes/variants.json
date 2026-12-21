@@ -1,0 +1,13 @@
+{
+  "light": {
+    "agents/teach/summary.md": "**TL;DR** — Three synthetic candidates remain unassessed in this light review.\n\n**Verdict** — COMMENT. Turned on ledger row 1.\n\n**What to do next**\nRun a full review.\n",
+    "agents/teach/post.md": "Three candidates need a full review.\n"
+  },
+  "zero-candidates": {
+    "agents/reader-git/decisions.md": "| 1 | Yes — `git/diff.patch` hunk 1 has the intended call order. |\n| 3 | Yes — `git/diff.patch` hunk 2 bounds retries. |\n",
+    "agents/reader-probes/decisions.md": "| 2 | Unresolved — deployment probe unavailable in `probes/deploy/staging.out`. |\n| 4 | Yes — scope checked in `git/diff.patch` hunk 1. |\n",
+    "agents/reader-pr/decisions.md": "| 5 | Yes — `pr/context.json` title describes the scope. |\n| 6 | None — `pr/context.json` threads list is empty. |\n",
+    "agents/teach/summary.md": "**TL;DR** — Synthetic evidence leaves no candidates.\n\n**Verdict** — APPROVE. Turned on ledger row 1.\n\n**Unverified** — row 2: deployment probe unavailable.\n\n**What to do next**\nConfirm deployment separately.\n",
+    "agents/teach/post.md": "No findings in this synthetic change.\n"
+  }
+}
