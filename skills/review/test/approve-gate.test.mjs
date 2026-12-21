@@ -109,7 +109,7 @@ test('a required check failing: COMMENT naming it, at once', () => {
   assert.equal(r.waited_ms, 0, 'a failure is final: no wait');
 });
 
-test('a required commit status failing, or one that never reports: COMMENT naming it', () => {
+test('a required commit status failing: COMMENT naming it; one that never reports: waiting', () => {
   const st = ghStub({ polls: [[run_('build')]], branch: ['build', 'ci/legacy'], statuses: [{ context: 'ci/legacy', state: 'error', target_url: 'https://ci.example/1' }] });
   const a = gate(policyOf(['approve_gate_check: build']), st);
   assert.equal(a.approve, false);
@@ -118,16 +118,57 @@ test('a required commit status failing, or one that never reports: COMMENT namin
   const b = gate(policyOf(['approve_gate_check: build', 'approve_gate_wait_min: 1']), none);
   assert.equal(b.approve, false);
   assert.match(b.reason, /e2e has not reported/);
-  assert.equal(b.lead, '**Approval held: e2e has not reported** (posted as a comment).');
+  assert.equal(b.waiting, true, 'not reported is not failing: the approval waits for it');
+  assert.deepEqual(b.pending, ['e2e']);
 });
 
-test('a required check still running at the deadline: COMMENT naming it; finishing green in time approves', () => {
+test('a required check still running at the deadline: waiting, never a COMMENT (pending does not cap); finishing green in time approves', () => {
   const slow = ghStub({ polls: [[run_('build', { status: 'in_progress', conclusion: null })]], branch: ['build'] });
   const a = gate(policyOf(['approve_gate_block_checks: [lint]', 'approve_gate_wait_min: 1']), slow);
   assert.equal(a.approve, false);
-  assert.equal(a.lead, '**Approval held: build is pending** (posted as a comment).');
+  assert.equal(a.waiting, true, 'held for the checks, not downgraded');
+  assert.deepEqual(a.pending, ['build']);
+  assert.equal(a.lead, undefined, 'nothing is posted, so there is no lead line');
+  assert.match(a.reason, /still pending after 1 min.*build/);
   const later = ghStub({ polls: [[run_('build', { status: 'in_progress', conclusion: null })], [run_('build')]], branch: ['build'] });
   assert.equal(gate(policyOf(['approve_gate_block_checks: [lint]', 'approve_gate_wait_min: 1']), later).approve, true);
+});
+
+test('a required check that turns red during the wait: COMMENT naming it, at that look', () => {
+  const red = ghStub({ polls: [[run_('build', { status: 'in_progress', conclusion: null })], [run_('build', { conclusion: 'failure' })]], branch: ['build'] });
+  const r = gate(policyOf(['approve_gate_check: build', 'approve_gate_wait_min: 30']), red);
+  assert.equal(r.approve, false);
+  assert.equal(r.waiting, undefined);
+  assert.equal(r.lead, '**Approval held: build is failing** (posted as a comment).');
+  assert.equal(r.waited_ms, 30_000, 'decided at the second look, not the deadline');
+});
+
+test('waitMin overrides the policy (the post job\'s long wait); looks back off to every 2 min after 10 min', () => {
+  const slow = ghStub({ polls: [[run_('build', { status: 'in_progress', conclusion: null })]], branch: ['build'] });
+  const c = clock();
+  const r = approvalGate(policyOf(['approve_gate_check: build']), { runGh: slow, repo: REPO, pr: PR, head: HEAD, ...c, intervalMs: 30_000, waitMin: 60 });
+  assert.equal(r.waiting, true);
+  assert.equal(r.waited_ms, 60 * 60_000);
+  assert.match(r.reason, /after 60 min/);
+  const looks = slow.calls.filter((a) => a.some((x) => typeof x === 'string' && x.includes('/check-runs'))).length;
+  // 10 min at 30s (21 looks, the first at 0) then 50 min at 2 min (25 looks).
+  assert.equal(looks, 21 + 25);
+});
+
+test('the head moving during the wait ends it at once: not approved, the move named', () => {
+  let n = 0;
+  const base = ghStub({ polls: [[run_('build', { status: 'in_progress', conclusion: null })]], branch: ['build'] });
+  const moving = (args) => {
+    const p = args.find((a) => typeof a === 'string' && a.startsWith('repos/')) ?? '';
+    if (p === `repos/${REPO}/pulls/${PR}` && ++n > 2) return { status: 0, stdout: JSON.stringify({ number: PR, state: 'open', head: { sha: 'def456' }, base: { ref: 'main' } }), stderr: '' };
+    return base(args);
+  };
+  const r = approvalGate(policyOf(['approve_gate_check: build']), { runGh: moving, repo: REPO, pr: PR, head: HEAD, ...clock(), intervalMs: 30_000, waitMin: 240 });
+  assert.equal(r.approve, false);
+  assert.equal(r.waiting, undefined);
+  assert.equal(r.head_moved, 'def456');
+  assert.match(r.reason, /head moved during gate wait \(abc123 -> def456\)/);
+  assert.ok(r.waited_ms < 5 * 60_000, `stopped early, after ${r.waited_ms} ms`);
 });
 
 test('an open medium finding on a neutral block check: COMMENT naming the check and the finding, with its link', () => {
@@ -207,7 +248,7 @@ test('required checks unreadable: held', () => {
   assert.match(r.reason, /could not read the required checks.*HTTP 502/);
 });
 
-test('no gate run after the wait: APPROVE (a gated check still running at the deadline still holds)', () => {
+test('no gate run after the wait: APPROVE (a gated check still running at the deadline waits for it)', () => {
   const none = ghStub({ polls: [[run_('build')]] });
   const r = gate(policyOf(['approve_gate_check: Review gate', 'approve_gate_wait_min: 1']), none);
   assert.equal(r.approve, true, r.reason);
@@ -216,7 +257,8 @@ test('no gate run after the wait: APPROVE (a gated check still running at the de
   const running = ghStub({ polls: [[run_('Review gate', { status: 'in_progress', conclusion: null })]] });
   const p = gate(policyOf(['approve_gate_check: Review gate', 'approve_gate_wait_min: 1']), running);
   assert.equal(p.approve, false);
-  assert.equal(p.lead, '**Approval held: Review gate is pending** (posted as a comment).');
+  assert.equal(p.waiting, true);
+  assert.deepEqual(p.pending, ['Review gate']);
 });
 
 test('no findings author configured: a block check not success blocks on its own, as before', () => {
@@ -230,7 +272,8 @@ test('no findings author configured: a block check not success blocks on its own
   const pend = ghStub({ polls: [[run_('reviewer/team-a', { status: 'in_progress', conclusion: null })]] });
   const q = gate(policyOf(['approve_gate_block_checks: ["reviewer/*"]', 'approve_gate_wait_min: 1']), pend);
   assert.equal(q.approve, false);
-  assert.match(q.reason, /reviewer\/team-a pending/);
+  assert.equal(q.waiting, true, 'a block check still running holds for it, it does not downgrade');
+  assert.match(q.reason, /reviewer\/team-a/);
 });
 
 test('already approved at the head: COMMENT with its own lead, not the required-checks line', () => {

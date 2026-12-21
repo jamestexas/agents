@@ -7,9 +7,11 @@
 //   approve_gate_check         a check-run name, or a list of names or globs.
 //                              The gate waits for each to have a completed run
 //                              on the head. One still running at the deadline
-//                              holds the approval; one with no run at all by
-//                              then does not (nothing is coming to wait for).
-//   approve_gate_wait_min      how long to wait, in minutes (10).
+//                              keeps the approval waiting; one with no run at
+//                              all by then does not (nothing is coming).
+//   approve_gate_wait_min      how long to wait, in minutes (10). A caller may
+//                              pass its own waitMin: the post job waits
+//                              approve_gate_pending_max_min (post.mjs).
 //   approve_gate_skip_title    a template that may hold {head}. A gated run
 //                              whose output.title equals it filled in means the
 //                              approval exists already.
@@ -32,15 +34,23 @@
 //      data/checks.json's review_gated (codeowners-gate), or its run's title
 //      says it waits on a review or an approval. That is the check this
 //      approval satisfies. Any other required check failing  COMMENT at once;
-//      still pending, or never reported, at the deadline     COMMENT
+//      still pending, or never reported, at the deadline     waiting
 //   3. a block check that is not success. With no findings author set, it
-//      blocks on its own (failed at once, pending at the deadline): COMMENT.
+//      blocks on its own: failed, COMMENT at once; pending at the deadline,
+//      waiting.
 //      With one set, it blocks only when the author has an open inline
 //      finding for it: first line matching the heading with `check` equal to
 //      the run's name, a blocking severity, not resolved, not outdated, and
 //      not pre-existing.                                       COMMENT
-//   4. a gated check still running at the deadline             COMMENT
+//   4. a gated check still running at the deadline             waiting
 //   otherwise                                                  APPROVE
+//
+// Only a failing check caps the verdict. A pending one never does: the
+// answer is {approve: false, waiting: true, pending: [names]}, and send holds
+// the post (nothing goes out, the run stays rendered) rather than posting a
+// COMMENT. Each look after the first re-reads the head, and a head that moved
+// ends the wait at once ({head_moved}). Looks run every 30s for ten minutes,
+// then every two.
 //
 // Holding an approval back is never silence and never a block: the answer is
 // {approve: false, reason, lead}, and send posts the same body and findings
@@ -81,6 +91,8 @@ export function matchName(pattern, name) {
 export const gateConfigured = (policy) => Boolean(policy && (policy.approve_gate_check?.length || policy.approve_gate_block_checks?.length));
 
 export const DEFAULT_INTERVAL_MS = 30_000;
+const BACKOFF_AFTER_MS = 10 * 60_000;
+const BACKOFF_INTERVAL_MS = 2 * 60_000;
 export const DEFAULT_SEVERITIES = ['high', 'medium'];
 
 /** A run whose title says it waits on a person's review or approval. */
@@ -286,9 +298,11 @@ export function evaluate(policy, runs, head, { required = null, statuses = [], t
   if (pendingReq.length) parts.push(`required ${reqPending.map((c) => (c.missing ? `${c.name} has not reported` : `${c.name} pending`)).join(', ')}`);
   if (pendingGated.length || pendingBlock.length) parts.push(`${unique([...pendingGated, ...pendingBlock]).join(', ')} pending`);
   if (!parts.length) return { final: withNotes({ approve: true, reason: null }) };
-  const first = reqPending[0] ?? null;
-  const what = first ? `${first.name} ${first.missing ? 'has not reported' : 'is pending'}` : `${[...pendingGated, ...pendingBlock][0]} is pending`;
-  return { final: withNotes({ approve: false, reason: `after ${waitMin} min at ${head}, ${parts.join('; ')}`, lead: lead(`Approval held: ${what}`) }) };
+  // Pending is not failing: it never caps the verdict, so nothing downgrades
+  // to a COMMENT here. The approval waits (send holds the post, nothing goes
+  // out) for the checks to settle at a later send.
+  const pending = unique([...pendingReq, ...pendingGated, ...pendingBlock]);
+  return { final: withNotes({ approve: false, waiting: true, pending, reason: `still pending after ${waitMin} min at ${head}: ${parts.join('; ')}` }) };
 }
 
 /**
@@ -297,14 +311,26 @@ export function evaluate(policy, runs, head, { required = null, statuses = [], t
  * the first look's check runs.
  * @returns {{approve: boolean, reason: string|null, lead?: string, unreadable?: true, notes?: string[], waited_ms: number, head: string}}
  */
-export function approvalGate(policy, { runGh = defaultRunGh, repo, pr, base, head, now = Date.now, sleep = sleepSync, intervalMs = DEFAULT_INTERVAL_MS, reviewGated = REVIEW_GATED } = {}) {
+export function approvalGate(policy, { runGh = defaultRunGh, repo, pr, base, head, now = Date.now, sleep = sleepSync, intervalMs = DEFAULT_INTERVAL_MS, reviewGated = REVIEW_GATED, waitMin: waitFor } = {}) {
   const start = now();
-  const waitMin = Math.max(0, Number(policy.approve_gate_wait_min ?? 10));
+  const waitMin = Math.max(0, Number(waitFor ?? policy.approve_gate_wait_min ?? 10));
   const deadline = start + waitMin * 60_000;
   const answer = (a) => ({ ...a, waited_ms: now() - start, head });
   let required = null;
   let threads;
-  for (;;) {
+  for (let look = 0; ; look += 1) {
+    // A wait can run for hours (the post job's): a head that moved makes
+    // every check at this one moot, so each later look asks first.
+    if (look > 0 && pr != null) {
+      let sha;
+      try {
+        sha = getOne(runGh, `repos/${repo}/pulls/${pr}`).head?.sha;
+      } catch (e) {
+        if (!(e instanceof RestError)) throw e;
+        return answer({ approve: false, unreadable: true, reason: `could not re-read the head during the gate wait: ${e.message}` });
+      }
+      if (sha && sha !== head) return answer({ approve: false, head_moved: sha, reason: `head moved during gate wait (${head} -> ${sha})`, lead: lead('Approval held: the head moved during the gate wait') });
+    }
     let runs; let statuses = [];
     try {
       runs = checkRuns(runGh, repo, head);
@@ -333,8 +359,8 @@ export function approvalGate(policy, { runGh = defaultRunGh, repo, pr, base, hea
     }
     const atDeadline = deadline - now() <= 0;
     const ctx = { required, statuses, atDeadline, waitMin, reviewGated };
-    let look = evaluate(policy, runs, head, ctx);
-    if (look.needThreads) {
+    let verdict = evaluate(policy, runs, head, ctx);
+    if (verdict.needThreads) {
       // Read once per gate: a finding resolved during the wait is seen at
       // the next send.
       try {
@@ -343,9 +369,12 @@ export function approvalGate(policy, { runGh = defaultRunGh, repo, pr, base, hea
         if (!(e instanceof RestError)) throw e;
         return answer({ approve: false, unreadable: true, reason: e.message });
       }
-      look = evaluate(policy, runs, head, { ...ctx, threads });
+      verdict = evaluate(policy, runs, head, { ...ctx, threads });
     }
-    if (look.final) return answer(look.final);
-    sleep(Math.min(intervalMs, Math.max(0, deadline - now())));
+    if (verdict.final) return answer(verdict.final);
+    // Every intervalMs for the first ten minutes, then every two: a slow
+    // presubmit can take hours, and each look costs REST reads.
+    const every = now() - start < BACKOFF_AFTER_MS ? intervalMs : Math.max(intervalMs, BACKOFF_INTERVAL_MS);
+    sleep(Math.min(every, Math.max(0, deadline - now())));
   }
 }

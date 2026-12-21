@@ -624,9 +624,12 @@ a session a person supervises:
   (The start reaction went on when the review loop dispatched the review, and
   an ask that ends with no post is closed out by slack-watch; see
   [Closing out a review asked for in Slack](LOOPS.md#closing-out-a-review-asked-for-in-slack).)
-  The send runs as a detached job, because the approval gate can wait up to
-  the policy's `approve_gate_wait_min` (10 minutes by default) and an MCP
-  client gives up on a call after about 120 seconds. The call waits a short
+  The send runs as a detached job (`post.mjs send --background`), because
+  the approval gate can wait up to the policy's `approve_gate_pending_max_min`
+  (240 minutes by default) for a check still pending, and an MCP client gives
+  up on a call after about 120 seconds. A failing check posts a COMMENT; one
+  still pending at the end holds the post (`review_post_status` says held,
+  and which checks). The call waits a short
   settle window (20 seconds): a send that ends inside it answers with its
   outcome, as before. Otherwise the answer is `posting; waiting on the
   approval gate (required checks and <policy checks>)` when the staged event

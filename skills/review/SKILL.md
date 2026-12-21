@@ -1438,16 +1438,20 @@ of them set, nothing changes.
   `branches/{base}` and `rules/branches/{base}`, `commits/{sha}/status`):
   - `approve_gate_check`: a check-run name, or a list of names or globs. Wait
     until a matching run exists on the head and has completed. One still
-    running at the deadline holds the approval; one with no run at all by
-    then does not (nothing is coming to wait for).
-  - `approve_gate_wait_min`: how long to wait, in minutes (default 10; only
-    read when a gate key is set).
+    running at the deadline keeps the approval waiting; one with no run at
+    all by then does not (nothing is coming to wait for).
+  - `approve_gate_wait_min`: how long `send` waits, in minutes (default 10;
+    only read when a gate key is set).
+  - `approve_gate_pending_max_min`: how long `send --background` waits for
+    checks still pending (default 240). HUD's `review_post` sends this way:
+    its job is detached and holds no slot, so it can wait out a slow
+    presubmit. Looks run every 30 seconds for ten minutes, then every two.
   - `approve_gate_skip_title`: a template that may hold `{head}`. A gated run
     whose `output.title` equals it filled in means the approval exists
     already.
   - `approve_gate_block_checks`: names or globs. A matching run that is not
-    success blocks. With no findings author set, it blocks on its own (failed
-    at once, pending at the deadline), as before. With one set, it blocks only
+    success blocks. With no findings author set, it blocks on its own (failed,
+    at once; still pending at the deadline, it waits). With one set, it blocks only
     while that author has an open finding for it (below).
   - `approve_gate_findings_author`: the login whose inline comments are
     findings (`octo-reviewer[bot]`; the `[bot]` suffix is optional). Unset
@@ -1467,12 +1471,20 @@ of them set, nothing changes.
   `REVIEW_GATED` (`codeowners-gate`), or its run's title says it waits on a
   review or approval. That is the check this approval satisfies, so it never
   holds one. Any other required check failing is a COMMENT at once; pending,
-  or never reported, at the deadline, a COMMENT. Then each block check that is
+  or never reported, at the deadline, it waits. Then each block check that is
   not success: with a findings author set, it blocks when that author has an
   inline finding whose heading names that check, at a blocking severity, not
   resolved, not outdated, and not pre-existing; neutral with only low
-  findings approves. Then a gated check still running at the deadline: a
-  COMMENT. Otherwise APPROVE.
+  findings approves. Then a gated check still running at the deadline: it
+  waits. Otherwise APPROVE.
+
+  Only a failing check caps the verdict; a pending one never does, since
+  required checks gate the merge anyway. A check still pending at the
+  deadline holds the post: nothing goes out, the run stays rendered, `send`
+  exits 1 with `gate: held, nothing posted ... (waiting on <checks>)`, and
+  `work/post.gate.json` records `event: held, waiting: true` with the
+  pending names. Send again later, or let `review_post`'s background wait
+  run.
 
   Globs: `*` stays within one `/` segment, a `**` segment matches zero or
   more segments, anything else is literal, so a bare name is exact. Held back
@@ -1480,7 +1492,8 @@ of them set, nothing changes.
   go out as a COMMENT, `send` prints `gate: APPROVE posted as COMMENT:
   <reason>`, and `work/post.gate.json` records it. A head that moved off the
   staged one during the wait (re-read over REST once the gate has passed:
-  `head moved during gate wait (<old> -> <new>)`) is a COMMENT too. A COMMENT
+  `head moved during gate wait (<old> -> <new>)`; each look after the first
+  re-reads it, so a long wait ends as soon as it moves) is a COMMENT too. A COMMENT
   or REQUEST_CHANGES verdict is never gated.
 
   A read that fails is not a gate that did not clear: `send` holds the post
@@ -1496,7 +1509,7 @@ of them set, nothing changes.
   A downgraded review says so in its first paragraph, after the policy
   `prefix`. The gate's line names the check and its state or its finding:
   `**Approval held: unit tests is failing** (posted as a comment).`,
-  `**Approval held: e2e has not reported** ...`, `**Approval held:
+  `**Approval held:
   reviewer/team-a has an open medium finding** (<link>), posted as a
   comment.`, `**Approval held: the head moved during the gate wait** ...`. It
   never says "required checks" when no required check is red. The others are
@@ -1517,6 +1530,7 @@ bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
 request_changes: comment
 approve_gate_check: [Example gate]
 approve_gate_wait_min: 10
+approve_gate_pending_max_min: 240
 approve_gate_skip_title: "Approved at {head}"
 approve_gate_block_checks: ["reviewer/*", "Security Scan"]
 approve_gate_findings_author: octo-reviewer[bot]

@@ -148,8 +148,8 @@ test('gate: a fake gh printing past a forced small buffer holds the post, record
 });
 
 test('gate: a downgrade to COMMENT writes gate_downgrade with changed_outcome true', () => {
-  const { run, root } = staged({ policy: GATED });
-  const gh = fnGh({ runs: [{ name: 'Example gate', status: 'in_progress', conclusion: null, output: { title: null } }] });
+  const { run, root } = staged({ policy: GATED.replace('approve_gate_wait_min: 0', 'approve_gate_wait_min: 0\napprove_gate_skip_title: "Approved at {head}"') });
+  const gh = fnGh({ runs: [{ name: 'Example gate', status: 'completed', conclusion: 'success', output: { title: `Approved at ${HEAD}` } }] });
   const r = send(run, HEAD, { root, runGh: gh, record: () => {}, gate: clock() });
   assert.equal(r.ok, true, JSON.stringify(r.reasons));
   const recs = ledger(root);
@@ -158,6 +158,18 @@ test('gate: a downgrade to COMMENT writes gate_downgrade with changed_outcome tr
   assert.equal(recs[0].from, 'APPROVE');
   assert.equal(recs[0].to, 'COMMENT');
   assert.equal(recs[0].changed_outcome, true);
+  assert.match(recs[0].reason, /already approved at/);
+});
+
+test('gate: a check still pending at the deadline writes gate_held, not a downgrade (pending never caps)', () => {
+  const { run, root } = staged({ policy: GATED });
+  const gh = fnGh({ runs: [{ name: 'Example gate', status: 'in_progress', conclusion: null, output: { title: null } }] });
+  const r = send(run, HEAD, { root, runGh: gh, record: () => {}, gate: clock() });
+  assert.equal(r.held, true);
+  const recs = ledger(root);
+  assert.deepEqual(recs.map((x) => x.kind), ['gate_held']);
+  shaped(recs[0]);
+  assert.equal(recs[0].to, 'held (nothing posted)');
   assert.match(recs[0].reason, /Example gate.*pending/);
 });
 

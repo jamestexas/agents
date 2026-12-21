@@ -319,7 +319,9 @@ export function runPostJob(runDir, { root = process.env.HUD_ROOT || path.join(os
   let result;
   try {
     if (!job || !SHA.test(job.head ?? '')) throw new Error(`no post job with a head recorded in ${files.record}`);
-    const argv = [path.join(SCRIPTS, 'post.mjs'), runDir, 'send', job.head];
+    // --background: the job is detached and holds no slot, so post.mjs may
+    // wait out a slow presubmit (approve_gate_pending_max_min), not 10 min.
+    const argv = [path.join(SCRIPTS, 'post.mjs'), runDir, 'send', job.head, '--background'];
     const sent = exec === sh ? sendToFiles(argv, env, files) : stubSend(exec, argv, env, files);
     const done = finishPost({ root, roots: () => rootsOf(root, listStores), ref: job.pr, head: job.head, sent, exec, env, now: now() });
     result = { exit: sent.status, ...(sent.signal ? { signal: sent.signal } : {}), ended: new Date().toISOString(), text: done.text, isError: done.isError };

@@ -153,15 +153,18 @@
 //                                # completed (approve-gate.mjs); none by
 //                                # the deadline does not hold it
 //   approve_gate_wait_min: 10    # how long send waits for them (minutes)
+//   approve_gate_pending_max_min: 240
+//                                # how long `send --background` (the post
+//                                # job, which holds no slot) waits for checks
+//                                # still pending; looks back off to every 2 min
 //   approve_gate_skip_title: "Approved at {head}"
 //                                # a gated run with this output.title (with
 //                                # {head} filled in) means approved already
 //   approve_gate_block_checks: ["security/*"]
-//                                # a matching run that is not success, or
-//                                # still pending at the deadline, holds the
-//                                # approval back; with a findings author set,
-//                                # only while that author has an open
-//                                # blocking finding for it
+//                                # a matching run that is not success holds
+//                                # the approval back (still pending, it waits);
+//                                # with a findings author set, only while that
+//                                # author has an open blocking finding for it
 //   approve_gate_findings_author: "octo-reviewer[bot]"
 //   approve_gate_findings_heading: ^\*\*(?<check>[^*]+)\*\* · (?<severity>\w+)
 //                                # taken whole (no trailing comment)
@@ -173,13 +176,14 @@
 //   ---
 //
 // The approval gate never refuses and never blocks: when it holds an APPROVE
-// back (a required check failing, or pending at the deadline; a gated check
-// pending at the deadline; approved already at the head; a block check not
-// success, with an open finding when a findings author is set; or the head
-// moved off the staged one by the end of the wait, re-read over REST), send
-// posts the same body and findings as a COMMENT led by the gate's lead line,
-// which names the check, prints `gate: ...` and writes the reason to
-// work/post.gate.json. A read that fails holds the post instead. Globs: `*` stays within a `/` segment,
+// back (a required check failing; approved already at the head; a block check
+// failed, or not success with an open finding when a findings author is set;
+// or the head moved off the staged one during the wait, re-read over REST),
+// send posts the same body and findings as a COMMENT led by the gate's lead
+// line, which names the check, prints `gate: ...` and writes the reason to
+// work/post.gate.json. Only a failing check caps the verdict: a check still
+// pending at the deadline holds the post instead (nothing goes out, the run
+// stays rendered, send again later), as does a read that fails. Globs: `*` stays within a `/` segment,
 // `**` spans segments, a bare name is exact. Check runs are read over REST.
 //
 // Every body leaves through outgoing(): stage builds the payload with it and
@@ -220,7 +224,7 @@ const readText = (p) => { try { return fs.readFileSync(p, 'utf8'); } catch { ret
 /** The policy's checkable rules from its frontmatter; null when there is no policy. */
 export function parsePolicy(text) {
   if (typeof text !== 'string') return null;
-  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_skip_title: '', approve_gate_block_checks: [], approve_gate_findings_author: '', approve_gate_findings_heading: '', approve_gate_findings_severities: ['high', 'medium'], approve_gate_findings_preexisting: '', request_changes: 'allow' };
+  const policy = { prefix: '', discuss_only: [], own: 'stage', failed_checks: 'cap', render: null, settles_overrides_changes_requested: false, bot_marker: '', approve_gate_check: [], approve_gate_wait_min: 10, approve_gate_pending_max_min: 240, approve_gate_skip_title: '', approve_gate_block_checks: [], approve_gate_findings_author: '', approve_gate_findings_heading: '', approve_gate_findings_severities: ['high', 'medium'], approve_gate_findings_preexisting: '', request_changes: 'allow' };
   const fm = text.match(/^---\n([\s\S]*?)\n---/);
   if (!fm) return policy;
   for (const line of fm[1].split('\n')) {
@@ -255,9 +259,9 @@ export function parsePolicy(text) {
       if (REQUEST_CHANGES.includes(v)) policy.request_changes = v;
       else { policy.request_changes = 'comment'; policy.request_changes_warning = `policy request_changes: ${unquote(raw)} is not allow or comment; treated as comment`; }
     }
-    else if (key === 'approve_gate_wait_min') {
+    else if (key === 'approve_gate_wait_min' || key === 'approve_gate_pending_max_min') {
       const n = Number(unquote(raw));
-      if (unquote(raw) !== '' && Number.isFinite(n) && n >= 0) policy.approve_gate_wait_min = n;
+      if (unquote(raw) !== '' && Number.isFinite(n) && n >= 0) policy[key] = n;
     }
   }
   if (!FAILED_CHECKS.includes(policy.failed_checks)) policy.failed_checks = 'cap';
@@ -650,7 +654,7 @@ export function send(run, head, opts = {}) {
   return result;
 }
 
-function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, checkFollowup = followupCheck }, fallback) {
+function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, background = false, checkFollowup = followupCheck }, fallback) {
   const payload = readJSON(path.join(run, 'work', 'post.payload.json'));
   const s = readJSON(path.join(run, 'state.json')) ?? {};
   const reasons = [];
@@ -816,7 +820,11 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ch
   let event = payload.event;
   let gate;
   if (event === 'APPROVE' && gateConfigured(policy)) {
-    gate = approvalGate(policy, { runGh, repo: payload.repo, pr: payload.pr, head: now.headRefOid, reviewGated: process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : REVIEW_GATED, ...gateOpts });
+    // In the background (the post job: detached, no slot, no model) the wait
+    // for pending checks runs to approve_gate_pending_max_min, since a slow
+    // presubmit can take hours; in the foreground, approve_gate_wait_min.
+    const waitMin = background ? policy.approve_gate_pending_max_min : policy.approve_gate_wait_min;
+    gate = approvalGate(policy, { runGh, repo: payload.repo, pr: payload.pr, head: now.headRefOid, reviewGated: process.env.FRESHNESS_REVIEW_GATED ? new RegExp(process.env.FRESHNESS_REVIEW_GATED, 'i') : REVIEW_GATED, waitMin, ...gateOpts });
     // The wait can be minutes: before approving, ask again over REST whether
     // the head is still the one staged. Moved or unreadable, a COMMENT.
     if (gate.approve) {
@@ -831,7 +839,9 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ch
     // A read that failed says nothing about the checks: hold the post rather
     // than downgrade it. Nothing goes out, the run stays rendered, and the next
     // send tries again.
-    if (gate.unreadable) {
+    // Checks still pending at the deadline are not failing: they never cap
+    // the verdict, so the post waits for them the same way.
+    if (gate.unreadable || gate.waiting) {
       try { fs.writeFileSync(path.join(run, 'work', 'post.gate.json'), `${JSON.stringify({ ...gate, event: 'held' }, null, 2)}\n`); } catch { /* the result still carries it */ }
       fallback({ ...fb, kind: 'gate_held', from: 'APPROVE', to: 'held (nothing posted)', reason: gate.reason, changed_outcome: true });
       return { ok: false, held: true, reasons: [`held, not posted: ${gate.reason}`], gate };
@@ -893,15 +903,16 @@ function main(argv) {
     process.stdout.write(marked === text ? text : `${marked}\n`);
     return 0;
   }
-  const [run, verb, head] = argv;
+  const background = argv.includes('--background');
+  const [run, verb, head] = argv.filter((a) => a !== '--background');
   if (!run || !['stage', 'send', 'settles'].includes(verb)) {
-    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> | post.mjs <run> settles | post.mjs mark < body');
+    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> [--background] | post.mjs <run> settles | post.mjs mark < body');
     return 2;
   }
   if (verb === 'settles') return printSettles(run);
-  const r = verb === 'stage' ? stage(run) : send(run, head);
+  const r = verb === 'stage' ? stage(run) : send(run, head, { background });
   if (!r.ok) {
-    if (r.held) console.error(`gate: held, nothing posted; the run stays rendered, send again later: ${r.gate.reason}`);
+    if (r.held) console.error(`gate: held, nothing posted; the run stays rendered, send again later${r.gate.waiting ? ` (waiting on ${r.gate.pending.join(', ')})` : ''}: ${r.gate.reason}`);
     else if (r.gate) console.error(`gate: ${r.gate.approve ? 'passed' : `APPROVE would post as COMMENT: ${r.gate.reason}`}`);
     for (const why of r.reasons) console.error(`refused: ${why}`);
     return 1;
@@ -912,7 +923,7 @@ function main(argv) {
     const over = p.approved_over_failing ? ` (failing checks, auto-merge off: ${p.approved_over_failing.join(', ')})` : '';
     if (p.render) console.log(`render: ${p.render.status}${p.render.restored ? ` (${p.render.restored} dropped item(s) added back)` : ''}`);
     const policy = parsePolicy(readText(path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md')));
-    if (p.event === 'APPROVE' && gateConfigured(policy)) console.log(`gate: send waits up to ${policy.approve_gate_wait_min} min for ${[...policy.approve_gate_check, ...policy.approve_gate_block_checks].join(', ')} at the head, and posts a COMMENT if they do not clear it`);
+    if (p.event === 'APPROVE' && gateConfigured(policy)) console.log(`gate: send waits up to ${policy.approve_gate_wait_min} min (${policy.approve_gate_pending_max_min} in the background) for the required checks and ${[...policy.approve_gate_check, ...policy.approve_gate_block_checks].join(', ') || 'no named checks'} at the head; a failing one posts a COMMENT, and one still pending holds the post`);
     if (policy?.request_changes_warning) console.error(`warning: ${policy.request_changes_warning}`);
     if (p.downgraded) console.log(`REQUEST_CHANGES will post as COMMENT: ${p.downgraded}`);
     console.log(`${p.repo}#${p.pr} at ${p.head}: ${p.event}${p.capped ? ` (${p.capped})` : ''}${over}, ${p.comments.length} inline comment(s)${p.stage_only ? ', stage only (own PR)' : ''}`);

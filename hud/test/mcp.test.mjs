@@ -63,7 +63,7 @@ test("review_post sends only with a full sha, and only through post.mjs send", (
   assert.equal(run.calls.length, 0);
   const r = call("review_post", { pr: "o/r#7", head: SHA }, { root, run });
   assert.equal(r.isError, false);
-  assert.deepEqual(run.calls[0].args.slice(-2), ["send", SHA]);
+  assert.deepEqual(run.calls[0].args.slice(-3), ["send", SHA, "--background"], "the detached job may wait out a slow presubmit");
 });
 
 test("unknown PRs and malformed refs are refused without running anything", () => {
@@ -314,6 +314,9 @@ test("review_post starts the send as a detached job, records it, and answers at 
   // The gate waits on the PR's required checks too (bar review-gated ones), so the
   // policy's names are not the whole list, and the line does not claim they are.
   assert.match(r.text, /^posting; waiting on the approval gate \(required checks and ci \/ gate, security\/\*\) /);
+  // The job sends with --background: its wait is the pending maximum (240 by
+  // default), and a check still pending then holds the post, never a COMMENT.
+  assert.match(r.text, /waits up to 240 min for checks still pending: a failing one posts a COMMENT, and one still pending then holds the post/);
   assert.match(r.text, /review_post_status/);
   assert.equal(spawnJob.starts.length, 1);
   assert.equal(spawnJob.starts[0].run, RUN(root));
@@ -436,7 +439,7 @@ test("the job runner sends through post.mjs, logs both streams, and records exit
   const job = { run: RUN(root), pr: "o/r#7", head: SHA };
   putJSON(path.join(RUN(root), "work/post.job.json"), { ...job, pid: 1, started: "2026-01-02T00:00:00Z", log: path.join(RUN(root), "work/post.job.log"), stderr: path.join(RUN(root), "work/post.job.stderr") });
   runPostJob(RUN(root), { root, run, listStores: () => [] });
-  assert.deepEqual(run.calls[0].args.slice(-3), [RUN(root), "send", SHA]);
+  assert.deepEqual(run.calls[0].args.slice(-4), [RUN(root), "send", SHA, "--background"]);
   const res = JSON.parse(fs.readFileSync(path.join(RUN(root), "work/post.job.result.json"), "utf8"));
   assert.equal(res.exit, 0);
   assert.equal(typeof res.ended, "string");
