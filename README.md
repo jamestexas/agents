@@ -133,7 +133,7 @@ It links three things, not two: `agents/` and `skills/` into `~/.claude/`, and t
 | [`prior-art-cartographer`](skills/prior-art-cartographer/SKILL.md) | pre-approved | Produce cited, structured comparisons between a project and external systems solving adjacent problems; updates a prior-art matrix. |
 | [`problem-decomposer`](skills/problem-decomposer/SKILL.md) | pre-approved | Decompose an aspiration into dispatchable bead specs via 5-whys descent + a 7-property rubric. |
 | [`readme-restructure`](skills/readme-restructure/SKILL.md) | pre-approved | Restructure a README for human skimmers and LLM ingestion — fixes frontloaded internals, moves the value prop into the first 200 tokens, generates a diff for review. |
-| [`relay`](skills/relay/SKILL.md) | pre-approved | Message a Claude Code session on another host, such as the ws orchestrator, and read replies, through hud mail and the HUD sync. |
+| [`relay`](skills/relay/SKILL.md) | pre-approved | Message a Claude Code session on another host, such as an orchestrator on a workstation, and read replies, through hud mail and the HUD sync. |
 | [`repo-description-polish`](skills/repo-description-polish/SKILL.md) | pre-approved | Audit and polish the GitHub repo description — the pitch shown in search results, previews, and embeds. |
 | [`repo-homepage-set`](skills/repo-homepage-set/SKILL.md) | pre-approved | Audit and set the GitHub repo homepage URL — the link on the repo card's "About" panel and every search result. |
 | [`repo-social-preview`](skills/repo-social-preview/SKILL.md) | pre-approved | Audit the GitHub OpenGraph social preview image shown when a repo URL is posted on HN/Twitter/Slack/Discord. |
