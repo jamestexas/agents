@@ -9,6 +9,10 @@ Every decision a loop makes is code: what to pick, whether it worked, when to
 retry and when to give up. The act it runs may be an agent. The loop around
 it is not, so it never stops because something felt finished.
 
+New to loops? [A first loop, no AI in it](ARCHITECTURE.md#a-first-loop-no-ai-in-it)
+is the whole engine in two shell scripts and one file. This page is the
+reference; its examples are the bundled pull-request review loop.
+
 ## A pass
 
 ```

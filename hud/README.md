@@ -76,6 +76,7 @@ hud sync                               # commit the content tree; back it up onl
 found and what it left as a stub, and status prints the resolved tree, the
 service state, and which upstreams are actually answering. Between them, that
 is the fastest way to see what this HUD is wired to and what it is not.
+To change or extend it, read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) next.
 
 ## The `hud` command
 
@@ -121,6 +122,9 @@ the server binds `127.0.0.1` literally, so that key cannot expose the HUD. Which
 
 ## Further reading
 
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — start here to change or
+  extend the HUD: how the pieces fit, where each kind of extension goes,
+  which shapes are contracts, a first loop with no AI in it, and forking
 - [docs/SOURCES.md](docs/SOURCES.md) — every `hud.toml` key, what tool or
   service enables it, and what each panel does when its source is absent
 - [docs/CARDS.md](docs/CARDS.md) — `[cards.*]`: a panel as a declared source,
