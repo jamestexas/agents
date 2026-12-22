@@ -109,7 +109,7 @@ test('list says what each worktree is; prune frees stale holds and removes per-P
   const repo = path.join(dir, 'repo');
   const git = (...a) => assert.equal(spawnSync('git', a, { encoding: 'utf8' }).status, 0, a.join(' '));
   git('init', '-q', repo);
-  git('-C', repo, '-c', 'user.email=t@example.invalid', '-c', 'user.name=t', 'commit', '-q', '--allow-empty', '-m', 'c');
+  git('-C', repo, '-c', 'user.email=t@example.invalid', '-c', 'user.name=t', '-c', 'commit.gpgsign=false', 'commit', '-q', '--allow-empty', '-m', 'c');
   fs.mkdirSync(root, { recursive: true });
   const legacy = path.join(root, 'acme-widget-42');
   git('-C', repo, 'worktree', 'add', '-q', '--detach', legacy);
