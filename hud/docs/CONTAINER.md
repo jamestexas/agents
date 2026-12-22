@@ -26,8 +26,9 @@ The signing key is a local build credential generated per clone, not a release
 key — it is gitignored, and nothing verifies the published image against it.
 
 **This image is for distribution and for handing the HUD to a peer. It is not
-the recommended way to run your own HUD.** `launchd` via
-`hud/service/install.sh` remains that: it runs as you, on your filesystem,
+the recommended way to run your own HUD.** Running it as you remains that
+(`hud start`: launchd on macOS, the `serve` job under systemd elsewhere,
+[JOBS.md](JOBS.md)): it runs as you, on your filesystem,
 where every path the panels reach already resolves. The next two sections are
 the reason — containerising the HUD costs you most of the right-hand column.
 

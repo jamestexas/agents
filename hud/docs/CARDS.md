@@ -7,11 +7,12 @@ The server owns sources and joins and serves one JSON shape per card at
 column list. Adding a card is a `hud.toml` stanza and, for a new source shape, a
 normaliser file in-tree — no route, no panel code.
 
-This is steps 1–2 of the design: the registry, the `fs` and `http` kinds, the
-`reviews` and `board` cards with the reviews join, and the old `/api/reviews`
-and `/api/dyn/board` routes kept as aliases. The per-source `[sources.*]`
-tables in [SOURCES.md](SOURCES.md) still drive every other panel and are
-synthesised into cards where a card exists for them (below).
+Three kinds read rows (`fs`, `http`, `cmd`) and a normaliser per shape
+whitelists them (`cards/normalize/`). The old `/api/reviews` and
+`/api/dyn/board` routes are kept as aliases. A tree with no `[cards]` table
+still works: its `[sources.*]` tables ([SOURCES.md](SOURCES.md)) are
+synthesised into cards where a card exists for them (below), and drive the
+panels that have no card.
 
 ## The schema
 

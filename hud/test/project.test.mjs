@@ -48,8 +48,8 @@ function tree(t, extra = {}) {
     "projects/alpha/boards/fresh.json": board("Fresh board", "2026-06-25T00:00:00Z"),
     "projects/alpha/boards/old.json": board("Old board", new Date(NOW - (STALE_DAYS + 5) * DAY).toISOString()),
     "projects/alpha/tracker.html": "<html><head><title>Alpha tracker</title></head></html>",
-    "projects/alpha/prs/PR-7/review.md": "chainguard-example/repo#7\n",
-    "projects/alpha/prs/PR-9/review.md": "chainguard-example/repo#9\n",
+    "projects/alpha/prs/PR-7/review.md": "owner/repo#7\n",
+    "projects/alpha/prs/PR-9/review.md": "owner/repo#9\n",
     "projects/beta/notes/2026-06-01-a.md": "# A beta note\n",
     "projects/beta/boards/b.json": board("Beta board", "2026-06-01T00:00:00Z"),
     ...extra,
@@ -92,21 +92,21 @@ test("PR state comes only from a --check: unchecked without one, then each folde
   const asked = [];
   const lookup = async (prs) => {
     asked.push(...prs.map((p) => `${p.repo}#${p.number}`));
-    return new Map([["chainguard-example/repo#7", "MERGED"], ["chainguard-example/repo#9", "OPEN"]]);
+    return new Map([["owner/repo#7", "MERGED"], ["owner/repo#9", "OPEN"]]);
   };
   await checkPrs(root, "alpha", { lookup, now: NOW });
-  assert.deepEqual(asked.sort(), ["chainguard-example/repo#7", "chainguard-example/repo#9"], "only folders with a repository are asked about");
+  assert.deepEqual(asked.sort(), ["owner/repo#7", "owner/repo#9"], "only folders with a repository are asked about");
   const inv = projectInventory(root, "alpha", { now: NOW });
   assert.deepEqual(inv.prs.map((p) => [p.number, p.state]), [[11, "unknown"], [9, "open"], [7, "finished"]]);
   assert.equal(inv.pr_state_as_of, new Date(NOW).toISOString());
   const fin = inv.loose_ends.find((l) => l.kind === "finished-pr");
   assert.equal(fin.path, "projects/alpha/prs/PR-7");
-  assert.match(fin.why, /chainguard-example\/repo#7 is merged; hud tidy --apply moves it/);
+  assert.match(fin.why, /owner\/repo#7 is merged; hud tidy --apply moves it/);
 });
 
 test("a --check of one project keeps what another project's check recorded", async (t) => {
-  const root = tree(t, { "projects/beta/prs/PR-3/review.md": "chainguard-example/other#3\n" });
-  await checkPrs(root, "beta", { lookup: async () => new Map([["chainguard-example/other#3", "CLOSED"]]), now: NOW });
+  const root = tree(t, { "projects/beta/prs/PR-3/review.md": "owner/other#3\n" });
+  await checkPrs(root, "beta", { lookup: async () => new Map([["owner/other#3", "CLOSED"]]), now: NOW });
   await checkPrs(root, "alpha", { lookup: async () => new Map(), now: NOW });
   assert.deepEqual(projectInventory(root, "beta", { now: NOW }).prs.map((p) => p.state), ["finished"]);
   assert.deepEqual(projectInventory(root, "alpha", { now: NOW }).prs.map((p) => p.state), ["unknown", "unknown"], "asked and GitHub said nothing");

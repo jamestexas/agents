@@ -138,8 +138,9 @@ either. Everything else in this tree is authored content and gets committed.
 `hud start` serves this tree; `hud status` says what it is actually wired to.
 The server locates the tree by `HUD_ROOT`, never by where its own file sits.
 
-`hud.toml`'s `[sources.*]` tables are the switchboard: a source present enables
-its panel, absent removes it, no code change either way. Every key, what
+`hud.toml` is the switchboard: a `[cards.*]` table (or, in an older tree, a
+`[sources.*]` table) present enables its panel, absent removes it, no code
+change either way. Every key, what
 enables it, and what each panel does when its source is absent:
 `_hud/docs/SOURCES.md`.
 

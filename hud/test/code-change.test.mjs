@@ -24,9 +24,12 @@ function tree() {
   return dir;
 }
 
+// Each bump lands a distinct second later: two writes of the same length in
+// one millisecond would otherwise carry the same stamp.
+let bumps = 0;
 function bump(file, text) {
   fs.writeFileSync(file, text);
-  const later = new Date(Date.now() + 5000);
+  const later = new Date(Date.now() + 5000 + 1000 * ++bumps);
   fs.utimesSync(file, later, later);
 }
 

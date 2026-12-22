@@ -26,7 +26,7 @@ Receipts persist in `$.store` per session, so they survive mod reloads, `--resum
 
 - `/hud` or `/hud status`: counts and `~/hud` state
 - `/hud open`: open the receipts pane
-- `/hud flush`: write unflushed receipts as an inbox note via `hud new inbox --body-file -`, then mark them flushed. Run `hud sync` afterward to push.
+- `/hud flush`: write unflushed receipts as an inbox note via `hud new inbox --body-file -`, then mark them flushed. Run `hud sync` afterward to commit it (it leaves the machine only as `[backup]` or `[remote]` says).
 
 ## Where it writes, and what it never keeps
 

@@ -7,9 +7,10 @@ way it does. `hud status` itself is a row in
 ## The document
 
 `hud status --json` emits one document carrying a versioned `schema`
-(`hud-status/v1`): the resolved root, how the config resolved, serving state
+(`hud-status/v1`): when it was generated (`generated_at`), the resolved root, how the config resolved, serving state
 and HTTP code, the service's label/loaded/pid, the log path, where the CLI is
-linked, a `backup` object, a `stores` array, and an `upstreams` array.
+linked, a `backup` object, a `stores` array, an `upstreams` array, and `mail`: the
+mail poller's last status, or null with no `[remote]`.
 
 `stores` is additive within `v1`: a consumer written before it existed still
 validates, since nothing was renamed or removed.

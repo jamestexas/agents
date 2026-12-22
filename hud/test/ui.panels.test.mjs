@@ -81,15 +81,15 @@ test("trackers sort by date (the server's order) or by name, a reader's choice k
   const byText = new Function(`${html.match(/const byText = .*;/)[0]} return byText;`)();
   const byName = new Function("byText", `return ${table.match(/\["name", (\(a, b\) => [^\]]+)\]/)[1]};`)(byText);
   const items = [
-    { project: "plg-egress", title: "b" },
-    { project: "ces", title: "Monday" },
-    { project: "Auth0", title: "z" },
-    { project: "ces", title: "CES in depth" },
+    { project: "zeta-svc", title: "b" },
+    { project: "gamma", title: "Monday" },
+    { project: "Alpha", title: "z" },
+    { project: "gamma", title: "Gamma in depth" },
     { title: "no project" },
   ];
   assert.deepEqual(
     [...items].sort(byName).map((i) => `${i.project ?? ""}/${i.title}`),
-    ["/no project", "Auth0/z", "ces/CES in depth", "ces/Monday", "plg-egress/b"],
+    ["/no project", "Alpha/z", "gamma/Gamma in depth", "gamma/Monday", "zeta-svc/b"],
     "project, then title, ignoring case",
   );
 

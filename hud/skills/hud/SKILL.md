@@ -282,8 +282,8 @@ reports the two things below that a walk by eye misses at a few hundred
 entries. Then walk `$HUD_ROOT` for the rest, and report all of it together.
 
 - **Tags** — a tag is for a cross-cutting topic a view filters on. `hud lint`
-  flags one that restates the path (`ces` on a note under `projects/ces/`),
-  a status or kind (`archive`, `review`, `scratch`), or a ticket (`cus-1325`,
+  flags one that restates the path (`widgets` on a note under `projects/widgets/`),
+  a status or kind (`archive`, `review`, `scratch`), or a ticket (`abc-123`,
   which belongs in `tickets:`), plus spellings of one tag (`read-path`,
   `Read_Paths`) and tags carrying their own quotes. Propose the edit it names;
   list the used-once tags without proposing anything — a stray may be the
