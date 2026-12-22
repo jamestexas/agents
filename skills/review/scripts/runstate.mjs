@@ -164,14 +164,25 @@ const CITATION = /(?:[\w.-]+\/)+[\w.-]+|[\w-]+\.[A-Za-z0-9]{1,6}:\d+|\bhunk\s+\d
 const RUN_PATH = /^(?:evidence\/|work\/|git\/|probes\/|pr\/|rules\/|prior\/)/;
 const norm = (s) => String(s ?? '').replace(/[`*_]/g, '').replace(/\s+/g, ' ').trim().toLowerCase();
 
-/** The 1-based position in `candidates` a refutation's Finding cell names, or 0. */
+/** The 1-based position in `candidates` a refutation's Finding cell names, 0 for none, -1 when ambiguous. */
 function candidateOf(cell, candidates) {
   const n = norm(cell);
   if (!n) return 0;
   const exact = candidates.findIndex((c) => norm(c.text) === n);
   if (exact >= 0) return exact + 1;
-  const pos = n.match(/^#?(\d+)\.?$/);
-  if (pos && Number(pos[1]) >= 1 && Number(pos[1]) <= candidates.length) return Number(pos[1]);
+  // A bare number is read as a ledger row when one matches, since
+  // candidates.md lists each candidate as "- row N:". Read as a position too,
+  // the two could name different candidates; that is refused (-1) rather
+  // than guessed, which once attached a verdict to the wrong candidate.
+  const bare = n.match(/^(#?)(\d+)\.?$/);
+  if (bare) {
+    const k = Number(bare[2]);
+    const byRow = candidates.findIndex((c) => c.row === k) + 1;
+    const byPos = k >= 1 && k <= candidates.length ? k : 0;
+    if (byRow && byPos && byRow !== byPos && !bare[1]) return -1;
+    if (bare[1] && byPos) return byPos; // "#2" is a position
+    return byRow || byPos;
+  }
   const row = n.match(/\brow\s*(\d+)\b/);
   if (row) { const i = candidates.findIndex((c) => c.row === Number(row[1])); if (i >= 0) return i + 1; }
   if (n.length >= 8) { const i = candidates.findIndex((c) => { const t = norm(c.text); return t.length >= 8 && (t.includes(n) || n.includes(t)); }); if (i >= 0) return i + 1; }
@@ -204,6 +215,7 @@ export function reviewRefutations(text, candidates = [], { exists } = {}) {
     const v = norm(verdictCell).match(REF_VERDICT)?.[1];
     if (!v) return rejected.push({ ...out, reason: `verdict "${verdictCell}" is not stands, falls or narrows (to: ...)` });
     const candidate = candidateOf(finding, candidates);
+    if (candidate < 0) return rejected.push({ ...out, reason: `"${finding.trim()}" is both ledger row ${finding.trim()} and a different candidate's position; write "row N" as candidates.md lists it` });
     if (!candidate) return rejected.push({ ...out, reason: 'names no candidate in work/candidates.md' });
     if (v === 'falls') {
       const cites = [...why.matchAll(CITATION)].map((m) => m[0]);
