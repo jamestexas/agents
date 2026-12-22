@@ -30,9 +30,12 @@
 //   worktree-pool.mjs holds --run RUN           exit 0 if RUN still holds its slot
 //   worktree-pool.mjs list  [--root R] [--json] every slot: free, held or stale
 //                     (and why), and worktrees left by the per-PR layout
-//   worktree-pool.mjs prune [--root R] [--free] breaks stale holds, removes
-//                     per-PR worktrees left from before the pool; --free also
-//                     removes free slots, to get the disk back
+//   worktree-pool.mjs prune [--root R] [--free] [--dry-run]
+//                     breaks stale holds and removes per-PR worktrees left
+//                     from before the pool that nothing wrote to for an hour
+//                     (anywhere in them, not just the top directory); --free
+//                     also removes free slots, to get the disk back;
+//                     --dry-run says what it would do and changes nothing
 //
 // Environment: REVIEW_WORKTREE_ROOT (default $TMPDIR/review-worktrees),
 // REVIEW_WORKTREE_POOL (2), REVIEW_WORKTREE_WAIT_MINUTES (120),
@@ -209,11 +212,48 @@ export function list(root, { askGitHub = false, state = prState } = {}) {
       const why = o ? staleReason(p, { askGitHub, state }) : null;
       const st = o ? readJson(path.join(o.run, 'state.json')) : null;
       rows.push({ path: p, kind: 'slot', status: !o ? 'free' : why ? 'stale' : 'held', reason: why, repo: o?.repo ?? null, pr: o?.pr ?? null, run: o?.run ?? null, phase: st?.phase ?? null, since: o?.since ?? null });
-    } else if (LEGACY_RE.test(name) && fs.existsSync(path.join(p, '.git'))) {
-      rows.push({ path: p, kind: 'per-pr', status: 'stale', reason: 'left by the per-PR layout the pool replaced', idle_min: Math.round((Date.now() - mtime(p)) / 60_000) });
+    } else if (LEGACY_RE.test(name)) {
+      const broken = !fs.existsSync(path.join(p, '.git'));
+      rows.push({
+        path: p,
+        kind: 'per-pr',
+        status: 'stale',
+        reason: broken ? 'a half-made checkout of the per-PR layout (no .git)' : 'left by the per-PR layout the pool replaced',
+        idle_min: Math.round((Date.now() - newestWrite(p)) / 60_000),
+      });
     }
   }
   return rows;
+}
+
+/**
+ * When anything under `dir` was last written. A build writes deep in the
+ * tree and leaves the top directory's own mtime alone, so that alone would
+ * call a checkout in use idle. Stops at the first file newer than `recentMs`
+ * ago, so a busy checkout costs little; an idle one is walked once.
+ */
+export function newestWrite(dir, { recentMs = 60 * 60_000, now = Date.now() } = {}) {
+  let newest = mtime(dir);
+  const stack = [dir];
+  while (stack.length) {
+    const d = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      if (e.name === '.git') continue;
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else {
+        newest = Math.max(newest, mtime(p));
+        if (now - newest < recentMs) return newest;
+      }
+    }
+  }
+  return newest;
 }
 
 /** The repository a worktree belongs to, from its .git file. */
@@ -233,19 +273,20 @@ const removeWorktree = (wt) => {
  * the old layout still going would be touching its own). `free` also removes
  * free slots.
  */
-export function prune(root, { free = false, askGitHub = true, state = prState, log = (s) => process.stdout.write(`${s}\n`) } = {}) {
+export function prune(root, { free = false, dryRun = false, askGitHub = true, state = prState, log = (s) => process.stdout.write(`${s}\n`) } = {}) {
   const done = [];
+  const act = (fn, [did, would], rest) => {
+    if (!dryRun) fn();
+    done.push(`${dryRun ? would : did} ${rest}`);
+  };
+  const FREE = ['freed', 'would free'];
+  const REMOVE = ['removed', 'would remove'];
   for (const row of list(root, { askGitHub, state })) {
-    if (row.kind === 'slot' && row.status === 'stale') {
-      breakHold(row.path);
-      done.push(`freed ${path.basename(row.path)}: ${row.reason}`);
-    } else if (row.kind === 'slot' && row.status === 'free' && free) {
-      removeWorktree(row.path);
-      done.push(`removed free ${path.basename(row.path)}`);
-    } else if (row.kind === 'per-pr' && row.idle_min >= 60) {
-      removeWorktree(row.path);
-      done.push(`removed ${path.basename(row.path)}: ${row.reason}`);
-    }
+    const name = path.basename(row.path);
+    if (row.kind === 'slot' && row.status === 'stale') act(() => breakHold(row.path), FREE, `${name}: ${row.reason}`);
+    else if (row.kind === 'slot' && row.status === 'free' && free) act(() => removeWorktree(row.path), REMOVE, `free ${name}`);
+    else if (row.kind === 'per-pr' && row.idle_min >= 60) act(() => removeWorktree(row.path), REMOVE, `${name}: ${row.reason}, nothing written for ${row.idle_min} min`);
+    else if (row.kind === 'per-pr') done.push(`kept ${name}: written ${row.idle_min} min ago, so it may be in use`);
   }
   for (const d of done) log(d);
   if (!done.length) log('nothing to prune');
@@ -300,7 +341,7 @@ async function main(argv) {
       return 0;
     }
     case 'prune':
-      prune(root, { free: Boolean(f.free) });
+      prune(root, { free: Boolean(f.free), dryRun: Boolean(f['dry-run'] || f.n) });
       return 0;
     default:
       process.stderr.write('usage: worktree-pool.mjs acquire|release|holds|list|prune (see the header)\n');

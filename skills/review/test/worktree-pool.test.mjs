@@ -152,3 +152,43 @@ test('a lock with no owner is left alone while fresh, and broken once old', asyn
   assert.equal(staleReason(slot), null);
   assert.match(staleReason(slot, { now: Date.now() + 2 * 60_000 }), /names no owner/);
 });
+
+test('prune --dry-run says what it would do and changes nothing; a per-PR checkout written to deep inside is kept', async (t) => {
+  const { dir, root, mkRun } = setup(t);
+  fs.mkdirSync(root, { recursive: true });
+  const old = new Date(Date.now() - 3 * 60 * 60_000);
+  // idle: nothing written anywhere for 3h
+  const idle = path.join(root, 'acme-widget-7');
+  fs.mkdirSync(path.join(idle, 'pkg'), { recursive: true });
+  fs.writeFileSync(path.join(idle, '.git'), 'gitdir: /nowhere\n');
+  fs.writeFileSync(path.join(idle, 'pkg', 'a.go'), 'x');
+  for (const p of [path.join(idle, 'pkg', 'a.go'), path.join(idle, 'pkg'), path.join(idle, '.git'), idle]) fs.utimesSync(p, old, old);
+  // busy: top directory old, but a build just wrote deep inside
+  const busy = path.join(root, 'acme-widget-8');
+  fs.mkdirSync(path.join(busy, 'pkg', 'deep'), { recursive: true });
+  fs.writeFileSync(path.join(busy, '.git'), 'gitdir: /nowhere\n');
+  fs.writeFileSync(path.join(busy, 'pkg', 'deep', 'out.o'), 'fresh');
+  fs.utimesSync(busy, old, old);
+  // a half-made checkout with no .git, idle
+  const half = path.join(root, 'acme-widget-9');
+  fs.mkdirSync(path.join(half, 'ecosystems'), { recursive: true });
+  for (const p of [path.join(half, 'ecosystems'), half]) fs.utimesSync(p, old, old);
+  // a stale slot hold
+  const ended = mkRun('ended');
+  await acquire({ root, repo: 'acme/widget', run: ended, pr: 1, pool: 1, pid: process.pid, log: quiet });
+  fs.writeFileSync(path.join(ended, 'state.json'), JSON.stringify({ ended: '2026-12-22T00:00:00Z' }));
+  fs.mkdirSync(slotPath(root, 'acme/widget', 1), { recursive: true });
+
+  const said = prune(root, { dryRun: true, askGitHub: false, log: quiet });
+  assert.ok(said.some((l) => /^would remove acme-widget-7: .* nothing written for \d+ min$/.test(l)), said.join('\n'));
+  assert.ok(said.some((l) => /^would remove acme-widget-9: a half-made checkout/.test(l)), said.join('\n'));
+  assert.ok(said.some((l) => /^kept acme-widget-8: written 0 min ago/.test(l)), said.join('\n'));
+  assert.ok(said.some((l) => /^would free acme-widget\.slot-1: its run ended/.test(l)), said.join('\n'));
+  for (const p of [idle, busy, half, `${slotPath(root, 'acme/widget', 1)}.lock`]) assert.ok(fs.existsSync(p), `dry run left ${p}`);
+
+  const did = prune(root, { askGitHub: false, log: quiet });
+  assert.ok(did.some((l) => /^removed acme-widget-7/.test(l)) && did.some((l) => /^freed acme-widget\.slot-1/.test(l)), did.join('\n'));
+  assert.ok(!fs.existsSync(idle) && !fs.existsSync(half), 'idle and half-made checkouts are removed');
+  assert.ok(fs.existsSync(busy), 'a checkout written to deep inside within the hour is kept');
+  assert.ok(fs.existsSync(path.join(dir, 'ended', 'state.json')), 'run data is never touched');
+});

@@ -964,8 +964,11 @@ for a run that ended some other way. A slot whose run ended, went idle with
 its process gone, or whose PR merged or closed is taken back by the next run
 that needs it; `node $SKILL/scripts/worktree-pool.mjs list` shows every
 slot as free, held or stale and why, and `prune` takes stale ones back and
-removes worktrees left by the per-PR layout before the pool (`--free` also
-removes free slots, for the disk).
+removes worktrees left by the per-PR layout before the pool once nothing
+has been written anywhere inside them for an hour (`--free` also removes free
+slots, for the disk). Run `prune --dry-run` first while other reviews may be
+going: it prints what it would free or remove, and what it keeps, and changes
+nothing.
 
 `finish` re-runs the gates and records each as ok or fail, the verdict from
 `summary.md`, and the finding counts; the HUD row turns from running to done
