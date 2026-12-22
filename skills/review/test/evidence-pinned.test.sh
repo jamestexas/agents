@@ -68,10 +68,11 @@ echo "fake gh: $* not supported" >&2; exit 1
 EOF
 chmod +x "$bin/gh"
 mkdir -p "$tmp/tmpdir"
-export TMPDIR="$tmp/tmpdir" PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" C1="$c1" C2="$c2" GONE="$gone"
+export TMPDIR="$tmp/tmpdir" PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" C1="$c1" C2="$c2" GONE="$gone" \
+    REVIEW_WORKTREE_WAIT_MINUTES=0.1 REVIEW_WORKTREE_POLL_SECONDS=1
 st() { jq -r --arg n "$2" '.probes[] | select(.name==$n) | .status' "$1/evidence/manifest.json"; }
 
-# 1. --at an earlier commit: its own worktree on that commit, target.json says so
+# 1. --at an earlier commit: a worktree on that commit, target.json says so
 run1="$tmp/run1"
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --at "${c1:0:10}" --out "$run1" 2>/dev/null
 t="$run1/evidence/target.json"
@@ -79,7 +80,9 @@ t="$run1/evidence/target.json"
     || { echo "target.json must pin c1 with c2 as the live head: $(cat "$t")"; exit 1; }
 [ "$(jq -r .cutoff "$t")" = 2026-01-03T00:00:00Z ] || { echo "cutoff must be c2's date: $(jq -r .cutoff "$t")"; exit 1; }
 wt="$(jq -r .worktree "$t")"
-case "$wt" in *-at-"${c1:0:12}") ;; *) echo "a pinned run needs its own worktree, got $wt"; exit 1 ;; esac
+# a pinned replay takes a pool slot like any run; the slot is its own while
+# it holds it, so it never moves a live run's checkout
+case "$wt" in *.slot-[0-9]*) ;; *) echo "a pinned run checks out into a pool slot, got $wt"; exit 1 ;; esac
 [ "$(cat "$wt/a.txt")" = one ] || { echo "the worktree must sit on the pinned head"; exit 1; }
 grep -q '^+one$' "$run1/evidence/git/diff.patch" || { echo "the diff must be the pinned head's"; exit 1; }
 [ "$(jq -r '.[0].name' "$run1/evidence/probes/core/pr-checks.out")" = build ] || { echo "pr-checks must come from the pinned head's check runs"; exit 1; }
@@ -99,7 +102,7 @@ done
 [ "$(jq -r .as_of "$t")" = null ] && [ "$(jq -r .moved_at "$t")" = 2026-01-03T00:00:00Z ] \
     || { echo "target.json must record moved_at and a null as_of: $(cat "$t")"; exit 1; }
 bash "$EV" --cleanup "$run1" 2>/dev/null
-[ ! -d "$wt" ] || { echo "cleanup must remove the pinned worktree"; exit 1; }
+[ ! -d "$wt.lock" ] || { echo "cleanup must give the pinned run's slot back"; exit 1; }
 
 # 2. a sha the PR never had stops the run with the reason
 stray="$(git -C "$clone" rev-parse main)"

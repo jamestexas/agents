@@ -92,7 +92,7 @@ import { fileURLToPath } from 'node:url';
 import { eventId, eventKey, fold, checkTransition, resumePlan, PHASE_FILES, PHASE_OUTPUTS, reviewRefutations } from './runstate.mjs';
 import { resolveMode, readEvidence } from './mode.mjs';
 import { parseCandidates } from './passthrough.mjs';
-import { removeRunWorktree } from './worktree.mjs';
+import { removeRunWorktree, slotGivenAway } from './worktree.mjs';
 import { SHAPES, diffStat } from './taxonomy.mjs';
 import { isBot } from './bots.mjs';
 import { resolveAll } from './stage-models.mjs';
@@ -282,6 +282,7 @@ const takeOverStale = ({ repo, pr, mode, fresh }) => {
     : s.repo !== repo || s.pr !== pr ? `it reviews ${s.repo}#${s.pr}`
     : s.mode !== mode ? `it ran in mode ${s.mode}`
     : fs.existsSync(wtFile) && !fs.existsSync(fs.readFileSync(wtFile, 'utf8').trim()) ? 'its worktree is gone'
+    : slotGivenAway(run) ? 'its worktree slot went to another review'
     : s.pinned ? null
     : (() => { const h = ghHead(repo, pr); return h === null ? 'the current head could not be read' : h !== s.head ? `the head moved from ${s.head.slice(0, 8)} to ${h.slice(0, 8)}` : null; })();
   if (why === null) {

@@ -36,7 +36,15 @@
 # of the PR's commits, a head a force-push replaced, or an ancestor of one;
 # anything else stops the run.
 #
-# --cleanup RUN removes RUN's worktree and that of RUN/recheck, if any.
+# --cleanup RUN gives back RUN's worktree (and RUN/recheck's, if any).
+#
+# Worktrees: a PR run checks out into a slot of its repository's worktree
+# pool (scripts/worktree-pool.mjs), `$REVIEW_WORKTREE_ROOT/<owner-repo>.slot-N`,
+# at most REVIEW_WORKTREE_POOL (2) per repository. With every slot taken the
+# run waits, so that is also how many reviews of one repository run their
+# builds and tests at once. --cleanup gives the slot back and keeps the
+# checkout for the next review. `worktree-pool.mjs list` says which slots are
+# free, held or stale and why; `prune` takes back stale ones.
 #
 # Layout under RUN/evidence (see SKILL.md): manifest.json target.json
 # pr/ git/ owners.json packs.json probes/ replay.txt
@@ -92,14 +100,17 @@ redact_probe() {
 }
 require_ran() { [ "$(status_of "$1")" = RAN ] || die "probe $1 is $(status_of "$1"), cannot continue; see $MANIFEST"; }
 
-remove_worktree() {  # <run>: remove the worktree that run created, if it owns one
+remove_worktree() {  # <run>: give back or remove the worktree that run used, if it owns one
     local run="$1" ev="$1/evidence" kind wt="" rd=""
     # Only a PR run owns its worktree. In path mode the "worktree" is the
     # user's own repo dir, which must never be removed.
     kind="$(jq -r '.kind // ""' "$ev/target.json" 2>/dev/null || true)"
     [ -f "$ev/git/worktree-path" ] && wt="$(cat "$ev/git/worktree-path")"
     [ -f "$ev/git/repo-dir" ] && rd="$(cat "$ev/git/repo-dir")"
-    if [ "$kind" = pr ] && [ -n "$wt" ] && [ "$wt" != "$rd" ] && [ -d "$wt" ]; then
+    if [ "$kind" = pr ] && [[ "$wt" =~ \.slot-[0-9]+$ ]]; then
+        # a pool slot is given back, not deleted: the next review reuses it
+        node "$HERE/worktree-pool.mjs" release --root "$(dirname "$wt")" --run "$(cd "$run" && pwd)"
+    elif [ "$kind" = pr ] && [ -n "$wt" ] && [ "$wt" != "$rd" ] && [ -d "$wt" ]; then
         git -C "$rd" worktree remove --force "$wt" || die "could not remove worktree $wt"
         note "removed worktree $wt"
     else
@@ -112,6 +123,10 @@ remove_worktree() {  # <run>: remove the worktree that run created, if it owns o
 
 cleanup() {
     remove_worktree "$1"
+    # A run that died after taking a slot but before it wrote worktree-path
+    # still holds it; give back whatever slot this run holds.
+    local tmp="${TMPDIR:-/tmp}"
+    [ -d "$1" ] && node "$HERE/worktree-pool.mjs" release --root "${REVIEW_WORKTREE_ROOT:-${tmp%/}/review-worktrees}" --run "$(cd "$1" && pwd)" 2>/dev/null || true
     # a recheck run from before --core-only stopped checking the PR out
     # recreated the worktree after the main run's cleanup
     [ -d "$1/recheck/evidence" ] && remove_worktree "$1/recheck"
@@ -209,7 +224,7 @@ if [ "$MODE" = pr ]; then
             "$REPO_DIR" "$REMOTE" "+refs/pull/$PR/head:refs/review/$PR" "+refs/heads/$BASE_BRANCH:refs/review-base/$PR"
         require_ran core/fetch
         BASE="refs/review-base/$PR" BASE_LABEL="$REMOTE/$BASE_BRANCH"
-        TMP="${TMPDIR:-/tmp}"; WT="${REVIEW_WORKTREE_ROOT:-${TMP%/}/review-worktrees}/${REPO//\//-}-$PR"
+        TMP="${TMPDIR:-/tmp}"; WT_ROOT="${REVIEW_WORKTREE_ROOT:-${TMP%/}/review-worktrees}"; WT=""
         if [ -n "$AT" ]; then
             LIVE_HEAD="$HEAD"
             # The PR's commits and force-pushes decide whether SHA was ever its
@@ -244,8 +259,6 @@ if [ "$MODE" = pr ]; then
             [ "$(status_of core/pinned-head)" = RAN ] || die "--at $AT: $(cat "$OUTDIR/probes/core/pinned-head.err" 2>/dev/null)"
             PIN="$OUTDIR/probes/core/pinned-head.out"
             HEAD="$(jq -r .sha "$PIN")"
-            # its own worktree, so a pinned replay never moves a live run's checkout
-            WT="$WT-at-${HEAD:0:12}"
             # The base branch as it stood at the cutoff. Today's base would
             # hand the replay what merged after it (a sibling change, a rule
             # file edited since) through merge-base, base drift, CODEOWNERS,
@@ -269,6 +282,13 @@ if [ "$MODE" = pr ]; then
             # the path), and a directory that is a dead worktree (its .git file
             # points at metadata that no longer exists) is removed. Anything
             # else at that path is not ours and stops the run.
+            # A slot of the repository's worktree pool (worktree-pool.mjs): at
+            # most REVIEW_WORKTREE_POOL of them, so reviews of one repository
+            # wait for each other here rather than each checking out the whole
+            # tree and building it at once. A slot held by a run that ended,
+            # went idle or whose PR closed is taken back on the way.
+            WT="$(node "$HERE/worktree-pool.mjs" acquire --root "$WT_ROOT" --repo "$REPO" --run "$RUN" --pr "$PR")" \
+                || die "no review worktree for $REPO; see node $HERE/worktree-pool.mjs list --root $WT_ROOT"
             git -C "$REPO_DIR" worktree prune
             if [ -d "$WT" ] && ! is_worktree_of "$REPO_DIR" "$WT"; then
                 if [ -f "$WT/.git" ] || [ -z "$(ls -A "$WT")" ]; then
@@ -280,9 +300,11 @@ if [ "$MODE" = pr ]; then
             if [ ! -d "$WT" ]; then
                 probe core worktree -- git -C "$REPO_DIR" worktree add -q --detach "$WT" "$HEAD"
             else
-                # a worktree left by an earlier run may sit on an older push;
-                # re-point it, discarding anything a probe wrote into it
-                probe core worktree -- git -C "$WT" checkout -q -f --detach "$HEAD"
+                # a slot another review used: point it at this head, which
+                # rewrites only the files that differ, and drop what that
+                # review's probes left (ignored build output stays, warm)
+                # shellcheck disable=SC2016  # $1 and $2 expand inside the probe's bash
+                probe core worktree -- bash -c 'git -C "$1" checkout -q -f --detach "$2" && git -C "$1" clean -q -fd' _ "$WT" "$HEAD"
             fi
         fi
         if [ -z "$CORE_ONLY" ]; then

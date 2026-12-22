@@ -8,6 +8,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { heldBy, isSlot } from './worktree-pool.mjs';
 
 export const removeRunWorktree = (run) => {
   if (!fs.existsSync(path.join(run, 'evidence', 'git', 'worktree-path'))) return;
@@ -18,4 +19,17 @@ export const removeRunWorktree = (run) => {
   if (r.error) console.error(`could not run worktree cleanup: ${r.error.message}`);
   const out = `${r.stdout ?? ''}${r.stderr ?? ''}`.trim();
   if (out) console.error(out);
+};
+
+/**
+ * Whether the pool slot `run` checked out into now belongs to another run:
+ * once a run gives its slot back (or the slot is taken back as stale), the
+ * next review re-points it, so the checkout is no longer this run's head.
+ * False for a worktree that is not a pool slot.
+ */
+export const slotGivenAway = (run) => {
+  const f = path.join(run, 'evidence', 'git', 'worktree-path');
+  if (!fs.existsSync(f)) return false;
+  const wt = fs.readFileSync(f, 'utf8').trim();
+  return isSlot(wt) && heldBy(path.dirname(wt), run) === null;
 };
