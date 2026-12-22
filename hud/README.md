@@ -84,8 +84,8 @@ is the fastest way to see what this HUD is wired to and what it is not.
 | `hud init [--root DIR] [--yes] [--dry-run]` | Scaffolds a new content tree and its `hud.toml`, configuring only the sources it can actually detect and commenting out the rest with a reason. Adds what is missing to an existing tree, never overwrites `hud.toml`, never creates a git remote. See [docs/SOURCES.md](docs/SOURCES.md). |
 | `hud new <kind> [...]` | Writes one entry into the **content tree** — the only verb that authors content. Derives the destination, the date prefix, the slug and the legal frontmatter from the kind, then makes both bookkeeping appends. Refuses an illegal key, an existing destination, or a project it cannot resolve. `--dry-run`, `--json`. See [Writing into the tree](docs/CLI.md#writing-into-the-tree). |
 | `hud docgen [--check\|--write]` | Regenerates the prose that describes the tree from `hud-contract.mjs`, or fails on drift. The unit suite runs `--check`. |
-| `hud start` | Starts the launchd service if one is installed, otherwise `node server.mjs` backgrounded; idempotent. |
-| `hud stop` | Boots the service out; the plist stays, so `hud start` brings it back. |
+| `hud start` | Starts the server: the launchd service if one is installed, `hud job start serve` where `serve` is in `[jobs] run` and there is no launchd (Linux), otherwise `node server.mjs` backgrounded; idempotent. |
+| `hud stop` | Stops it the same way start started it: boots the launchd service out (the plist stays, so `hud start` brings it back), or `hud job stop serve`. |
 | `hud restart` | `stop`, then `start`. |
 | `hud status [--json]` | Resolved `HUD_ROOT` and config file, service state and pid, port and health, which stores are mounted and which were refused, and whether each configured upstream answers. `--json` emits the same facts as one document — see [docs/STATUS-JSON.md](docs/STATUS-JSON.md). |
 | `hud open [PATH]` | Opens the HUD in your browser; with a path in the tree, that entry's page. |
@@ -96,11 +96,13 @@ is the fastest way to see what this HUD is wired to and what it is not.
 | `hud link` / `hud unlink` | Puts **this command** on your PATH, and takes it off. See [Two installs, two verbs](docs/CLI.md#two-installs-two-verbs). |
 | `hud install` / `hud uninstall` | Installs and removes **the launchd service**, via `service/install.sh` / `service/uninstall.sh`; arguments passed through. |
 | `hud remote push\|pull\|run\|status\|restore\|archive` | Syncs the tree through a bucket: each machine pushes to its own prefix and reads the others'. `sync` and `pull` call these when `[remote]` is set. See [Syncing through a remote](docs/CLI.md#syncing-through-a-remote). |
-| `hud mail [send\|show\|done]` | Leaves a note for another machine, carried by the remote sync. |
+| `hud mail [send\|show\|read\|done\|poll\|watch]` | Mail between machines and Claude sessions, carried by the remote sync: `send` uploads at once, `poll` is the fast poller the `mail` job runs, `watch --session` wakes an idle session; `--hook` and `--install-hooks` wire it into Claude Code; bare, lists and archives. See [Mail between hosts](docs/CLI.md#mail-between-hosts). |
 | `hud lint [--json]` | Reports tags that restate a path, status or ticket, and notes that belong in one PR folder; writes nothing. |
 | `hud tidy [--apply] [--json]` | Reports what would move to `archive/`: PR folders whose pull request merged or closed, projects whose brief says done, empty PR folders. `--apply` makes those moves. See [Tidying](docs/CLI.md#tidying-finished-work-into-the-archive). |
 | `hud project [<name>] [--check] [--json]` | One project put back together: its brief, its card rows, specs, notes, PR folders and loose ends. Its page is `/p/<name>`. |
-| `hud loop list\|tick\|run\|status` | Runs work on a cycle from a definition in the tree (`loops/<name>.json`): discover, rank by lane, act, check done, remember. Every decision is code; `tick --dry-run` prints the plan. See [docs/LOOPS.md](docs/LOOPS.md). |
+| `hud loop list\|tick\|run\|status\|pending\|request\|stats\|sources` | Runs work on a cycle from a definition in the tree (`loops/<name>.json`): discover, rank by lane, act, check done, remember. Every decision is code; `tick --dry-run` prints the plan. See [docs/LOOPS.md](docs/LOOPS.md). |
+| `hud job list\|start\|stop\|restart\|status\|logs\|run` | What runs on its own on this machine: every loop, the remote sync, the mail poller, the server and any `[jobs.<name>]` command, each kept going by systemd or launchd. Nothing runs unless `[jobs] run` in `hud.local.toml` lists it. See [docs/JOBS.md](docs/JOBS.md). |
+| `hud mcp` | A small stdio MCP server for a supervised session: preview and post a review the HUD rendered, and close out the asks for it. See [Posting a review from a session](docs/CLI.md#posting-a-review-from-a-session). |
 | `hud board validate\|render\|list\|check` | `boards.mjs` — a `hud.board/1` JSON status document under `projects/<p>/boards/`, rendered to the markdown page beside it (mermaid graph + table + provenance) with a history snapshot per changed generation. See [docs/BOARDS.md](docs/BOARDS.md). |
 | `hud index` | `hud-index.mjs` — rebuilds the mache index. |
 | `hud smoke` | `smoke.sh` — the integration gate against the real tree. |
@@ -130,6 +132,8 @@ the server binds `127.0.0.1` literally, so that key cannot expose the HUD. Which
 - [docs/LOOPS.md](docs/LOOPS.md) — `hud loop`: definitions, lanes, caps and
   hours, held and attention, the event log, and the GitHub pull-request
   discover command
+- [docs/JOBS.md](docs/JOBS.md) — `hud job`: what runs on its own, the kinds,
+  systemd and launchd units, heartbeats, and how a job picks up new code
 - [docs/BOARDS.md](docs/BOARDS.md) — `hud.board/1` status documents and how a
   board's page is rendered
 - [docs/STATUS-JSON.md](docs/STATUS-JSON.md) — the `hud-status/v1` document,

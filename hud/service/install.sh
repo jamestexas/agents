@@ -23,7 +23,7 @@
 set -euo pipefail
 
 if [[ "$(uname -s)" != "Darwin" ]]; then
-  printf 'install.sh: launchd is macOS-only; on this platform run `node server.mjs` directly.\n' >&2
+  printf 'install.sh: launchd is macOS-only; elsewhere list serve in [jobs] run in hud.local.toml and run `hud job start serve` (docs/JOBS.md).\n' >&2
   exit 1
 fi
 

@@ -59,14 +59,15 @@ the tree's `.gitignore` lets it in) and never served: `/api/config` drops
 
 ### Kinds
 
-The set is closed. Something that is not a loop, the sync or the server is a
-command, so a private context extends the HUD with commands and config, never
+The set is closed. Something that is not a loop, the sync, the mail poller or
+the server is a command, so a private context extends the HUD with commands and config, never
 with a new kind.
 
 | kind | runs | settings |
 | --- | --- | --- |
 | `loop` | `hud loop run <name>`, pass by pass | none here: the loop file is its config. A `[jobs.<name>]` for a loop may say only `kind = "loop"`; `hours` is refused because the loop owns its hours |
 | `sync` | `hud remote run` | none beyond `[remote]` |
+| `mail` | `hud mail poll`, the fast mail poller | none beyond `[remote]` |
 | `serve` | the HUD server | none beyond `[serve]` |
 | `command` | `cmd` every `every`, inside optional `hours` | `cmd` (argv, no shell, `~/` expanded, run from the tree with `HUD_ROOT` set), `every` (under 24 days: a longer wait overflows the timer), `hours` (as a loop's), `board`, `stop_grace` (default `10s`) |
 

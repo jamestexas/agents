@@ -137,7 +137,7 @@ async function flush($: EngineInterface): Promise<string> {
   await update($, flushed, () => all.length)
   await persist($)
   const created = run.stdout.split('\n').find((l: string) => l.startsWith('created ')) ?? 'note written'
-  return 'Flushed ' + batch.length + ' receipt(s): ' + created.trim() + '. Run `hud sync` to push.'
+  return 'Flushed ' + batch.length + ' receipt(s): ' + created.trim() + '. Run `hud sync` to commit it.'
 }
 
 export const register: Register = on => {

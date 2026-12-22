@@ -33,18 +33,21 @@
 #       [--summary TEXT] [--dry-run] [--json]
 #                write one entry into the CONTENT tree — the only verb here
 #                that authors content. State the intent and it derives the
-#                rest: which of the six shapes the kind is, the directory that
+#                rest: which shape the kind is, the directory that
 #                shape lives in, the YYYY-MM-DD prefix, the kebab slug from the
 #                title, and the frontmatter keys legal for that kind — then
 #                makes the two bookkeeping appends (index.md, log.md) that
 #                every write owes the tree. Kinds: note, inbox, playbook,
-#                context, peer, raw. A frontmatter key not legal for the kind
+#                context, peer, pr, raw. A frontmatter key not legal for the kind
 #                is REFUSED rather than written, and a note whose project
 #                cannot be resolved is filed under inbox/ rather than guessed
 #                at. It writes $HUD_ROOT directly: the server is watch-only and
 #                has no write route. --dry-run prints the whole plan and writes
 #                nothing; --json emits one document (schema hud-new/v1) for
 #                success and for refusal alike. Per-kind reference: docs/CLI.md.
+#   docgen [--check|--write]
+#                regenerate the prose that describes the tree from
+#                hud-contract.mjs, or fail on drift (hud-docgen.mjs)
 #   start        start the HUD — the launchd service if one is installed,
 #                `hud job start serve` where serve is in [jobs] run and there is
 #                no launchd, otherwise `node server.mjs` backgrounded. Idempotent. If a
@@ -95,12 +98,14 @@
 #                ls-remote, so it writes nothing, not even to .git.
 #   remote push|pull [--dry-run] | run [--once] [--interval <s>] | status [--json]
 #          | restore <host> [--to <dir>] [--force]
+#          | archive [--dry-run] | archive --list | archive --get [<day>] --to <file>
 #                sync through the [remote] bucket: push this tree to
 #                hosts/<host>/, pull other hosts' prefixes into the cache that
 #                [read.<name>] remote = "<host>" stores are read from. sync and
 #                pull call these when [remote] is set; run is the loop a
 #                service keeps going; restore brings a host's tree back onto a
-#                new disk. Details: docs/CLI.md.
+#                new disk; archive keeps a daily git bundle of the tree.
+#                Details: docs/CLI.md.
 #
 #   install      install the launchd SERVICE, so the HUD runs without you
 #                (service/install.sh). Does NOT put `hud` on your PATH.
@@ -150,10 +155,13 @@
 #                docs/JOBS.md): list | start|stop|restart <name>|--all | status
 #                [<name>] [--json] | logs <name> [-f] [-n N] | run <name>
 #                [--once]. A loop is a job; so are the remote sync (remote), the
-#                server (serve) and any [jobs.<name>] command in hud.local.toml.
+#                mail poller (mail), the server (serve) and any [jobs.<name>] command in hud.local.toml.
 #                [jobs] run there lists the jobs this machine runs; nothing runs
 #                unless listed. start refuses work an older unit or another
 #                machine already runs
+#   mcp          a stdio MCP server for a supervised session: preview and post
+#                a review the HUD rendered, and close out its asks (mcp.mjs,
+#                docs/CLI.md)
 #   project      one project put back together: its CONTEXT.md, its rows from
 #                every card, its specs, notes and PR folders, and its loose
 #                ends (project.mjs); bare, every project with its count of
