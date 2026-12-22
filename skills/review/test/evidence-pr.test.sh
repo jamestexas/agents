@@ -58,13 +58,15 @@ fi
 echo "fake gh: $* not supported" >&2; exit 1
 EOF
 chmod +x "$bin/gh"
-export PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud"
+export PATH="$bin:$PATH" FAKE_REMOTE="$remote" REVIEW_WORKTREE_ROOT="$tmp/wt" HUD_ROOT="$tmp/nohud" \
+    REVIEW_WORKTREE_WAIT_MINUTES=0.1 REVIEW_WORKTREE_POLL_SECONDS=1
 
 st() { jq -r --arg n "$2" '.probes[] | select(.name==$n) | .status' "$1/evidence/manifest.json"; }
 registered() { git -C "$clone" worktree list --porcelain | grep -qx "worktree $(cd "$1" 2>/dev/null && pwd -P || echo "$1")"; }
-wt1="$tmp/wt/acme-widget-1"
+wt1="$tmp/wt/acme-widget.slot-1"
+held() { [ -d "$1.lock" ]; }
 
-# 1. a PR run checks the PR out into its own worktree
+# 1. a PR run checks the PR out into a slot of the repository's worktree pool
 run1="$tmp/run1"
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$run1" 2>/dev/null
 [ "$(st "$run1" core/fetch)" = RAN ] || { echo "fetch: $(st "$run1" core/fetch)"; exit 1; }
@@ -76,11 +78,15 @@ sp="$run1/evidence/probes/core/sibling-prs.out"
 grep -q '^## #3 pr3 edits a too' "$sp" && grep -q '^shared: a.txt$' "$sp" && grep -q '^+three$' "$sp" || { echo "sibling-prs must list #3 with its a.txt hunk: $(cat "$sp")"; exit 1; }
 ! grep -q '#2\|zzz\|^## #1 ' "$sp" || { echo "sibling-prs must leave out non-overlapping PRs, other files, and this PR: $(cat "$sp")"; exit 1; }
 
-# 2. cleanup removes it; the phase-7 recheck after it must not bring it back
+held "$wt1" || { echo "the run must hold its slot"; exit 1; }
+
+# 2. cleanup gives the slot back and keeps the checkout for the next review;
+# the phase-7 recheck after it must not take a slot again
 bash "$EV" --cleanup "$run1" 2>/dev/null
-[ ! -d "$wt1" ] || { echo "cleanup must remove the PR worktree"; exit 1; }
+! held "$wt1" || { echo "cleanup must give the slot back"; exit 1; }
+[ -d "$wt1" ] || { echo "cleanup must keep the slot's checkout for the next review"; exit 1; }
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --core-only --out "$run1/recheck" 2>/dev/null
-[ ! -d "$wt1" ] || { echo "a --core-only recheck must not check the PR out again"; exit 1; }
+! held "$wt1" && [ ! -d "$tmp/wt/acme-widget.slot-2" ] || { echo "a --core-only recheck must not take a slot"; exit 1; }
 jq -e '.worktree == ""' "$run1/recheck/evidence/target.json" >/dev/null || { echo "recheck target.json must name no worktree"; exit 1; }
 [ "$(st "$run1/recheck" core/merge-base)" = RAN ] || { echo "recheck must still compute git facts"; exit 1; }
 # the fake gh answers no pr-context query, so there is no context to read
@@ -88,13 +94,16 @@ jq -e '.worktree == ""' "$run1/recheck/evidence/target.json" >/dev/null || { ech
 [ "$(st "$run1/recheck" core/objections)" = UNAVAILABLE ] || { echo "objections without a context: $(st "$run1/recheck" core/objections)"; exit 1; }
 [ ! -f "$run1/recheck/evidence/pr/objections.json" ] || { echo "no objections.json without a context"; exit 1; }
 
-# 3. a recheck dir left by an older run (one that did check out) is cleaned too
+# 3. cleanup gives back only the slot its own run holds: a recheck dir that
+# names another run's slot does not free it
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run1b" 2>/dev/null
 mkdir -p "$run1/recheck/evidence/git"
 cp "$tmp/run1b/evidence/target.json" "$run1/recheck/evidence/target.json"
 cp "$tmp/run1b/evidence/git/worktree-path" "$tmp/run1b/evidence/git/repo-dir" "$run1/recheck/evidence/git/"
 bash "$EV" --cleanup "$run1" 2>/dev/null
-[ ! -d "$wt1" ] || { echo "cleanup must also remove a worktree a recheck run left"; exit 1; }
+held "$wt1" || { echo "cleanup of one run must not free another run's slot"; exit 1; }
+bash "$EV" --cleanup "$tmp/run1b" 2>/dev/null
+! held "$wt1" || { echo "cleanup must give back the slot its run holds"; exit 1; }
 
 # 4. re-run after a force-push: refs/review/1 from the earlier run is not a
 # fast-forward of the new head, and the fetch must still take it
@@ -108,14 +117,19 @@ bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$run2" 2>/dev/null || {
 
 # 5. a worktree dir whose registration was lost (dead .git file) is replaced
 bash "$EV" --cleanup "$run2" 2>/dev/null
+# the slot's checkout stays after cleanup: drop it and its registration, so
+# what is left at the path is a dead worktree dir
+rm -rf "$wt1"; git -C "$clone" worktree prune
 mkdir -p "$wt1"; echo "gitdir: $clone/.git/worktrees/gone" > "$wt1/.git"
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run3" 2>/dev/null || { echo "a dead worktree dir must not stop the run"; exit 1; }
 registered "$wt1" || { echo "the replaced worktree must be registered"; exit 1; }
+bash "$EV" --cleanup "$tmp/run3" 2>/dev/null
 
 # 6. a registered worktree whose dir was deleted by hand is pruned and re-added
 rm -rf "$wt1"
 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run4" 2>/dev/null || { echo "a registered-but-missing worktree must not stop the run"; exit 1; }
 [ -d "$wt1" ] || { echo "worktree must be re-added"; exit 1; }
+bash "$EV" --cleanup "$tmp/run4" 2>/dev/null
 
 # 7. a reused worktree that a probe dirtied is re-pointed anyway
 echo scribble > "$wt1/a.txt"
@@ -124,10 +138,13 @@ bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run5" 2>/dev/null 
 
 # 8. a directory at the worktree path that is not a worktree is left alone
 bash "$EV" --cleanup "$tmp/run5" 2>/dev/null
+rm -rf "$wt1"; git -C "$clone" worktree prune   # a slot path someone else filled
 mkdir -p "$wt1"; echo mine > "$wt1/keep.txt"
 if bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/run6" 2>/dev/null; then echo "a foreign dir at the worktree path must stop the run"; exit 1; fi
 [ -f "$wt1/keep.txt" ] || { echo "a foreign dir must not be removed"; exit 1; }
 rm -rf "$wt1"
+bash "$EV" --cleanup "$tmp/run6" 2>/dev/null
+! held "$wt1" || { echo "cleanup must give back a slot its run took before failing"; exit 1; }
 
 # 9. reviews of two PRs at once: each fetches the base into its own ref, the
 # shared remote-tracking ref is never written, and both runs complete
@@ -135,10 +152,10 @@ git -C "$src" checkout -q main
 echo moved > "$src/c.txt"; git -C "$src" add c.txt; git -C "$src" commit -qm "main moved"
 git -C "$remote" fetch -q "$src" "+main:main"
 before="$(git -C "$clone" rev-parse refs/remotes/upstream/main)"
-bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/par1" 2>/dev/null & p1=$!
-bash "$EV" --pr acme/widget#2 --repo-dir "$clone" --out "$tmp/par2" 2>/dev/null & p2=$!
-wait "$p1" || { echo "parallel run 1 failed"; exit 1; }
-wait "$p2" || { echo "parallel run 2 failed"; exit 1; }
+bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/par1" 2>"$tmp/par1.err" & p1=$!
+bash "$EV" --pr acme/widget#2 --repo-dir "$clone" --out "$tmp/par2" 2>"$tmp/par2.err" & p2=$!
+wait "$p1" || { echo "parallel run 1 failed: $(grep -v 'RAN\|UNAVAILABLE' "$tmp/par1.err" | tail -5)"; exit 1; }
+wait "$p2" || { echo "parallel run 2 failed: $(grep -v 'RAN\|UNAVAILABLE' "$tmp/par2.err" | tail -5)"; exit 1; }
 for n in 1 2; do
     [ "$(st "$tmp/par$n" core/fetch)" = RAN ] || { echo "parallel fetch $n: $(st "$tmp/par$n" core/fetch)"; exit 1; }
     jq -e --arg sha "$(git -C "$remote" rev-parse main)" --arg ref "refs/review-base/$n" \
@@ -148,6 +165,27 @@ for n in 1 2; do
 done
 [ "$(git -C "$clone" rev-parse refs/remotes/upstream/main)" = "$before" ] || { echo "the shared remote-tracking ref must not be written"; exit 1; }
 bash "$EV" --cleanup "$tmp/par1" 2>/dev/null; bash "$EV" --cleanup "$tmp/par2" 2>/dev/null
+
+# 9b. the pool caps checkouts: with the only slot held (here by this test,
+# through the pool itself) a run waits rather than making a second worktree,
+# and takes the slot once it is given back
+mkdir -p "$tmp/holder"; echo '{}' > "$tmp/holder/state.json"
+POOL_JS="$HERE/../scripts/worktree-pool.mjs"
+POOL_JS="$POOL_JS" ROOT="$tmp/wt" HOLDER="$tmp/holder" HOLDER_PID="$$" node -e '
+  const e = process.env;
+  import(e.POOL_JS).then((m) => m.acquire({ root: e.ROOT, repo: "acme/widget", run: e.HOLDER, pr: 99, pid: Number(e.HOLDER_PID), pool: 1, log: () => {} }));
+'
+REVIEW_WORKTREE_POOL=1 REVIEW_WORKTREE_WAIT_MINUTES=1 bash "$EV" --pr acme/widget#1 --repo-dir "$clone" --out "$tmp/cap" 2>"$tmp/cap.err" & cap=$!
+for _ in $(seq 1 150); do grep -q 'are in use; waiting' "$tmp/cap.err" 2>/dev/null && break; sleep 0.2; done
+grep -q 'all 1 review worktrees for acme/widget are in use' "$tmp/cap.err" || { echo "with the only slot held, a run must wait: $(cat "$tmp/cap.err")"; exit 1; }
+[ "$(find "$tmp/wt" -maxdepth 1 -name '*.lock' | wc -l | tr -d ' ')" = 1 ] || { echo "a pool of 1 must not hold a second slot"; exit 1; }
+node "$POOL_JS" release --root "$tmp/wt" --run "$tmp/holder" 2>/dev/null
+wait "$cap" || { echo "the waiting run must finish once the slot is free: $(tail -3 "$tmp/cap.err")"; exit 1; }
+[ "$(jq -r .worktree "$tmp/cap/evidence/target.json")" = "$(cd "$tmp/wt" && pwd)/acme-widget.slot-1" ] || [ "$(jq -r .worktree "$tmp/cap/evidence/target.json")" = "$tmp/wt/acme-widget.slot-1" ] \
+    || { echo "the run must take the freed slot: $(jq -r .worktree "$tmp/cap/evidence/target.json")"; exit 1; }
+bash "$EV" --cleanup "$tmp/cap" 2>/dev/null
+[ -z "$(find "$tmp/wt" -maxdepth 1 -name '*.lock')" ] || { echo "no slot may stay held after cleanup"; exit 1; }
+[ -z "$(find "$tmp/wt" -maxdepth 1 -name '*.lock')" ] || { echo "no slot may stay held after cleanup"; exit 1; }
 
 # 10. --since: a re-review lists what moved since the head the last review saw
 prior="$(jq -r .head "$run2/evidence/target.json")"

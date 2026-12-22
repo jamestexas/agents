@@ -314,7 +314,12 @@ cannot be checked (no `gh`, no network) never stops a phase.
 directory, one worktree, one set of sub-agents per PR, and no phase of one
 review reads another's files. Start every PR's phase 1 together, each in
 the background; evidence runs against one clone are safe in parallel (each
-fetches into its own `refs/review/<N>` and `refs/review-base/<N>`). Then
+fetches into its own `refs/review/<N>` and `refs/review-base/<N>`). The
+worktrees come from a pool per repository (`scripts/worktree-pool.mjs`): at
+most `REVIEW_WORKTREE_POOL` (default 2) runs of one repository hold a
+checkout at once, and the rest wait in phase 1 until one is given back. So
+five PRs of a large repository never mean five fresh checkouts building at
+once; a slot is re-pointed at each head, which rewrites only what differs. Then
 drive each run through its phases; the sub-agents of different PRs may run
 concurrently, but never share a prompt.
 
@@ -948,12 +953,19 @@ If the explain pass failed or wrote no `## Areas` table, the script says so
 and exits 1; the review artifact is unaffected, and the hand-over says the
 focus map is missing.
 
-The PR worktree is removed by the script that knows nothing will read it
-again: `focus-map.mjs` after the join (the explain pass reads the worktree
-and may outlive `finish`), `finish` itself under `--fast` (no explain pass),
-and `abandon`/`fail`. Pass `--worktree keep` / `worktree=keep` to hold it,
-for example to re-run a test by hand. `review-evidence.sh --cleanup <run>`
-still works for a run that ended some other way.
+The PR worktree is given back to the pool by the script that knows nothing
+will read it again: `focus-map.mjs` after the join (the explain pass reads
+the worktree and may outlive `finish`), `finish` itself under `--fast` (no
+explain pass), and `abandon`/`fail`. Giving it back keeps the checkout for
+the next review; it holds no review data, which is all in the run
+directory. Pass `--worktree keep` / `worktree=keep` to hold it, for example
+to re-run a test by hand. `review-evidence.sh --cleanup <run>` still works
+for a run that ended some other way. A slot whose run ended, went idle with
+its process gone, or whose PR merged or closed is taken back by the next run
+that needs it; `node $SKILL/scripts/worktree-pool.mjs list` shows every
+slot as free, held or stale and why, and `prune` takes stale ones back and
+removes worktrees left by the per-PR layout before the pool (`--free` also
+removes free slots, for the disk).
 
 `finish` re-runs the gates and records each as ok or fail, the verdict from
 `summary.md`, and the finding counts; the HUD row turns from running to done
@@ -1160,7 +1172,8 @@ after reading the manifest, as phase 1 does. Say in the hand-over that the
 run was resumed, from which phase, and what was backfilled.
 
 A run is abandoned instead when its head moved, the mode differs, its
-evidence never finished, the worktree is gone, `gh` cannot read the head,
+evidence never finished, the worktree is gone or its pool slot went to
+another review, `gh` cannot read the head,
 or the run is `--fast` (cheaper to rerun). Pass `--fresh` after `--new`
 (`init --pending --new --fresh pr=...`) to abandon a resumable run anyway.
 
