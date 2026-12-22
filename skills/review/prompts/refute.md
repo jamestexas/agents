@@ -32,8 +32,11 @@ Write `{{WORK}}/refutations.md`:
 
 | Finding | Verdict | Why |
 |---|---|---|
+| row 28: <the candidate's text, as listed> | stands | `git/diff.patch` hunk 3 still ... |
 
-Verdict is `stands`, `falls`, or `narrows (to: ...)`. `Why` cites the exact
+The Finding cell starts with the candidate's `row N` label exactly as the
+list above gives it (`row 28`, not `28`, which could be read as the 28th
+candidate). Verdict is `stands`, `falls`, or `narrows (to: ...)`. `Why` cites the exact
 evidence file and line/hunk you used. A `falls` with no citation is not a
 refutation and will be discarded. Output is the table only; no heading or
 prose above it.

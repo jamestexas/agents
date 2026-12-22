@@ -294,6 +294,25 @@ test('reviewRefutations: verdict enum, a known candidate, and a citation on ever
   ]);
 });
 
+test('reviewRefutations: a bare number is a ledger row; one that is also another candidate\'s position is refused, not guessed', () => {
+  // candidates listed as "- row 28:", "- row 2:", "- row 40:"
+  const cands = [{ row: 28, text: 'nil map write' }, { row: 2, text: 'retry never stops' }, { row: 40, text: 'log leaks token' }];
+  const { accepted, rejected } = reviewRefutations(REF_HEAD + [
+    '| 28 | stands | `git/diff.patch` hunk 1 |', // ledger row 28, no position 28: candidate 1
+    '| 40 | stands | `git/diff.patch` hunk 2 |', // ledger row 40: candidate 3
+    '| 2 | stands | `git/diff.patch` hunk 3 |', // row 2 is candidate 2, position 2 is candidate 2: the same, fine
+    '| 3 | stands | x |', // no ledger row 3; position 3 is candidate 3
+    '| #1 | stands | x |', // "#1" is a position
+  ].join('\n'), cands);
+  assert.deepEqual(accepted.map((a) => [a.finding, a.row]), [['28', 28], ['40', 40], ['2', 2], ['3', 40], ['#1', 28]]);
+  assert.deepEqual(rejected, []);
+
+  const clash = [{ row: 2, text: 'a' }, { row: 1, text: 'b' }];
+  const r = reviewRefutations(REF_HEAD + '| 1 | stands | x |', clash);
+  assert.equal(r.accepted.length, 0, 'row 1 is candidate 2 but position 1 is candidate 1: refused');
+  assert.match(r.rejected[0].reason, /both ledger row 1 and a different candidate's position; write "row N"/);
+});
+
 test('refute: check fails a refutations.md that still holds a rejected row; state.mjs output refute keeps it from triage', () => {
   const dir = good();
   put(dir, 'work/refutations.md', `${REF_HEAD}| parse before signature check | stands | re-read \`git/diff.patch\` hunk 2 |\n| helper could be generic | falls | not needed |\n`);
