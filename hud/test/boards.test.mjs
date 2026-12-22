@@ -40,7 +40,7 @@ function board(extra = {}) {
     ],
     rows: [
       { id: "w-one", label: "Widget one", status: "In Progress", cells: { stage: { value: "shadow", chip: "shadow", source: "env/a.tf:12" }, prod: { value: "legacy" } } },
-      { id: "w-two", label: "Widget two", status: "Done", url: "https://example.invalid/w2", cells: { stage: { value: "ces", url: "https://example.invalid/pr/1" } } },
+      { id: "w-two", label: "Widget two", status: "Done", url: "https://example.invalid/w2", cells: { stage: { value: "beta", url: "https://example.invalid/pr/1" } } },
       { id: "EXT-1", label: "Outside ticket", external: true, status: "Todo" },
     ],
     edges: [
@@ -207,7 +207,7 @@ test("renderBoardMarkdown produces frontmatter, graph, table, notes and provenan
   assert.match(md, /```mermaid\nflowchart LR/);
   assert.match(md, /\| \| Stage \| Prod \|\n\| --- \| --- \| --- \|/);
   assert.match(md, /\| \*\*Widget one\*\*<br>`In Progress` \| `shadow` shadow \| legacy \|/);
-  assert.match(md, /\[\*\*Widget two\*\*\]\(https:\/\/example\.invalid\/w2\)<br>`Done` \| \[ces\]\(https:\/\/example\.invalid\/pr\/1\) \|  \|/);
+  assert.match(md, /\[\*\*Widget two\*\*\]\(https:\/\/example\.invalid\/w2\)<br>`Done` \| \[beta\]\(https:\/\/example\.invalid\/pr\/1\) \|  \|/);
   assert.match(md, /## Risks\n\n- one\n- two/);
   assert.match(md, /## Provenance\n\n- \*\*Widget one\*\* · stage: env\/a\.tf:12/);
 });
@@ -222,21 +222,21 @@ test("group_by must name a declared column", () => {
 test("group_by draws an overview of the groups and one section per group, the first open", () => {
   const doc = board({ group_by: "stage" });
   doc.rows[1].cells.stage.value = "shadow";
-  doc.rows.push({ id: "w-three", label: "Widget three", cells: { stage: { value: "ces" } } });
+  doc.rows.push({ id: "w-three", label: "Widget three", cells: { stage: { value: "beta" } } });
   doc.edges.push({ from: "w-three", to: "w-one", kind: "dep" }, { from: "w-three", to: "w-two", kind: "dep" });
   const groups = groupsOf(doc);
-  assert.deepEqual(groups.map((g) => [g.value, g.rows.map((r) => r.id)]), [["shadow", ["w-one", "w-two"]], ["(none)", ["EXT-1"]], ["ces", ["w-three"]]]);
-  assert.deepEqual(groups.map((g) => g.id), ["group-1-shadow", "group-2-none", "group-3-ces"]);
+  assert.deepEqual(groups.map((g) => [g.value, g.rows.map((r) => r.id)]), [["shadow", ["w-one", "w-two"]], ["(none)", ["EXT-1"]], ["beta", ["w-three"]]]);
+  assert.deepEqual(groups.map((g) => g.id), ["group-1-shadow", "group-2-none", "group-3-beta"]);
 
   const overview = renderOverview(doc, groups);
   assert.match(overview, /g0\(\["shadow<br\/>2 rows · 1 done · 1 started"\]\):::started/);
-  assert.match(overview, /g2 -->\|"2"\| g0/, "two edges from ces into shadow fold into one, counted");
+  assert.match(overview, /g2 -->\|"2"\| g0/, "two edges from beta into shadow fold into one, counted");
   assert.match(overview, /g1 -\.->\|"1"\| g0/, "an inferred-only crossing stays dotted");
   assert.match(overview, /click g0 "#group-1-shadow"/);
 
   const md = renderBoardMarkdown(doc);
   const sections = [...md.matchAll(/^<details class="board-group" id="([^"]+)"( open)?>$/gm)].map((m) => [m[1], !!m[2]]);
-  assert.deepEqual(sections, [["group-1-shadow", true], ["group-2-none", false], ["group-3-ces", false]], "the first section starts open");
+  assert.deepEqual(sections, [["group-1-shadow", true], ["group-2-none", false], ["group-3-beta", false]], "the first section starts open");
   assert.match(md, /^<summary>shadow · 2 rows<\/summary>$/m);
   assert.equal((md.match(/^\| \| Stage \| Prod \|$/gm) || []).length, 3, "each section carries its own table");
   assert.equal(/^## Table$/m.test(md), false, "the sections replace the one table");
@@ -246,18 +246,18 @@ test("group_by draws an overview of the groups and one section per group, the fi
 test("a group's graph stubs the far end of an edge that leaves it, linked to that group", () => {
   const doc = board({ group_by: "stage" });
   doc.rows[1].cells.stage.value = "shadow";
-  doc.rows.push({ id: "w-three", label: "Widget three", cells: { stage: { value: "ces" } } });
+  doc.rows.push({ id: "w-three", label: "Widget three", cells: { stage: { value: "beta" } } });
   doc.edges.push({ from: "w-three", to: "w-one", kind: "dep" });
   const groups = groupsOf(doc);
   const shadow = renderGroupGraph(doc, groups, 0);
   assert.match(shadow, /n1 --> n0/, "the edge inside the group is drawn as before");
-  assert.match(shadow, /x\d\["w-three<br\/>in ces"\]:::external/);
-  assert.match(shadow, /click x\d "#group-3-ces"/);
+  assert.match(shadow, /x\d\["w-three<br\/>in beta"\]:::external/);
+  assert.match(shadow, /click x\d "#group-3-beta"/);
   assert.match(shadow, /classDef external/);
-  const ces = renderGroupGraph(doc, groups, 2);
-  assert.match(ces, /n0\["w-three<br\/>Widget three"\]:::open/, "a one-row group still draws its row");
-  assert.match(ces, /n0 --> x0/);
-  assert.ok(ces.indexOf("n0[") < ces.indexOf("n0 -->"), "the row is drawn before an edge names it");
+  const beta = renderGroupGraph(doc, groups, 2);
+  assert.match(beta, /n0\["w-three<br\/>Widget three"\]:::open/, "a one-row group still draws its row");
+  assert.match(beta, /n0 --> x0/);
+  assert.ok(beta.indexOf("n0[") < beta.indexOf("n0 -->"), "the row is drawn before an edge names it");
 });
 
 test("renderBoardMarkdown escapes pipes in cells", () => {
@@ -390,7 +390,7 @@ test("a URL is written into the page encoded, so a quote or a paren cannot break
   assert.doesNotMatch(g, /a"b/);
   const md = renderBoardMarkdown(doc);
   assert.ok(md.includes(`[**Widget two**](${href})`), "the row link survives whole");
-  assert.ok(md.includes("[ces](https://example.invalid/x%29y)"), "the cell link survives whole");
+  assert.ok(md.includes("[beta](https://example.invalid/x%29y)"), "the cell link survives whole");
 });
 
 test("writeBoard records an external row's status from the board that owns it, as the page shows it", () => {

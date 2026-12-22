@@ -749,10 +749,10 @@ When two machines sync through a remote, an agent on one can leave a note for
 the other: a handoff that can wait until the other side next starts a session.
 
 ```
-echo "Fold the two CES boards; details below." | hud mail send laptop "Board cleanup"
+echo "Fold the two widget boards; details below." | hud mail send laptop "Board cleanup"
 hud mail                 # what is waiting here, what this host sent, and its state
 hud mail show <id>       # `read` works too
-hud mail done <id> "Folded; see projects/ces/boards/ces-in-depth."
+hud mail done <id> "Folded; see projects/widgets/boards/widgets-in-depth."
 printf 'Folded.\nDetails: ...\n' | hud mail done <id> -   # a longer reply from stdin
 ```
 
