@@ -948,3 +948,40 @@ when the timeout killed it; see `timeout_diag` in [LOOPS.md](LOOPS.md).
 Bare `hud mail` archives a sent message once its reply is back, and prints the
 reply as it does so, so run it after the session has seen the reply, or read
 the reply there.
+
+## A note per chat
+
+Claude Code's memory and chat transcripts live under `~/.claude`, outside the
+tree, so the remote sync never carries them. `hud chat` writes the part worth
+carrying, a short note per chat, into the tree, where it syncs like anything
+else:
+
+```
+sessions/<host>/<name>.md     the chat's name, else its session id
+```
+
+The note is the newest summary Claude Code wrote into the chat's transcript
+when it last compacted the chat, plus the session id, host, directory and the
+`claude --resume` line that reopens it on that host. Nothing asks a model for
+it, so the note says only what the chat already said. A chat never compacted
+has no summary yet, and gets no note.
+
+```bash
+hud chat note <session-id | transcript.jsonl> [--name N] [--dry-run]
+hud chat --install-hooks --dry-run   # what it would add
+hud chat --install-hooks
+```
+
+The hook it installs is one `SessionStart` entry with the matcher `compact`,
+so a note is refreshed each time a chat compacts. It prints nothing (a
+`SessionStart` hook's output would land in the chat), always exits 0, and,
+like the mail hooks, does nothing under `HUD_MAIL=off` or in a headless
+session, so loop acts and other automated runs leave no notes.
+
+Transcripts themselves are not copied: they are large and hold anything a
+command printed. The summary is smaller but can quote a command's output too,
+so before a note is written, strings shaped like a credential (GitHub, AWS,
+Slack and OpenAI-style tokens, JWTs, private keys) become `[redacted]`. That
+check is narrow on purpose, since a summary is full of long paths and hashes;
+a secret in another shape is not caught, and the tree being private is what
+makes that acceptable.
