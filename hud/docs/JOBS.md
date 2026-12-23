@@ -97,6 +97,33 @@ word. Same parser, same posture: a missing file or a bad line is a warning
 naming that file, and everything else loads. An included file cannot include
 another, so the order is always readable in one place.
 
+### `[jobs.env]`
+
+Environment for **every** job on this machine: loops and their acts, and also
+`remote`, `mail`, `commit`, `serve` and any command job. The runner applies it
+itself, so it behaves the same under systemd, launchd or `hud job run`, and
+`hud job start` rewriting a unit does not lose it.
+
+```toml
+# hud.local.toml
+[jobs.env]
+HUD_OPERATOR = "octo-cat"
+HUD_GH_TOKEN_COMMAND = "/path/to/mint-read-token"
+HUD_GH_POST_TOKEN_COMMAND = "gh auth token"
+```
+
+A loop's `act.env` can still override a value for that loop's acts. `env` is
+a reserved name under `[jobs]`, like `run`. Names are upper-case, `HUD_ROOT`
+is the runner's, and values are strings. A value shaped like a token (a
+GitHub `ghp_`/`github_pat_` prefix, a JWT, or a long unbroken run of token
+characters) is refused: this file is plain config and holds commands that
+print a token, never the token. Any error refuses the whole table, and no job
+runs on part of it.
+
+Setting `HUD_GH_TOKEN_COMMAND` here makes every job's `gh` go through the
+token shim (see [LOOPS.md](LOOPS.md)). Posting is then refused everywhere
+until `HUD_GH_POST_TOKEN_COMMAND` is set too.
+
 ## Running
 
 `hud job run <name>` is the only thing a unit executes. It refuses a job this
