@@ -92,6 +92,20 @@ tokens instead, name commands that print one, in the job's environment
 | `HUD_GH_DISCOVERY_TOKEN_COMMAND` | discover only, when set; else the read command |
 | `HUD_GH_POST_TOKEN_COMMAND` | the one POST that publishes a review, and nothing else |
 
+For example, acts on a minted read-only token while discover keeps your own
+login:
+
+```sh
+HUD_GH_TOKEN_COMMAND=/path/to/mint-read-token
+HUD_GH_DISCOVERY_TOKEN_COMMAND='gh auth token'
+HUD_GH_POST_TOKEN_COMMAND='gh auth token'
+```
+
+A command runs with the shim off its `PATH`, so `gh auth token` there is the
+real `gh` and its stored login. Once `HUD_GH_TOKEN_COMMAND` is set, posting
+needs `HUD_GH_POST_TOKEN_COMMAND` as well, even to keep posting as yourself
+(as above), because it never falls back.
+
 When any is set, `hud` and the loop put a `gh` shim first on `PATH`. It
 mints for its use, keeps the token for `HUD_GH_TOKEN_TTL` seconds (default
 2700) in a private file under `$XDG_RUNTIME_DIR`, and runs the real `gh`

@@ -14,7 +14,7 @@ function setup(t) {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const bin = path.join(dir, "bin");
   fs.mkdirSync(bin);
-  fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\necho "token=${GH_TOKEN:-none} use=${HUD_GH_TOKEN_USE:-} args=$*"\n', { mode: 0o755 });
+  fs.writeFileSync(path.join(bin, "gh"), '#!/bin/sh\nif [ "$1 $2" = "auth token" ]; then echo stored-login-token; exit 0; fi\necho "token=${GH_TOKEN:-none} use=${HUD_GH_TOKEN_USE:-} args=$*"\n', { mode: 0o755 });
   const cmd = (name, token) => {
     const f = path.join(dir, `${name}.count`);
     return `echo x >> '${f}'; echo ${token}`;
@@ -113,4 +113,19 @@ test("the shim never prints the token, and its cache is private", (t) => {
   const st = fs.statSync(path.join(dir, "run", cache));
   assert.equal(st.mode & 0o077, 0, "the cache directory is the user's alone");
   for (const f of fs.readdirSync(path.join(dir, "run", cache))) assert.equal(fs.statSync(path.join(dir, "run", cache, f)).mode & 0o077, 0, f);
+});
+
+test("a token command that runs gh reaches the real gh, so `gh auth token` keeps a use on the stored login", (t) => {
+  const { cmd, run } = setup(t);
+  const env = { HUD_GH_TOKEN_COMMAND: cmd("read", "tok-read"), HUD_GH_DISCOVERY_TOKEN_COMMAND: "gh auth token" };
+  const r = run({ ...env, HUD_GH_TOKEN_USE: "discovery" });
+  assert.deepEqual(r, { code: 0, out: "token=stored-login-token use=discovery args=api user", err: "" });
+});
+
+test("a token command that names the shim by its path is refused, not run forever", (t) => {
+  const { run } = setup(t);
+  const r = run({ HUD_GH_TOKEN_COMMAND: `'${path.join(SHIM_DIR, "gh")}' auth token` });
+  assert.equal(r.code, 1);
+  assert.equal(r.out, "");
+  assert.match(r.err, /HUD_GH_TOKEN_COMMAND failed .*ran the gh-token shim/);
 });
