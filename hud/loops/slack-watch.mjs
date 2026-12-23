@@ -77,6 +77,7 @@ import { expandHome } from "../loop/config.mjs";
 import { readState } from "../loop/state.mjs";
 import { readJSON } from "../readjson.mjs";
 import { admits, applyEmailReads, applyProfiles, authorsToLookUp, loadCache, refreshCommands, saveCache, senderWarnings, sendersConfig, vipSet } from "./slack-senders.mjs";
+import { operator } from "../operator.mjs";
 
 const SLACK = "mcp__claude_ai_Slack__";
 const READ_TOOLS = [`${SLACK}slack_read_channel`, `${SLACK}slack_read_thread`, `${SLACK}slack_search_public_and_private`];
@@ -600,7 +601,10 @@ const defaultPrInfo = async (ref) => {
   return prInfoFrom(await exec(["gh", "pr", "view", m[2], "-R", m[1], "--json", "state,reviewRequests,latestReviews"]));
 };
 
+// HUD_OPERATOR, when set, is the operator (operator.mjs); else the token's login.
 const defaultGithubLogin = async () => {
+  const op = operator();
+  if (op) return op;
   const r = await exec(["gh", "api", "user", "--jq", ".login"]);
   return r.status === 0 ? r.stdout.trim() || null : null;
 };
