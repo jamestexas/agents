@@ -292,7 +292,7 @@ export function hookText(opts) {
 // ------------------------------------------------------- session delivery
 
 /** Where Claude Code keeps its per-process session files. */
-function claudeDir(env = process.env) {
+export function claudeDir(env = process.env) {
   return env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
 }
 
@@ -582,7 +582,7 @@ export function hookCommands({ root, machinery }) {
  * installed and is left as it is; every other hook is untouched.
  * @returns {{file: string, added: string[], present: string[], text: string}}
  */
-export function installHooks({ file, commands, dryRun = false }) {
+export function installHooks({ file, commands, dryRun = false, mark = HOOK_MARK }) {
   let settings = {};
   let raw = null;
   try {
@@ -604,7 +604,7 @@ export function installHooks({ file, commands, dryRun = false }) {
   for (const [event, spec] of Object.entries(commands)) {
     const { command, matcher = null } = typeof spec === "string" ? { command: spec } : spec;
     const list = Array.isArray(hooks[event]) ? hooks[event] : (hooks[event] = []);
-    const has = list.some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => typeof h?.command === "string" && h.command.includes(HOOK_MARK)));
+    const has = list.some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => typeof h?.command === "string" && h.command.includes(mark)));
     if (has) {
       present.push(event);
       continue;

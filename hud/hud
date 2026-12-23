@@ -128,6 +128,11 @@
 #                session's UserPromptSubmit/Stop/SessionStart hooks,
 #                --install-hooks to add those to ~/.claude/settings.json; bare,
 #                lists and archives (mail.mjs)
+#   chat <verb>  a note per Claude Code chat under sessions/<host>/, so it
+#                syncs: note <session-id|transcript> [--name N] [--dry-run]
+#                writes the newest compaction summary; note --hook is the
+#                SessionStart (compact) hook; --install-hooks [--dry-run] adds
+#                it to ~/.claude/settings.json (chat.mjs, docs/CLI.md)
 #   index        rebuild the mache index (hud-index.mjs)
 #   lint         report tags that restate a path, status or ticket, and notes
 #                that belong in one PR folder or one note (hud-lint.mjs);
@@ -2568,6 +2573,7 @@ case "$command" in
     uninstall) exec bash "$MACHINERY_DIR/service/uninstall.sh" "$@" ;;
     board) exec node "$MACHINERY_DIR/boards.mjs" "$@" ;;
     mail) exec node "$MACHINERY_DIR/mail.mjs" "$@" ;;
+    chat) exec node "$MACHINERY_DIR/chat.mjs" "$@" ;;
     index) exec node "$MACHINERY_DIR/hud-index.mjs" "$@" ;;
     lint) exec node "$MACHINERY_DIR/hud-lint.mjs" "$@" ;;
     tidy) exec node "$MACHINERY_DIR/hud-tidy.mjs" "$@" ;;
