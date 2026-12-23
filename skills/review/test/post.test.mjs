@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
-import { diffLines, parsePolicy, rollupChecks, send, stage, withMarker } from '../scripts/post.mjs';
+import { diffLines, parsePolicy, reply, rollupChecks, send, stage, withMarker } from '../scripts/post.mjs';
 import { matchName } from '../scripts/approve-gate.mjs';
 import { main as postedMain } from '../scripts/posted-at-head.mjs';
 import { expectedVerdict, runInputs } from '../scripts/verdict.mjs';
@@ -877,8 +877,9 @@ test('bot_marker: post.mjs mark appends the marker to a reply body posted outsid
   assert.equal(u.stdout, 'reply text\n', 'no marker: the text unchanged');
 });
 
-test('every GitHub write in the skill\'s scripts is post.mjs send\'s one call', () => {
-  // A new post path that does not go through outgoing() would show up here.
+test('every GitHub write in the skill\'s scripts is post.mjs send\'s review or reply\'s reply, each through outgoing() and the posting token', () => {
+  // A new post path that does not go through outgoing(), or that would use
+  // the read token, would show up here.
   const dir = path.join(here, '..', 'scripts');
   const writes = [];
   for (const f of fs.readdirSync(dir)) {
@@ -888,11 +889,17 @@ test('every GitHub write in the skill\'s scripts is post.mjs send\'s one call', 
       if (/'--input'|'--method'|'-X'|'POST'|'PATCH'|gh (pr|issue) comment|gh pr review/.test(l)) writes.push(`${f}:${i + 1}`);
     });
   }
-  assert.equal(writes.length, 1, writes.join(', '));
-  assert.match(writes[0], /^post\.mjs:/);
-  const src = fs.readFileSync(path.join(dir, 'post.mjs'), 'utf8');
-  const line = src.split('\n')[Number(writes[0].split(':')[1]) - 1];
-  assert.match(line, /outgoing\(/, 'the write sends what outgoing() built');
+  assert.equal(writes.length, 2, writes.join(', '));
+  const src = fs.readFileSync(path.join(dir, 'post.mjs'), 'utf8').split('\n');
+  const lines = writes.map((w) => {
+    assert.match(w, /^post\.mjs:/);
+    return src[Number(w.split(':')[1]) - 1];
+  });
+  assert.ok(lines.some((l) => /\/reviews`/.test(l)) && lines.some((l) => /\/replies`/.test(l)), lines.join('\n'));
+  for (const line of lines) {
+    assert.match(line, /outgoing\(/, 'the write sends what outgoing() built');
+    assert.match(line, /HUD_GH_TOKEN_USE: 'post'/, 'the write asks for the posting token');
+  }
 });
 
 // ---- approval gate: never approve before the required checks have posted
@@ -1279,4 +1286,30 @@ test('every gh call in the scripts can read a large response (runGh, or an expli
     });
   }
   assert.deepEqual(bare, [], 'a gh spawn with Node\'s 1 MiB default: use runGh from gh-run.mjs');
+});
+
+test('reply: marks the body, posts it to the comment thread with the posting token, and prints the URL', () => {
+  const calls = [];
+  const runGh = (args, input, opts = {}) => {
+    calls.push({ args, input, use: opts.env?.HUD_GH_TOKEN_USE ?? null });
+    return { status: 0, stdout: JSON.stringify({ html_url: 'https://example.test/c/9' }), stderr: '' };
+  };
+  const r = reply('o/r#123', '456', 'Fixed in the next push.\n', { runGh, policy: parsePolicy('---\nbot_marker: "<!-- example-bot: v=1 -->"\n---\n') });
+  assert.deepEqual(r, { ok: true, url: 'https://example.test/c/9' });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, ['api', '--method', 'POST', 'repos/o/r/pulls/123/comments/456/replies', '--input', '-']);
+  assert.equal(calls[0].use, 'post');
+  assert.match(JSON.parse(calls[0].input).body, /^Fixed in the next push\.[\s\S]*<!-- example-bot: v=1 -->$/);
+});
+
+test('reply: refuses a bad ref, a bad id or an empty body without calling GitHub, and reports a refusal', () => {
+  const calls = [];
+  const runGh = (...a) => (calls.push(a), { status: 1, stdout: '', stderr: 'HTTP 403: Resource not accessible by integration' });
+  assert.match(reply('o/r', '1', 'x', { runGh, policy: null }).reason, /not owner\/repo#N/);
+  assert.match(reply('o/r#1', 'abc', 'x', { runGh, policy: null }).reason, /not a review comment id/);
+  assert.match(reply('o/r#1', '1', '  \n', { runGh, policy: null }).reason, /empty/);
+  assert.equal(calls.length, 0);
+  const r = reply('o/r#1', '1', 'x', { runGh, policy: null });
+  assert.equal(r.ok, false);
+  assert.match(r.reason, /GitHub refused the reply: HTTP 403/);
 });

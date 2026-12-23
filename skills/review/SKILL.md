@@ -1434,7 +1434,7 @@ of them set, nothing changes.
 
 - `bot_marker`: a string, often an HTML comment, that becomes the last line
   of every body the skill posts: the review body, each inline comment, a
-  follow-up, and any `--engage` reply piped through `post.mjs mark`. It is
+  follow-up, and any `--engage` reply sent through `post.mjs reply`. It is
   added once: a body that already ends with it is left alone, so staging and
   then sending never doubles it, and `send` marks a payload staged before the
   key was set.
@@ -1583,10 +1583,10 @@ until you post at that head or the pull request merges or closes.
 `--engage`: phase 1 already has threads in `pr/context.json`; phase 2 seeds
 one row per unresolved thread, one per prior review, and on a re-review one
 per finding of the last run, through `{{THREADS}}` in the questions prompt
-(so the ledger, not this conversation, carries them); Post writes replies
-with `gh api`, never a new review, and pipes each reply body through
-`node $SKILL/scripts/post.mjs mark` first so it carries the policy's
-`bot_marker` (unchanged when none is set).
+(so the ledger, not this conversation, carries them); Post writes each reply,
+never a new review, with `node $SKILL/scripts/post.mjs reply
+<owner/repo#N> <comment-id> < body`, which adds the policy's `bot_marker`
+and posts with the posting token.
 
 **Re-review:** see the Re-review section. Prior findings are settled
 against `since-last-review.out` and the code at the head, not against
