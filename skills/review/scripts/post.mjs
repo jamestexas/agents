@@ -610,7 +610,7 @@ function defaultCheck(run) {
   return spawnSync('node', [path.join(here, 'check.mjs'), run], { encoding: 'utf8' }).status === 0;
 }
 
-const gh = (args, input) => runGh(args, { input });
+const gh = (args, input, opts = {}) => runGh(args, { input, ...opts });
 
 
 /**
@@ -866,7 +866,10 @@ function sendOnce(run, head, { root, runGh = gh, record, gate: gateOpts = {}, ba
   // files.
   const note = gate && !gate.approve ? (gate.lead ?? NOTES.gate) : downgraded ? NOTES.request_changes : null;
   const body = note ? withNote(policy?.prefix ?? '', payload.body, note) : payload.body;
-  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })));
+  // The one write: HUD_GH_TOKEN_USE=post makes a loop's gh-token shim use the
+  // posting token for it, and for nothing else (hud/gh-token.mjs). Every read
+  // above, the checks included, used the read token.
+  const r = runGh(['api', `repos/${payload.repo}/pulls/${payload.pr}/reviews`, '--input', '-'], JSON.stringify(outgoing(policy, { commit_id: payload.head, event, body, comments: payload.comments })), { env: { HUD_GH_TOKEN_USE: 'post' } });
   const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
   if (!out?.html_url) return { ok: false, reasons: [`GitHub refused the review: ${r.stderr.trim().split('\n').pop() || r.stdout.trim().slice(0, 200)}`], ...extra };
   // What went out differs from what was staged: recorded once it is out.

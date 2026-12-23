@@ -213,6 +213,16 @@ done
 MACHINERY_DIR="$(cd -P -- "$(dirname -- "$SELF")" && pwd)"
 SERVER_JS="$MACHINERY_DIR/server.mjs"
 
+# A GitHub token command (gh-token.mjs) puts the gh-token shim first on PATH
+# for everything hud runs, so its own gh calls and its children's use the
+# minted token, never the stored login.
+if [ -n "${HUD_GH_TOKEN_COMMAND:-}${HUD_GH_DISCOVERY_TOKEN_COMMAND:-}${HUD_GH_POST_TOKEN_COMMAND:-}" ]; then
+  case "$PATH" in
+    "$MACHINERY_DIR/gh-token:"*) ;;
+    *) PATH="$MACHINERY_DIR/gh-token:$PATH"; export PATH ;;
+  esac
+fi
+
 # The absolute path to this script. $SELF is whatever argv named — `./hud/hud`
 # stays relative, and a symlink whose text is a relative path is resolved
 # against the *link's* directory, not the caller's cwd. `link` must write an

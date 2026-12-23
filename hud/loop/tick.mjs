@@ -60,6 +60,7 @@ import {
   writeState,
 } from "./state.mjs";
 import { listProcesses as psList, timeoutDiag } from "./timeout-diag.mjs";
+import { withGhToken } from "../gh-token.mjs";
 
 /** Whether a file path is the prefix path or inside it, by whole segments. */
 /**
@@ -69,7 +70,9 @@ import { listProcesses as psList, timeoutDiag } from "./timeout-diag.mjs";
  * mail hooks would have it arm `hud mail watch` and wait on mail that never
  * comes, so the act never finishes. HUD_MAIL=off makes those hooks do nothing.
  */
-export const childEnv = (root, extra = {}) => ({ ...process.env, HUD_ROOT: root, HUD_MAIL: "off", ...extra });
+// withGhToken: when a token command is configured, every child finds the
+// gh-token shim first (gh-token.mjs).
+export const childEnv = (root, extra = {}) => withGhToken({ ...process.env, HUD_ROOT: root, HUD_MAIL: "off", ...extra });
 
 const under = (file, prefix) => {
   const base = prefix.replace(/\/+$/, "");
@@ -465,7 +468,7 @@ export function parseItems(stdout) {
 function runDiscover(root, def, argv = def.discover, extra = {}, env = {}) {
   const [cmd, ...args] = argv.map((a) => fill(a, { machinery: MACHINERY, root, ...extra }));
   return new Promise((resolve, reject) => {
-    execFile(cmd, args, { cwd: root, env: childEnv(root, { HUD_LOOP_WAIT_FILE: discoverWaitFile(root, def.name), ...env }), maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
+    execFile(cmd, args, { cwd: root, env: childEnv(root, { HUD_LOOP_WAIT_FILE: discoverWaitFile(root, def.name), HUD_GH_TOKEN_USE: "discovery", ...env }), maxBuffer: 16 * 1024 * 1024, timeout: 5 * MIN }, (err, stdout, stderr) => {
       if (err) return reject(new Error(`discover failed: ${String(stderr).trim().split("\n").pop() || err.message}`));
       try {
         resolve(parseItems(stdout));
@@ -753,11 +756,14 @@ function dispatchOne(root, def, state, { item, lane, oldest = false, mode = null
   // A leading ~/ is the home directory, as in act.cwd: a loop file copied
   // between people needs no absolute home path.
   for (const [k, v] of Object.entries(def.act.env)) env[k] = expandHome(fill(v, vars));
+  // act.env may name a token command itself; a read is every act's default use.
+  const actEnv = withGhToken(env);
+  delete actEnv.HUD_GH_TOKEN_USE;
   const dir = logDir(root, def.name);
   fs.mkdirSync(dir, { recursive: true });
   const log = path.join(dir, `${item.id.replace(/[^A-Za-z0-9._-]+/g, "_")}-${session.slice(0, 8)}.log`);
   const fd = fs.openSync(log, "a");
-  const child = spawn(argv[0], argv.slice(1), { cwd: expandHome(def.act.cwd) || root, env, stdio: ["ignore", fd, fd] });
+  const child = spawn(argv[0], argv.slice(1), { cwd: expandHome(def.act.cwd) || root, env: actEnv, stdio: ["ignore", fd, fd] });
   fs.closeSync(fd);
   const rec = state.items[item.id];
   Object.assign(rec, {
