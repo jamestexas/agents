@@ -38,12 +38,41 @@ import { writeBoard } from "./boards.mjs";
 import { defaultManager } from "./service/manager.mjs";
 import { statusText, summarize } from "./jobs-status.mjs";
 import { codeWatcher } from "./code-change.mjs";
+import { withGhToken } from "./gh-token.mjs";
 import { readStores } from "./server.mjs";
 import { loadDef, readState } from "./loop.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url));
 export const HEARTBEAT_SCHEMA = "hud.job-heartbeat/1";
 const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+const ENV_NAME = /^[A-Z_][A-Z0-9_]*$/;
+/**
+ * What a token looks like: GitHub's prefixes, a JWT, or a long unbroken run of
+ * token characters. hud.local.toml is plain config, never a secret store, so a
+ * value shaped like one is refused rather than written into every job.
+ */
+const TOKENISH = /\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})|eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}|[A-Za-z0-9+_-]{40,}/;
+
+/**
+ * `[jobs.env]`: names and string values every job on this machine gets in its
+ * environment, applied by the runner whatever starts it (systemd, launchd or
+ * by hand). Errors refuse the whole table; a job does not run on half of it.
+ * @returns {{env: Record<string,string>, errors: string[]}}
+ */
+export function jobsEnvOf(raw) {
+  const errors = [];
+  if (raw === undefined) return { env: {}, errors };
+  if (!isObject(raw)) return { env: {}, errors: ["jobs.env: not a table of NAME = \"value\""] };
+  const env = {};
+  for (const [k, v] of Object.entries(raw)) {
+    if (!ENV_NAME.test(k)) errors.push(`jobs.env.${k}: a name is upper-case letters, digits and underscores`);
+    else if (k === "HUD_ROOT") errors.push("jobs.env.HUD_ROOT: set by the runner, not here");
+    else if (typeof v !== "string") errors.push(`jobs.env.${k}: must be a string`);
+    else if (TOKENISH.test(v)) errors.push(`jobs.env.${k}: looks like a token; hud.local.toml holds commands that print one, never the token itself`);
+    else env[k] = v;
+  }
+  return errors.length ? { env: {}, errors } : { env, errors };
+}
 const BOARD = /^([a-z0-9][a-z0-9-]*)\/([a-z0-9][a-z0-9-]{0,59})$/;
 const MIN = 60_000;
 /** The longest a Node timer can wait; past it, setTimeout fires after 1ms. */
@@ -95,8 +124,11 @@ export function loadJobs(root, { kinds = KINDS } = {}) {
   const conf = isObject(table) ? table : {};
   if (table !== undefined && !isObject(table)) errors.push("jobs: not a table");
 
+  const { env, errors: envErrors } = jobsEnvOf(conf.env);
+  errors.push(...envErrors);
+
   for (const [name, raw] of Object.entries(conf)) {
-    if (name === "run") continue;
+    if (name === "run" || name === "env") continue;
     const where = `jobs.${name}`;
     if (!NAME.test(name)) {
       errors.push(`${where}: name must be lowercase letters, digits and dashes`);
@@ -121,7 +153,7 @@ export function loadJobs(root, { kinds = KINDS } = {}) {
     if (!jobs.has(name)) errors.push(`jobs.run: "${name}" is not a job (a loops/<name>.json, a [jobs.<name>], remote, mail or serve)`);
     else if (!run.includes(name)) run.push(name);
   }
-  return { jobs, run, errors, warnings };
+  return { jobs, run, env, errors, warnings };
 }
 
 function readShared(root) {
@@ -241,14 +273,14 @@ const MAX_OUT = 16 * 1024 * 1024;
  *
  * @returns {Promise<{exit: number|null, signal: string|null, stdout: string, error: string|null}>}
  */
-function runCommand(root, job, { stderr, onChild }) {
+function runCommand(root, job, { stderr, onChild, env = process.env }) {
   const [cmd, ...args] = job.cmd.map(expandArg);
   const name = path.basename(cmd);
   return new Promise((resolve) => {
     let out = "";
     let timedOut = false;
     let failed = null;
-    const child = spawn(cmd, args, { cwd: root, env: { ...process.env, HUD_ROOT: root }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
+    const child = spawn(cmd, args, { cwd: root, env: { ...env, HUD_ROOT: root }, detached: true, stdio: ["ignore", "pipe", "pipe"] });
     let closed = false;
     let escalation = null;
     const signalGroup = (sig) => {
@@ -299,8 +331,8 @@ function runCommand(root, job, { stderr, onChild }) {
  * producer that prints garbage leaves the last good board standing and the
  * heartbeat says why.
  */
-export async function commandPass(root, job, { stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), onChild = () => {} } = {}) {
-  const r = await runCommand(root, job, { stderr, onChild });
+export async function commandPass(root, job, { stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), onChild = () => {}, env = process.env } = {}) {
+  const r = await runCommand(root, job, { stderr, onChild, env });
   const last = { at: new Date().toISOString(), exit: r.exit, ...(r.signal ? { signal: r.signal } : {}), ok: r.exit === 0, ...(r.error ? { error: r.error } : {}) };
   if (job.board && r.exit === 0) {
     let doc;
@@ -336,6 +368,16 @@ export async function runJob(
   job,
   { once = false, stdout = (s) => process.stdout.write(s), stderr = (s) => process.stderr.write(s), spawnChild = defaultSpawnChild, env = process.env, now = () => new Date(), signals = process, codeChanged = codeWatcher({ env }) } = {},
 ) {
+  // [jobs.env], and the gh-token shim when it names a token command. The loop
+  // runs in this process, so it goes into process.env too when that is `env`.
+  const { env: extra, errors: envErrors } = jobsEnvOf(loadLocalLayers(root)?.data?.jobs?.env);
+  if (envErrors.length) {
+    stderr(`${envErrors.join("\n")}\nnot running ${job.name} until [jobs.env] in hud.local.toml is fixed\n`);
+    return 2;
+  }
+  const jobEnv = withGhToken({ ...env, ...extra });
+  if (env === process.env) Object.assign(process.env, jobEnv);
+  env = jobEnv;
   const started = new Date().toISOString();
   beat(root, job.name, { kind: job.kind, pid: process.pid, machine: machineId(), started, state: "running" });
   const finish = (last) => beat(root, job.name, { last_run: last, waiting: null, runs: (readHeartbeat(root, job.name)?.runs ?? 0) + 1 });
@@ -377,7 +419,7 @@ export async function runJob(
     for (const [sig, h] of Object.entries(handlers)) signals.on(sig, h);
     try {
       for (;;) {
-        if (inHours({ hours: job.hours }, now())) finish(await commandPass(root, job, { stdout, stderr, onChild: (k) => (killCurrent = k) }));
+        if (inHours({ hours: job.hours }, now())) finish(await commandPass(root, job, { stdout, stderr, onChild: (k) => (killCurrent = k), env }));
         else beat(root, job.name, { waiting: `outside hours at ${now().toISOString()}` });
         if (stopped) return stopped === "SIGINT" ? 130 : 143;
         if (once) return 0;

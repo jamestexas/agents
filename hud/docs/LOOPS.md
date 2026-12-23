@@ -77,13 +77,13 @@ A loop is content, so it lives in the tree beside everything else:
 `@me` in a query, and "mine" everywhere the discoverer decides it (review
 requests, my last review, replies since), is the login the GitHub token
 belongs to. When the token is an app's rather than yours, set `HUD_OPERATOR`
-to your login in the job's environment: every GraphQL `viewer` then reads as
+to your login in the job's environment (`[jobs.env]` in `hud.local.toml`, [JOBS.md](JOBS.md)): every GraphQL `viewer` then reads as
 that login, and each `:@me` qualifier in a query is rewritten to it. The
 review scripts read the same variable, so put it in `act.env` too. A value
 that is not a GitHub login is refused, never ignored ([hud/operator.mjs](../operator.mjs)).
 
 Every `gh` a loop runs uses `gh`'s stored login by default. To use minted
-tokens instead, name commands that print one, in the job's environment
+tokens instead, name commands that print one, in the job's environment (`[jobs.env]`)
 (discover reads it there) and, if acts need different ones, in `act.env`:
 
 | variable | used for |
