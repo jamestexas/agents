@@ -1,0 +1,23 @@
+{
+  "about": "Word ceilings for the sections of ../../SKILL.md, checked by ../skill-ceiling.test.mjs. A section may not outgrow its ceiling; when it shrinks by more than a tenth, lower the ceiling to its size.",
+  "unit": "words",
+  "sections": {
+    "(before the first ## heading)": 1134,
+    "Run directory": 509,
+    "Phase 1 — Evidence (script, no model)": 1115,
+    "Several PRs": 341,
+    "Re-review": 1321,
+    "Follow-up (`--followup`)": 1186,
+    "Mode": 464,
+    "Pinned head (`--at`)": 472,
+    "Phase 2 — Questions (one sub-agent)": 480,
+    "Phase 3 — Settle (N sub-agents in parallel)": 474,
+    "Phase 4 — Refute (one sub-agent, fresh)": 132,
+    "Phase 5 — Triage (one sub-agent)": 369,
+    "Phase 6 — Teach and render (one sub-agent, then scripts)": 1565,
+    "Run state": 962,
+    "Phase 7 — Post (`--post` only)": 3969,
+    "Order is a lever": 105,
+    "Reader contract (what phases 3–5 are held to)": 1014
+  }
+}

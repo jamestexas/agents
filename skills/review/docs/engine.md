@@ -175,3 +175,18 @@ dispatch; the reader-miss golden's unresolved repair/check-second operation is
 not claimed as implemented. No sequence files have been silently rewritten.
 Full re-review, prior-only, engage and several PRs remain stage 1b. Existing
 Q05/Q11/Q22 behavior fixes still require their separate regressions/commits.
+
+## SKILL.md is held to its size
+
+SKILL.md still drives live reviews, and the procedure a model follows from it
+is the one part of the skill the tests here cannot cover. So the prose may not
+grow unseen. `test/skill-ceiling.test.mjs` holds each `## ` section to the word
+count recorded in `test/fixtures/skill-ceiling.json`. Words, not lines, so
+re-wrapping a paragraph changes nothing.
+
+A section over its ceiling fails the suite. Put the new step in a script the
+procedure already calls, or cut elsewhere in the section; raise the ceiling
+only when the prose has to be there, and say why in the pull request. A new
+section needs a ceiling of its own. A ceiling more than a tenth above its
+section fails too, so a cut brings its ceiling down: when the adapter takes
+over a shape and that shape's prose is deleted, the numbers follow.
