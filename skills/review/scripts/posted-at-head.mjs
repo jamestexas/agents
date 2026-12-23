@@ -34,6 +34,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runGh } from './gh-run.mjs';
+import { viewerLogin } from './viewer.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 
@@ -109,8 +110,7 @@ export function check(run, { runGh = gh, anyAtHead = false } = {}) {
   if (!repo || !pr || !head) return { ok: false, reason: 'the run names no repo, pr and head' };
   let viewer = s.viewer ?? null;
   if (!viewer) {
-    const me = runGh(['api', 'user', '--jq', '.login']);
-    viewer = me.status === 0 ? me.stdout.trim() : null;
+    viewer = viewerLogin({ gh: runGh });
   }
   if (!viewer) return { ok: false, reason: 'could not tell who the operator is (gh api user)' };
   const r = runGh(['api', '--paginate', '--slurp', `repos/${repo}/pulls/${pr}/reviews?per_page=100`]);

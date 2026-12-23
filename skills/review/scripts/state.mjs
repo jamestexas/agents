@@ -98,6 +98,7 @@ import { isBot } from './bots.mjs';
 import { resolveAll } from './stage-models.mjs';
 import { expectedVerdict, parseVerdict, runInputs } from './verdict.mjs';
 import { parsePolicy } from './post.mjs';
+import { viewerLogin } from './viewer.mjs';
 
 const [run, op, ...rest] = process.argv.slice(2);
 const usage = () => { console.error('usage: state.mjs <run> init [--pending pr=<owner/repo#N>]|phase <name>|output <phase>|early|finish|posted|abandon|fail [k=v ...]'); process.exit(2); };
@@ -635,10 +636,9 @@ function owner() {
 
 // The operator's login; null when gh is absent or not logged in, which makes
 // authorship and the awaiting counts unknowable rather than wrong.
+// HUD_OPERATOR, when set, names the operator instead (viewer.mjs).
 function ghViewer() {
-  const r = spawnSync('gh', ['api', 'user', '--jq', '.login'], { encoding: 'utf8' });
-  const login = (r.stdout ?? '').trim();
-  return r.status === 0 && login ? login : null;
+  return viewerLogin();
 }
 
 // A reviewer is a bot by what it is, not what it is called: pr-context.sh's

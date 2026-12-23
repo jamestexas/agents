@@ -83,6 +83,7 @@ import { fileURLToPath } from "node:url";
 import { SNAPSHOT_FILE, SNAPSHOT_SCHEMA, readSnapshotFile } from "../loop/snapshot.mjs";
 import { loopRecorder } from "../loop/fallbacks.mjs";
 import { FULL_REVIEW_MODE } from "../loop/config.mjs";
+import { asOperator, withOperator } from "../operator.mjs";
 
 const TICKET = /\b[A-Z][A-Z0-9]{1,9}-\d+\b/g;
 /** How much of a pull request's description an item carries. */
@@ -957,7 +958,7 @@ export async function graphql(args, { tries = 3, call = ghApi, sleep = (ms) => n
 async function graphqlOnce(args, call = ghApi) {
   const res = await call(args);
   try {
-    return JSON.parse(res.body).data;
+    return asOperator(JSON.parse(res.body).data);
   } catch {
     const bytes = Buffer.byteLength(String(res.body ?? ""));
     const e = new GhError({ args, ...res, stderr: "" }, `GraphQL answered${res.status ? ` HTTP ${res.status}` : ""} with ${bytes} bytes that are not JSON`);
@@ -1003,7 +1004,7 @@ function gh({ q, pr }, { followup = false, ci = false, since = null, account = n
   if (pr) {
     const [, owner, name, number] = PR_REF.exec(pr);
     args = ["api", "graphql", "-f", `query=${oneQuery({ followup, ci })}`, "-f", `owner=${owner}`, "-f", `name=${name}`, "-F", `number=${number}`];
-  } else return searchAll(since ? `${q} updated:>=${String(since).replace(/\.\d{3}Z$/, "Z")}` : q, { followup, ci, account, first: since ? SINCE_PAGE : PAGE });
+  } else return searchAll(since ? `${withOperator(q)} updated:>=${String(since).replace(/\.\d{3}Z$/, "Z")}` : withOperator(q), { followup, ci, account, first: since ? SINCE_PAGE : PAGE });
   return graphql(args).then((data) => {
     const one = data?.repository?.pullRequest;
     // A closed or merged pull request is not a candidate, the same as a search for open ones.
@@ -1121,7 +1122,7 @@ async function graphqlPartial(query, account) {
       body = null;
     }
     if (!isObj(body?.data)) throw e;
-    data = body.data;
+    data = asOperator(body.data);
   }
   charge(account, data);
   return data ?? {};
