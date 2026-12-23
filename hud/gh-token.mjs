@@ -28,6 +28,10 @@
 // temp directory. It holds a token, so it is never under the HUD tree, which
 // syncs. The shim never prints a token.
 //
+// A command runs with the shim off its PATH, so `gh auth token` reaches the
+// real gh: HUD_GH_DISCOVERY_TOKEN_COMMAND='gh auth token' keeps discover on
+// the stored login while acts use minted tokens.
+//
 // This separates uses against accidents, not against a determined agent: an
 // act runs as you, and can run any of these commands itself.
 
@@ -91,8 +95,34 @@ function ttlOf(env) {
   return n;
 }
 
+/**
+ * The environment a token command runs in: the shim off PATH, so a command
+ * like `gh auth token` reaches the real gh (and its stored login) rather than
+ * this shim minting with itself; and HUD_GH_TOKEN_MINTING set, so a command
+ * that names the shim by its path is refused instead of recursing.
+ */
+export function mintEnv(env) {
+  let self = SHIM_DIR;
+  try {
+    self = fs.realpathSync(SHIM_DIR);
+  } catch {
+    // keep the path as written
+  }
+  const keep = (d) => {
+    if (!d || d === SHIM_DIR) return false;
+    try {
+      return fs.realpathSync(d) !== self;
+    } catch {
+      return true;
+    }
+  };
+  const out = { ...env, PATH: String(env.PATH ?? "").split(path.delimiter).filter(keep).join(path.delimiter), HUD_GH_TOKEN_MINTING: "1" };
+  delete out.HUD_GH_TOKEN_USE;
+  return out;
+}
+
 /** The token for `cmd`, from the cache while fresh, else minted by running it. Throws when the command fails. */
-export function tokenFor(cmd, name, { env = process.env, now = Date.now(), run = (c) => spawnSync("/bin/sh", ["-c", c], { encoding: "utf8", env, timeout: 60_000 }) } = {}) {
+export function tokenFor(cmd, name, { env = process.env, now = Date.now(), run = (c) => spawnSync("/bin/sh", ["-c", c], { encoding: "utf8", env: mintEnv(env), timeout: 60_000 }) } = {}) {
   const ttl = ttlOf(env);
   const dir = cacheDir(env);
   const file = path.join(dir, `${crypto.createHash("sha256").update(cmd).digest("hex").slice(0, 16)}.json`);
@@ -148,6 +178,8 @@ export function shim(argv, env = process.env) {
     process.stderr.write(`hud gh-token: ${msg}\n`);
     return 1;
   };
+  // A token command that ran this shim again would mint with itself forever.
+  if (env.HUD_GH_TOKEN_MINTING) return fail("a token command ran the gh-token shim; name the real gh, or a command that does not call it");
   const use = env.HUD_GH_TOKEN_USE || "read";
   const c = commandFor(use, env);
   if (c.refuse) return fail(c.refuse);
