@@ -35,8 +35,8 @@ export function preparePrompt(run,c,agent,template){
     };
     const values={AGENT:agent.id,RUN:run,SCHEMA:schemas[template],PHASE_PROMPT:text,
       RECORD_ARGV:JSON.stringify([process.execPath,path.join(skill,'scripts/record.mjs'),'VERB',run,'--agent',agent.id]),
-      STATUS_ARGV:JSON.stringify([process.execPath,path.join(skill,'scripts/record.mjs'),'status',run,'--agent',agent.id])};
-    text=read(path.join(skill,'adapter/prompts/entries.md')).replace(/\{\{([A-Z_]+)\}\}/g,(_,k)=>values[k]);
+      READY_ARGV:JSON.stringify([process.execPath,path.join(skill,'adapter/ready.mjs'),run,'--agent',agent.id])};
+    text=read(path.join(skill,'adapter/prompts/entries.md')).replace(/\{\{([A-Z_]+)\}\}/g,(_,k)=>{if(values[k]===undefined)throw new Error(`unbound ${k}`);return values[k];});
   }
   write(path.join(run,agent.prompt_file),text);
 }
@@ -65,11 +65,15 @@ export function step(run,c,name){
       state(run,'phase','settle');const groups=readers(run);writeJSON(w('readers.json'),groups);
       writeJSON(w('assignments.json'),{version:1,readers:Object.fromEntries(groups.map(g=>[g.id,g.rows.map(row=>Number(splitCells(row)[0]))]))});break;
     }
-    case 'settle-close':
+    case 'settle-close': {
       for(const g of json(w('readers.json')))script('render-entries.mjs',[run,'--agent',g.id]);
-      script('merge-decisions.mjs',[run]);
-      if(/conflict:/i.test(read(w('ledger.md'))??''))throw new Error('conflict resolution is not yet supported; Q05 needs its separate regression/fix');
+      // The merge counts the rows two readers answered; that count is the
+      // conflict signal, not the word appearing in a question. A report
+      // without the count stops too, rather than pass conflicts on unseen.
+      const conflicts=script('merge-decisions.mjs',[run]).stdout.match(/\b(\d+) conflict\(s\)/)?.[1];
+      if(conflicts!=='0')throw new Error('conflict resolution is not yet supported; Q05 needs its separate regression/fix');
       state(run,'output','settle');break;
+    }
     case 'early':script('early-signal.mjs',[run]);break;
     case 'passthrough':script('passthrough.mjs',[run,s.mode==='default'?'zero':s.mode]);break;
     case 'refute-open':case 'triage-open':case 'teach-open':state(run,'phase',name.split('-')[0]);break;

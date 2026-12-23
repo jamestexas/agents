@@ -53,6 +53,7 @@ function main(args){
       env.REVIEW_STALE_MINUTES='-1';
       a=JSON.parse(invoke(cli,['start','example/replay#1',...mode],env,path.join(dir,'clone')));
       delete env.REVIEW_STALE_MINUTES;calls.length=0;resumed=true;
+      assert.ok(['exec','dispatch'].includes(a.action),`takeover returned ${a.action}`);
     }
     if(resume&&!resumed&&['rendered','posted'].includes(resume[1])&&a.action==='done'){
       if(resume[1]==='posted')invoke(path.resolve(here,'../../scripts/state.mjs'),[a.run,'posted','url=https://example.invalid/review/1','state=CHANGES_REQUESTED'],env,dir);
@@ -63,23 +64,24 @@ function main(args){
     if(!killed&&killAt?.split('/')[0]===targetPhase&&['exec','dispatch'].includes(a.action)){
       const side=killAt.split('/')[1];
       if(side==='closing'){
+        // This caller launched what it was handed, and that work finished.
+        calls.push(a);
         if(a.action==='exec')invoke(path.join(here,'fake-evidence.mjs'),[cassette,a.run],env,dir);
         else for(const agent of a.agents)fake(agent.id);
       }
-      const saved=path.join(dir,'boundary.json');
-      // The caller is killed with its action on disk. Nothing stronger than
-      // a phase-boundary crash is injected into the adapter's internal writes.
-      const r=spawnSync(process.execPath,[path.join(here,'boundary.mjs'),saved,cli,'next',a.run],{env,encoding:'utf8',cwd:dir});
+      // The caller dies holding whatever this next returned, and the action
+      // dies with it: nothing below reads it back. Nothing stronger than a
+      // phase-boundary crash is injected into the adapter's internal writes.
+      const r=spawnSync(process.execPath,[path.join(here,'boundary.mjs'),cli,'next',a.run],{env,encoding:'utf8',cwd:dir});
       assert.equal(r.signal,'SIGKILL',r.stderr);killed=true;
-      if(side==='dispatch'){
-        // Existing stale-takeover rule, no sleep and no new lock/receipt.
-        env.REVIEW_STALE_MINUTES='-1';
-        const resumed=JSON.parse(invoke(cli,['start','example/replay#1',...mode],env,path.join(dir,'clone')));
-        delete env.REVIEW_STALE_MINUTES;
-        a=resumed;
-      }else a=JSON.parse(fs.readFileSync(saved));
-      // Compare the complete final files below; the resumed transcript itself
-      // is compared by the dedicated resume goldens.
+      // A new caller has the PR reference and nothing else. Existing
+      // stale-takeover rule, no sleep and no new lock/receipt.
+      env.REVIEW_STALE_MINUTES='-1';
+      a=JSON.parse(invoke(cli,['start','example/replay#1',...mode],env,path.join(dir,'clone')));
+      delete env.REVIEW_STALE_MINUTES;
+      // The takeover itself hands over the lost work. A wait here would only
+      // reach the same end later, through the budget's retry.
+      assert.ok(['exec','dispatch','done'].includes(a.action),`takeover returned ${a.action}`);
     }
     calls.push(a);
     if(['done','stop'].includes(a.action))break;
@@ -112,7 +114,12 @@ function main(args){
   const golden=JSON.parse(fs.readFileSync(path.resolve(here,`../fixtures/sequences/${shape}.json`)));
   const expected=golden.transcript.filter(r=>r.action&&r.action.action!=='wait').map(r=>r.action.action==='dispatch'?{action:'dispatch',agents:r.action.agents.map(({id,model,effort,prompt_file})=>({id,model,effort,prompt_file}))}:{action:r.action.action});
   const actual=calls.filter(a=>a.action!=='wait').map(a=>a.action==='dispatch'?{action:'dispatch',agents:a.agents.map(({id,model,effort,prompt_file})=>({id,model,effort,prompt_file}))}:{action:a.action});
-  if(!killAt)assert.deepEqual(actual,expected);
+  // `calls` holds only actions a caller acted on, so a kill must leave the
+  // golden's launches intact: none repeated, none skipped. The one exception
+  // is the old rule that a run stale in pending is abandoned and started
+  // again (resume-pending.json), which runs finished evidence a second time.
+  if(killAt==='pending/closing')expected.unshift(expected[0]);
+  assert.deepEqual(actual,expected);
   if(!killAt&&['default','light','fast','zero-candidates'].includes(shape)){
     const normalize=argv=>argv.map(v=>v===process.execPath?'node':v.replaceAll(a.run,'{run}').replaceAll(path.dirname(a.run),'{prdir}').replaceAll(path.resolve(here,'../..'),'{skill}').replaceAll(path.join(dir,'clone'),'{clone}'))
       .filter(v=>v!=='flags=').map(v=>v.startsWith('flags=')?'flags={mode}':v==='note={prdir}/review.md'?'note={note}':v);

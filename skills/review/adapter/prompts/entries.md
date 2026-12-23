@@ -13,12 +13,19 @@ Allowed verbs and fields:
 A newer entry with the same key corrects it. To remove an entry use
 `withdraw` with {"verb":"<entry verb>","key":<key>}.
 Rejected calls record nothing and explain the correction needed. After each
-call, read the open-work feedback. Before ending, run this argv:
-{{STATUS_ARGV}}
-Complete your own open work until status exits 0; do not invent evidence or
-change a judgment to satisfy completeness. Readers must stay on their assigned
-rows; refute must give every candidate a verdict. Never inspect another
-agent's entries. The adapter renders your entries and advances the phase.
+call, read the open-work feedback. `open: nothing` means only that the required
+entries exist; it does not end your work.
+
+When every entry you mean to record is in, finish by running this argv:
+{{READY_ARGV}}
+It is the last command you run, not a progress check. It exits 0 only when
+nothing is open, and that is what tells the adapter you have finished.
+Otherwise it lists your open work: complete it and run the argv again. Record
+nothing after it exits 0: the adapter then renders your entries and advances
+the phase, and a later entry is not read. Do not invent evidence or change a
+judgment to satisfy completeness. Readers must stay on their assigned rows;
+refute must give every candidate a verdict. Never inspect another agent's
+entries.
 
 The phase instructions follow; their file-writing examples are superseded by
 the structured-entry contract above.
