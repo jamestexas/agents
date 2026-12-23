@@ -1,0 +1,12 @@
+#!/usr/bin/env node
+// The gh a loop's children find first when a token command is configured: it
+// mints a token for its use and runs the real gh with it (../gh-token.mjs).
+// CommonJS with a dynamic import, so it runs whatever Node makes of a file
+// with no extension.
+const path = require("node:path");
+const { pathToFileURL } = require("node:url");
+
+import(pathToFileURL(path.join(__dirname, "..", "gh-token.mjs")).href).then(
+  ({ shim }) => { process.exitCode = shim(process.argv.slice(2)); },
+  (e) => { process.stderr.write(`hud gh-token: ${e.message}\n`); process.exitCode = 1; },
+);

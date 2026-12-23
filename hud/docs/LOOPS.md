@@ -82,6 +82,24 @@ that login, and each `:@me` qualifier in a query is rewritten to it. The
 review scripts read the same variable, so put it in `act.env` too. A value
 that is not a GitHub login is refused, never ignored ([hud/operator.mjs](../operator.mjs)).
 
+Every `gh` a loop runs uses `gh`'s stored login by default. To use minted
+tokens instead, name commands that print one, in the job's environment
+(discover reads it there) and, if acts need different ones, in `act.env`:
+
+| variable | used for |
+| --- | --- |
+| `HUD_GH_TOKEN_COMMAND` | every read: acts, the review scripts and agents in them, git through `gh auth git-credential` |
+| `HUD_GH_DISCOVERY_TOKEN_COMMAND` | discover only, when set; else the read command |
+| `HUD_GH_POST_TOKEN_COMMAND` | the one POST that publishes a review, and nothing else |
+
+When any is set, `hud` and the loop put a `gh` shim first on `PATH`. It
+mints for its use, keeps the token for `HUD_GH_TOKEN_TTL` seconds (default
+2700) in a private file under `$XDG_RUNTIME_DIR`, and runs the real `gh`
+with `GH_TOKEN`. A command that fails, or a post with no post command, stops
+the call: it never falls back to the stored login. The shim keeps the uses
+apart against accidents, not against an agent determined to run a command
+itself ([hud/gh-token.mjs](../gh-token.mjs)).
+
 | key | what | default |
 | --- | --- | --- |
 | `every` | time between passes, from the start of one to the start of the next: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`). A pass longer than `every` is followed by a 30s rest. A pass never waits on running acts | `20m` |

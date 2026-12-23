@@ -194,8 +194,8 @@ const sendTo = (run, head, o = {}) => send(run, head, { root: rootOf.get(run) ??
 const threadsReply = (nodes = [], hasNextPage = false) => JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { pageInfo: { hasNextPage }, nodes } } } } });
 const fakeGh = ({ state = 'OPEN', isDraft = false, head = HEAD, autoMergeRequest = null, reviews = [], statusCheckRollup, threads = [], graphql, post = { html_url: 'https://example.test/r/1', state: 'APPROVED' } } = {}) => {
   const calls = [];
-  const fn = (args, input) => {
-    calls.push({ args, input });
+  const fn = (args, input, opts = {}) => {
+    calls.push({ args, input, use: opts.env?.HUD_GH_TOKEN_USE ?? null });
     if (args[0] === 'pr') return { status: 0, stdout: JSON.stringify({ state, isDraft, headRefOid: head, autoMergeRequest, reviews, statusCheckRollup }), stderr: '' };
     if (args[0] === 'api' && args[1] === 'graphql') return graphql ?? { status: 0, stdout: threadsReply(threads), stderr: '' };
     return post ? { status: 0, stdout: JSON.stringify(post), stderr: '' } : { status: 1, stdout: '', stderr: 'HTTP 422: line not in diff' };
@@ -203,6 +203,16 @@ const fakeGh = ({ state = 'OPEN', isDraft = false, head = HEAD, autoMergeRequest
   fn.calls = calls;
   return fn;
 };
+
+test('send: only the review POST asks for the posting token; every read, the checks included, does not', () => {
+  const gh = fakeGh();
+  const r = sendTo(staged({ findings: [finding()] }), HEAD, { runGh: gh, record: () => {} });
+  assert.equal(r.ok, true, JSON.stringify(r));
+  const posts = gh.calls.filter((c) => c.use === 'post');
+  assert.equal(posts.length, 1);
+  assert.match(posts[0].args.join(' '), /^api repos\/.+\/pulls\/\d+\/reviews --input -$/);
+  assert.ok(gh.calls.length > 1 && gh.calls.filter((c) => c !== posts[0]).every((c) => c.use === null), 'reads use the read token');
+});
 
 test('send: posts the staged payload at the named head and records it', () => {
   const run = staged({ findings: [finding()] });
