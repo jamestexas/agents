@@ -9,6 +9,10 @@
 //                                 still open at <head>; record it in state.json
 //   post.mjs <run> settles        print the Settles lines work/settlements.json
 //                                 generates, for work/post.md to carry verbatim
+//   post.mjs reply <owner/repo#N> <comment-id> < body
+//                                 an --engage reply to a review comment's
+//                                 thread, marked, with the posting token
+//   post.mjs mark < body          the body with the policy's bot_marker
 //
 // What the model still writes is the body, work/post.md: the summary's
 // TL;DR, verdict and next steps in the policy's shape, with any new activity
@@ -145,7 +149,7 @@
 //   bot_marker: "<!-- example-bot: bot=octo-cat v=1 -->"
 //                                # optional: the last line of every posted
 //                                # body (review, inline comments, follow-ups,
-//                                # and replies piped through `post.mjs mark`),
+//                                # and --engage replies through `post.mjs reply`),
 //                                # added once; unset, bodies are unchanged
 //   approve_gate_check: [Example gate]
 //                                # optional: names or globs; an APPROVE waits
@@ -896,12 +900,42 @@ function defaultRecord(run, url, state) {
   spawnSync('node', [path.join(here, 'state.mjs'), run, 'posted', `url=${url}`, `state=${state}`], { stdio: 'inherit' });
 }
 
+const policyFile = () => path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md');
+
+/**
+ * Replies to a review comment's thread, for --engage: the body gets the
+ * policy's bot_marker (as `mark` gives it), and the one POST is marked for
+ * the posting token (hud/gh-token.mjs), so a loop whose agents hold only a
+ * read token can still reply, through this and nothing else.
+ * @returns {{ok: true, url: string} | {ok: false, reason: string}}
+ */
+export function reply(ref, commentId, text, { runGh = gh, policy = parsePolicy(readText(policyFile())) } = {}) {
+  const m = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)#(\d+)$/.exec(String(ref ?? ''));
+  if (!m) return { ok: false, reason: `not owner/repo#N: ${JSON.stringify(ref)}` };
+  if (!/^\d+$/.test(String(commentId ?? ''))) return { ok: false, reason: `not a review comment id: ${JSON.stringify(commentId)}` };
+  if (!String(text ?? '').trim()) return { ok: false, reason: 'the reply is empty' };
+  const r = runGh(['api', '--method', 'POST', `repos/${m[1]}/${m[2]}/pulls/${m[3]}/comments/${commentId}/replies`, '--input', '-'], JSON.stringify({ body: outgoing(policy, { body: text }).body }), { env: { HUD_GH_TOKEN_USE: 'post' } });
+  const out = r.status === 0 ? readJSONText(r.stdout) : undefined;
+  if (!out?.html_url) return { ok: false, reason: `GitHub refused the reply: ${String(r.stderr ?? '').trim().split('\n').pop() || String(r.stdout ?? '').trim().slice(0, 200)}` };
+  return { ok: true, url: out.html_url };
+}
+
 function main(argv) {
+  if (argv[0] === 'reply') {
+    // An --engage reply: stdin is the body; prints the reply's URL.
+    const r = reply(argv[1], argv[2], fs.readFileSync(0, 'utf8'));
+    if (!r.ok) {
+      console.error(`post.mjs reply: ${r.reason}`);
+      return 1;
+    }
+    console.log(r.url);
+    return 0;
+  }
   if (argv[0] === 'mark') {
     // A body posted outside stage/send (an --engage reply through `gh api`):
     // stdin in, the same text with the policy's bot_marker out.
     const text = fs.readFileSync(0, 'utf8');
-    const policy = parsePolicy(readText(path.join(process.env.HUD_ROOT || path.join(os.homedir(), 'hud'), 'review-policy.md')));
+    const policy = parsePolicy(readText(policyFile()));
     const marked = outgoing(policy, { body: text }).body;
     process.stdout.write(marked === text ? text : `${marked}\n`);
     return 0;
@@ -909,7 +943,7 @@ function main(argv) {
   const background = argv.includes('--background');
   const [run, verb, head] = argv.filter((a) => a !== '--background');
   if (!run || !['stage', 'send', 'settles'].includes(verb)) {
-    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> [--background] | post.mjs <run> settles | post.mjs mark < body');
+    console.error('usage: post.mjs <run> stage | post.mjs <run> send <head> [--background] | post.mjs <run> settles | post.mjs mark < body | post.mjs reply <owner/repo#N> <comment-id> < body');
     return 2;
   }
   if (verb === 'settles') return printSettles(run);
