@@ -50,6 +50,8 @@ base gets no repo packs (the run's `repo-review-packs.skipped` says so). The fil
 repo, yours, and a later file replaces a pack of the same name whole, so a
 pack in `$HUD_ROOT/review-packs.yaml` overrides the repo's for you alone
 (a different remote name, a tool you lack, a probe too heavy for your disk).
+[docs/extending.md](docs/extending.md) lists every place a team's or
+reviewer's own configuration plugs in, with its load order and trust rule.
 
 **`--fast`, and the early signal.** `/review <pr> --fast` is a first look
 in about a quarter of an hour: evidence, questions and settle run, then the
