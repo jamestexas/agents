@@ -70,6 +70,7 @@ import { fileURLToPath } from 'node:url';
 import { isBotLogin } from './bots.mjs';
 import { refusals, settledIn, standingObjections } from './objections.mjs';
 import { parseVerdict, verdictLine } from './verdict.mjs';
+import { operatorLogin } from './viewer.mjs';
 
 export const HANDLED = 3;
 export const STATUSES = ['settled', 'partly settled', 'unanswered'];
@@ -114,7 +115,7 @@ export function lineDiff(before, after) {
 export function build(data, { viewer = null, generation = null } = {}) {
   const pr = data?.repository?.pullRequest;
   if (!pr) return { error: 'no pull request in the response' };
-  const me = viewer ?? data?.viewer?.login ?? null;
+  const me = viewer ?? operatorLogin() ?? data?.viewer?.login ?? null;
   if (!me) return { error: 'could not tell who the operator is' };
   const author = pr.author?.login ?? null;
   const reviews = pr.reviews?.nodes ?? [];

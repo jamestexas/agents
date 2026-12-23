@@ -31,6 +31,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { postedAtHead } from "./posted-at-head.mjs";
+import { operatorLogin } from "./viewer.mjs";
 
 export const STAGES = Object.freeze(["needs your OK", "approve when green", "running", "queued", "held on you", "posted today"]);
 const QUEUED = new Set(["queued", "requested", "new", "settling"]);
@@ -392,7 +393,7 @@ export function gather({ root, project, loop, runCmd = run, snapshot = null, sna
   const { lines: requests, bad: badRequests } = readJsonl(path.join(root, "loops", loop, "requests.jsonl"));
   if (badRequests) degraded.push({ source: "requests", why: `${badRequests} unreadable line${badRequests === 1 ? "" : "s"} in loops/${loop}/requests.jsonl` });
   const runs = readRuns(root);
-  let viewer = snap?.viewer ?? null;
+  let viewer = operatorLogin() ?? snap?.viewer ?? null;
   if (!viewer) {
     try {
       viewer = runCmd("gh", ["api", "user", "--jq", ".login"]).trim() || null;

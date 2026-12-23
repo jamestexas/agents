@@ -74,6 +74,14 @@ A loop is content, so it lives in the tree beside everything else:
 }
 ```
 
+`@me` in a query, and "mine" everywhere the discoverer decides it (review
+requests, my last review, replies since), is the login the GitHub token
+belongs to. When the token is an app's rather than yours, set `HUD_OPERATOR`
+to your login in the job's environment: every GraphQL `viewer` then reads as
+that login, and each `:@me` qualifier in a query is rewritten to it. The
+review scripts read the same variable, so put it in `act.env` too. A value
+that is not a GitHub login is refused, never ignored ([hud/operator.mjs](../operator.mjs)).
+
 | key | what | default |
 | --- | --- | --- |
 | `every` | time between passes, from the start of one to the start of the next: `45s`, `20m`, `2h` (durations also take `d`, as in `7d`). A pass longer than `every` is followed by a 30s rest. A pass never waits on running acts | `20m` |
