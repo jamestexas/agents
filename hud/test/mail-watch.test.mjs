@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { claimWatch, done, releaseWatch, send, sessionHook, startHook, WAKE_CAP, watchCommand, watchStep } from "../mail.mjs";
+import { hasText } from "./wait.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 const HUD_CLI = path.join(MACHINERY, "hud");
@@ -176,8 +177,10 @@ test("hud mail watch blocks until mail for its session lands, prints it and exit
   const exited = new Promise((res) => child.on("exit", (code) => res(code)));
 
   // The watch holds its claim before mail lands: a second one refuses at once.
+  // Wait for the pid in the claim, not for the file: a watch that finds the
+  // claim empty takes it over.
   const pidFile = path.join(b, ".generated", "mail", "watch", "orch.pid");
-  for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 100 && !hasText(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
   const second = spawnSync("bash", [HUD_CLI, "mail", "watch", "--session", "orch"], { encoding: "utf8", env });
   assert.equal(second.status, 0, second.stderr);
   assert.match(second.stdout, /already armed .*Leave it; do not start another/);

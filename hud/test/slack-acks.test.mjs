@@ -14,6 +14,7 @@ import { CLOSEOUT_CONFIG, SOURCES_FILE, ackStart, addSource, askOutcome, closeOu
 import { unreactArgv } from "../slack-react.mjs";
 import { act, discover } from "../loops/slack-watch.mjs";
 import { statusText, tick, validateDef } from "../loop.mjs";
+import { hasLine } from "./wait.mjs";
 
 const MSG = { kind: "slack", channel: "C0000000000", ts: "1765300000.000100" };
 const MSG2 = { kind: "slack", channel: "C0000000001", ts: "1765300100.000200" };
@@ -113,7 +114,7 @@ test("the loop runs act.on_dispatch for each act it starts, with the act's vars,
     { id: "o/r#3", generation: "g1", number: 3, skip: "a draft" },
   ];
   const p = await tick(root, "reviews", { discover: async () => found });
-  for (let i = 0; i < 100 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 100 && !hasLine(out); i++) await new Promise((r) => setTimeout(r, 20));
   await new Promise((r) => setTimeout(r, 100));
   const lines = fs.readFileSync(out, "utf8").trim().split("\n");
   assert.equal(lines.length, 1, "held and skipped items get no hook");

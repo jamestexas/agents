@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULTS_FILE, HANDLED, applyDefaults, listLoops, loadDef, loadDefaults, pending, pendingText, tick } from "../loop.mjs";
+import { hasLine } from "./wait.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HEAD = "a".repeat(40);
@@ -115,7 +116,7 @@ test("a second loop gets the same feed: its rendered result is held for you and 
   const p = await tick(root, "backlog");
   assert.equal(p.dispatch.length, 0, "a rendered result is never re-run");
   assert.equal(p.state.items["owner/repo#7"].status, "held");
-  for (let i = 0; i < 50 && !fs.existsSync(log); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 50 && !hasLine(log); i++) await new Promise((r) => setTimeout(r, 50));
   assert.match(fs.readFileSync(log, "utf8"), /^owner\/repo#7 rendered APPROVE at a{40}, not posted$/m);
 });
 
