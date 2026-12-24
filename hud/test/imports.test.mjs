@@ -13,6 +13,7 @@
 //   4. The server loads nothing that runs a job or a loop.
 //   5. No module imports another in a circle.
 //   6. Reading the tree loads the remote's config, and none of the rest of it.
+//   7. `hud job` loads what runs a job when a job is run, and not before.
 //
 // Read from the import lines themselves, so a new module is covered the day
 // it is written. Tests are exempt: they reach the moved names through the
@@ -29,7 +30,7 @@ const STARTS_THE_SERVER = ["container-entry.mjs"];
  * What runs a job or a loop, or asks the service manager to. The server only
  * reads: it reports on jobs and loops from their files and starts nothing.
  */
-const RUNNERS = ["jobs.mjs", "loop.mjs", "loop/cli.mjs", "loop/tick.mjs", "service/manager.mjs"];
+const RUNNERS = ["jobs.mjs", "jobs-run.mjs", "loop.mjs", "loop/cli.mjs", "loop/tick.mjs", "service/manager.mjs"];
 
 test("the import scan reads static, re-exporting and lazy imports, and skips prose", () => {
   const source = [
@@ -144,4 +145,17 @@ test("reading the tree loads the remote's config, and none of the rest of it", (
       "defined in config.mjs: they import it from there, and config.mjs imports none of them.",
   );
   assert.deepEqual(remote, ["remote/config.mjs"], "tree.mjs no longer loads remote/config.mjs; the scan is not reading it");
+});
+
+test("the job command loads what runs a job when a job is run, and not before", () => {
+  const atStart = reaches(graph({ lazy: false }), "jobs.mjs");
+  assert.ok(atStart.has("jobs-status.mjs") && atStart.has("service/manager.mjs"), "jobs.mjs no longer loads the status summary or the service manager; the scan is not reading it");
+  const early = ["jobs-run.mjs", "loop/tick.mjs"].filter((f) => atStart.has(f));
+  assert.deepEqual(
+    early,
+    [],
+    `jobs.mjs loads ${early.join(" and ")} at start. \`hud job status\`, list, start and stop read files and ask the service manager, ` +
+      "and need none of what runs a job. jobs.mjs loads jobs-run.mjs with import(), where a job is run: keep what only a run needs in jobs-run.mjs.",
+  );
+  assert.ok(reaches(graph(), "jobs.mjs").has("jobs-run.mjs"), "jobs.mjs no longer loads jobs-run.mjs at all, so `hud job run` has nothing to run a job with");
 });

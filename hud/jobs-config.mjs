@@ -1,8 +1,9 @@
 // hud job: what a job is, which jobs run on this machine, and the heartbeat
-// each one keeps. `hud job` runs them (jobs.mjs) and the status summary
-// reports on them (jobs-status.mjs). Both read this module and it imports
-// neither. The summary is served by a server that only reads, and while these
-// lived in jobs.mjs that server loaded the job runner to get three names.
+// each one keeps. `hud job` is the command over them (jobs.mjs), the runner
+// runs one (jobs-run.mjs) and the status summary reports on them
+// (jobs-status.mjs). All three read this module and it imports none of them.
+// The summary is served by a server that only reads, and while these lived
+// in jobs.mjs that server loaded the job runner to get three names.
 //
 // What a job is comes from two places, and only two:
 //

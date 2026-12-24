@@ -205,8 +205,10 @@ below is an add-on for one tool, and the core never depends on it.
   nothing imports a command: `test/imports.test.mjs` lets only what starts
   the server import `server.mjs`. The same test keeps the server from
   loading anything that runs a job or a loop, and any modules from
-  importing each other in a circle. Importing the server for one config
-  value is how a mail hook came to load all of it.
+  importing each other in a circle. It also keeps `hud job` from loading
+  what runs a job (`jobs-run.mjs`) until a job is run, so asking for
+  status loads no runner. Importing the server for one config value is how
+  a mail hook came to load all of it.
 - **Keep `hud/` self-contained.** It imports only Node builtins and its own
   modules. It is AGPL-3.0-only, unlike the rest of the repository; see
   [LICENSING.md](LICENSING.md) for what that means for a fork you share.

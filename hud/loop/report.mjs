@@ -778,9 +778,9 @@ function findAwaiting(trees, tree, def, rec, id) {
 /**
  * When a loop's job went off, as the ISO time its heartbeat says it stopped,
  * or null while it runs or nothing says. The heartbeat is the job runner's
- * (`hud job run`, hud/jobs.mjs: `.generated/jobs/<name>.json`, `state:
+ * (`hud job run`, hud/jobs-run.mjs: `.generated/jobs/<name>.json`, `state:
  * "stopped"` and `stopped` written when the runner ends, which `hud job stop`
- * causes as it disables the unit); read here by path, since jobs.mjs imports
+ * causes as it disables the unit); read here by path, since the runner imports
  * the loop. A pass recorded after the stop (one run by hand) means the holds
  * are newer than the stop, so they are not stale. A tree with no heartbeat
  * (a store synced without `.generated/`) cannot tell, and says nothing.
