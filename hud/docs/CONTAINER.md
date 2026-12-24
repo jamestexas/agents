@@ -25,6 +25,13 @@ docker run --rm -p 4870:4870 \
 The signing key is a local build credential generated per clone, not a release
 key — it is gitignored, and nothing verifies the published image against it.
 
+`melange.yaml` names each module it stages, so a module that a staged one
+imports has to be added there by hand. `test/package.test.mjs` checks that
+without melange, in the ordinary suite: it reads the two staging steps, fails
+when a staged module imports one that is not staged, and starts the server
+from a copy of exactly the staged files. `melange test` makes the same check
+on a built package, but nothing runs it for you.
+
 **This image is for distribution and for handing the HUD to a peer. It is not
 the recommended way to run your own HUD.** Running it as you remains that
 (`hud start`: launchd on macOS, the `serve` job under systemd elsewhere,
