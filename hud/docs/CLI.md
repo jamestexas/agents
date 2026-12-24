@@ -889,7 +889,11 @@ the session just to re-arm it.)
   nothing) that it is holding.
 - **One watch per session.** `.generated/mail/watch/<session>.pid` holds the
   claim. A second watch says one is already armed and exits 0; a claim whose
-  process is gone (a session that ended) is taken over.
+  process is gone (a session that ended) is taken over. Two watches started
+  at the same moment do not both arm: the claim appears with its pid already
+  in it, and a dead watch's claim is replaced by one watch at a time. That
+  takes a filesystem with hard links; on one without, the claim is created
+  and then written, and two started at the same moment can both arm.
 - **Never in a loop's act or a headless session.** There, with `HUD_MAIL=off`
   or an `sdk*` `CLAUDE_CODE_ENTRYPOINT`, it says it is off and returns at
   once, so nothing waits on it; see

@@ -500,26 +500,111 @@ const alive = (pid) => {
   }
 };
 
+// A claim is a file that names the process holding it: "<pid>\n". Two watches
+// for one session can start at the same moment, so a claim is made, and a dead
+// holder's claim is replaced, in steps that nothing can get between:
+//
+// - Made: the pid goes into a file of this process's own, and that file is
+//   hard-linked into place. link() refuses a name that is taken, and the name
+//   appears with the pid already in it. Creating the file and then writing it
+//   would leave it empty for a moment, and an empty claim reads as nobody's.
+// - Replaced: by rename, and only by the process that holds the right to, which
+//   is itself a claim, on the name plus ".takeover". Removing the dead claim
+//   and then making a new one would let a second watch remove the first one's
+//   new claim and make its own.
+
+/** What link() fails with on a filesystem that has no hard links. */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** Put `mine`, a file holding `text`, at `file`, unless something is there: whether it did. */
+function place(mine, file, text) {
+  try {
+    fs.linkSync(mine, file);
+    return true;
+  } catch (err) {
+    if (err.code === "EEXIST") return false;
+    if (!NO_HARD_LINKS.has(err.code)) throw err;
+  }
+  // No hard links here. Create the file and then write it, which is all this
+  // did before: the claim is empty for a moment, so on such a filesystem two
+  // watches that start at one moment can still both arm.
+  try {
+    fs.writeFileSync(file, text, { flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err.code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+/**
+ * The live process, other than `pid`, that the claim `file` names. null when
+ * it names none: its process is gone, it names `pid`, or it holds no pid.
+ * undefined when there is no such file.
+ */
+function holderOf(file, pid) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT") return undefined;
+    throw err;
+  }
+  const held = Number.parseInt(text, 10);
+  return Number.isInteger(held) && held > 0 && held !== pid && alive(held) ? held : null;
+}
+
+/**
+ * Claim `file` for `pid`: null when claimed, else the pid of a live process
+ * that holds it, or that is replacing a dead holder's claim.
+ */
+function claim(file, pid) {
+  const text = `${pid}\n`;
+  const mine = `${file}.${pid}.tmp`;
+  try {
+    // Made fresh, so that writing it cannot reach a claim an earlier process
+    // with this pid left linked to the same name.
+    fs.rmSync(mine, { force: true });
+    fs.writeFileSync(mine, text);
+    // Another go is needed only when the claim changed hands between two of
+    // these steps, so a few are plenty.
+    for (let i = 0; i < 5; i++) {
+      if (place(mine, file, text)) return null;
+      const holder = holderOf(file, pid);
+      if (holder) return holder;
+      if (holder === undefined) continue; // given up since the look: try again
+      // Nobody live holds it, so it is replaced, by one process at a time. A
+      // process that died holding the right left a claim like any other, and
+      // the same steps replace that.
+      const right = `${file}.takeover`;
+      const ahead = claim(right, pid);
+      if (ahead) return ahead;
+      try {
+        // Looked at again now that nothing else may replace it: another
+        // process may have, before this one had the right.
+        if (holderOf(file, pid) === null) {
+          fs.renameSync(mine, file);
+          return null;
+        }
+      } finally {
+        fs.rmSync(right, { force: true });
+      }
+    }
+    throw new Error(`could not claim ${file}`);
+  } finally {
+    fs.rmSync(mine, { force: true });
+  }
+}
+
 /**
  * Claim the one watch for a session: null when claimed, else the pid of a
- * live watch that already holds it. A pid file whose process is gone (a
- * session that ended) is taken over.
+ * live watch that already holds it, or that is taking over from a dead one.
+ * A pid file whose process is gone (a session that ended) is taken over.
  */
 export function claimWatch(root, session, pid = process.pid) {
   const file = watchPidFile(root, session);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  for (let i = 0; i < 2; i++) {
-    try {
-      fs.writeFileSync(file, `${pid}\n`, { flag: "wx" });
-      return null;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-    }
-    const held = Number.parseInt(fs.readFileSync(file, "utf8"), 10);
-    if (Number.isInteger(held) && held !== pid && alive(held)) return held;
-    fs.rmSync(file, { force: true });
-  }
-  throw new Error(`could not claim ${file}`);
+  return claim(file, pid);
 }
 
 /** Give up a claim, only if it is still this process's. */
