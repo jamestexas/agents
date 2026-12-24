@@ -10,8 +10,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { SAFE_ERROR, loadJobs, readHeartbeat } from "./jobs.mjs";
-import { OTHER, loadDef, localDay, machineId, readState } from "./loop.mjs";
+import { SAFE_ERROR, loadJobs, readHeartbeat } from "./jobs-config.mjs";
+import { OTHER, loadDef, localDay } from "./loop/config.mjs";
+import { machineId, readState } from "./loop/state.mjs";
 import { loadConfig, readStores } from "./tree.mjs";
 import { loadCards } from "./cards/registry.mjs";
 import { collectRows, listReviews } from "./cards/serve.mjs";

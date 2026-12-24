@@ -1,9 +1,12 @@
 // hud loop: what a loop keeps on disk beside its definition. state.json,
 // events.jsonl, requests.jsonl, the acts.jsonl ledger (and the budget's
 // projection read from it), the act log directory, and the done marks an act
-// leaves in the tree (the done test and done.awaiting).
+// leaves in the tree (the done test and done.awaiting). And machineId: the
+// machine and boot that a pid recorded in any of them is a pid on, which a
+// job's heartbeat records too.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 import { DAY_MS, STATE_SCHEMA, doneFor, fill, isObject, loopsDir } from "./config.mjs";
@@ -359,4 +362,18 @@ export function appendEvent(root, name, event) {
   const file = eventsFile(root, name);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.appendFileSync(file, JSON.stringify({ at: new Date().toISOString(), loop: name, ...event }) + "\n");
+}
+
+/**
+ * What a recorded pid is a pid on: this boot of this machine. A state restored
+ * onto a new machine, or read after a reboot, carries pids that name nothing
+ * there, or name some other process. The boot id tells them apart on Linux;
+ * elsewhere the host name is the best there is.
+ */
+export function machineId() {
+  try {
+    return `${os.hostname()}/${fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
+  } catch {
+    return os.hostname();
+  }
 }

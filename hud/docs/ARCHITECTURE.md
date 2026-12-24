@@ -196,10 +196,13 @@ below is an add-on for one tool, and the core never depends on it.
   the README, `--help` or [JOBS.md](JOBS.md).
 - **Share through a module, not through a tool.** `tree.mjs` says where the
   tree is, what its config holds, and what entries and stores are in it.
-  `claude-code.mjs` holds what the hooks know about Claude Code. Tools import
-  those, and only what starts the server imports `server.mjs`; a test fails
-  if anything else does. Importing the server for one config value is how a
-  mail hook came to load all of it.
+  `claude-code.mjs` holds what the hooks know about Claude Code,
+  `jobs-config.mjs` what a job is and the heartbeat it keeps, and `loop/` a
+  loop's definition and state. A command imports those, and nothing imports
+  a command but for the few that `test/imports.test.mjs` lists. The same
+  test keeps the server from loading anything that runs a job or a loop.
+  Importing the server for one config value is how a mail hook came to load
+  all of it.
 - **Keep `hud/` self-contained.** It imports only Node builtins and its own
   modules. It is AGPL-3.0-only, unlike the rest of the repository; see
   [LICENSING.md](LICENSING.md) for what that means for a fork you share.
