@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 
-import { BOARD_SCHEMA, validateBoard } from "./boards.mjs";
+import { BOARD_SCHEMA, validateBoard } from "./boards-format.mjs";
 
 /** The default runner source blocks use: a command's stdout, or a throw. */
 export function runCommand(cmd, args, { cwd } = {}) {

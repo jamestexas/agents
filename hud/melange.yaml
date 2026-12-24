@@ -75,24 +75,25 @@ pipeline:
       done
       # What the modules above import and no line above stages. Each is named
       # rather than globbed, so the package holds what it imports and no more:
-      #   cmdline.mjs        server.mjs and the `cmd` card kind split a config
-      #                      command with it
-      #   boards.mjs         tree.mjs reads a project's boards with it
-      #   boards-build.mjs   loaded only by `boards.mjs build`
-      #   jobs-status.mjs    the job summary server.mjs reports, and what it
-      #   jobs-config.mjs      reads: a job's definition and heartbeat, a
-      #   loop/config.mjs      loop's definition and state
+      #   cmdline.mjs            server.mjs and the `cmd` card kind split a
+      #                          config command with it
+      #   boards-format.mjs      tree.mjs reads a project's boards with it
+      #   jobs-status.mjs        the job summary server.mjs reports, and what
+      #   jobs-config.mjs          it reads: a job's definition and heartbeat,
+      #   loop/config.mjs          a loop's definition and state
       #   loop/state.mjs
-      #   project.mjs        the project inventory server.mjs reports, and the
-      #   pr-lookup.mjs        pull request lookup behind it
-      #   code-change.mjs    remote/cli.mjs exits on a change to its own code
+      #   project-inventory.mjs  the project inventory server.mjs reports, and
+      #   pr-lookup.mjs            the pull request lookup behind it
+      #   code-change.mjs        remote/cli.mjs exits on a change to its own code
+      # The commands over two of these, boards.mjs and project.mjs, are not
+      # staged: nothing in the package imports or runs them.
       # This list had fallen behind the imports, and only `melange test` could
       # notice. test/package.test.mjs reads these two steps with the rest of
       # the suite, and fails when a staged module imports one that is not
       # staged or when it cannot read a line here.
-      for f in cmdline.mjs boards.mjs boards-build.mjs \
+      for f in cmdline.mjs boards-format.mjs \
                jobs-status.mjs jobs-config.mjs loop/config.mjs loop/state.mjs \
-               project.mjs pr-lookup.mjs code-change.mjs; do
+               project-inventory.mjs pr-lookup.mjs code-change.mjs; do
         install -Dm644 "$f" "${{targets.destdir}}/usr/share/hud/$f"
       done
       # The container's main(); see the header of that file for why the image

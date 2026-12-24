@@ -65,7 +65,7 @@ import { remoteConfig, remoteStoreRows } from "./remote/config.mjs";
 // Re-exported for the `hud` script's config probe, which imports only this module.
 export { remoteConfig, remoteStoreRows };
 export { mailStatusRow } from "./remote/mail.mjs";
-import { projectInventory, projectSummaries } from "./project.mjs";
+import { projectInventory, projectSummaries } from "./project-inventory.mjs";
 import { jobDetail, summarize as jobSummary } from "./jobs-status.mjs";
 
 export { tokenizeCommand };
@@ -1083,7 +1083,7 @@ export function joinReviews(data, runs) {
 //
 //   /n/<repo-relative entry path>    trailing `.md` optional
 //   /s/<group>/<session-id>
-//   /p/<project>                     one project's inventory (project.mjs)
+//   /p/<project>                     one project's inventory (project-inventory.mjs)
 //   /j, /j/<job>                     every job, and one job (jobs-status.mjs)
 //
 // All serve the app shell and nothing else. Which entry, which session, or

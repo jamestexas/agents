@@ -3,7 +3,7 @@
 // board from its JSON every time its page is opened, so this card links to the
 // page and never to a copy written ahead of time.
 
-import { validateBoard } from "../../boards.mjs";
+import { validateBoard } from "../../boards-format.mjs";
 
 /** The columns a card of this shape shows when it declares none. */
 export const COLUMNS = Object.freeze(["project", "board", "updated"]);

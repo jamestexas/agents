@@ -19,7 +19,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards.mjs";
+import { boardContext, readProjectBoards, renderBoardMarkdown, validateBoard } from "./boards-format.mjs";
 import { SKIP_NAMES, expandHome } from "./cards/kinds/fs.mjs";
 import { legacySnapshotFile, readSnapshotFile, writeSnapshotFile } from "./cards/kinds/http.mjs";
 import { errText } from "./errtext.mjs";

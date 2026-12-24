@@ -21,7 +21,7 @@ import { inHours, loadDef } from "./loop/config.mjs";
 import { machineId, readState } from "./loop/state.mjs";
 import { run as runLoop } from "./loop/tick.mjs";
 import { DEFAULT_PORT, loadConfig, loadLocalLayers } from "./tree.mjs";
-import { writeBoard } from "./boards.mjs";
+import { writeBoard } from "./boards-format.mjs";
 import { defaultManager } from "./service/manager.mjs";
 import { STOP_GRACE, beat, jobsEnvOf, loadJobs, readHeartbeat } from "./jobs-config.mjs";
 import { statusText, summarize } from "./jobs-status.mjs";
