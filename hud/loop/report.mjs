@@ -7,7 +7,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
-import { readStores } from "../server.mjs";
+import { readStores } from "../tree.mjs";
 import { closeoutConfig, closeoutFor, normRef, openAck, permalinkOf, reactedAt, refsOfSource, sourcesFor } from "../review-sources.mjs";
 import { standingMisses } from "../closeout-missed.mjs";
 import {

@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { readStores } from "../server.mjs";
+import { readStores } from "../tree.mjs";
 import { codeWatcher } from "../code-change.mjs";
 import { isClosed, isFresh, readSnapshot } from "./snapshot.mjs";
 import { appendFallback } from "./fallbacks.mjs";

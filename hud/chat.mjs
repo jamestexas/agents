@@ -180,7 +180,7 @@ export function hookCommands({ root, machinery }) {
 // --------------------------------------------------------------------- cli
 
 async function hostAndRoot() {
-  const { defaultRoot, loadConfigDetail } = await import("./server.mjs");
+  const { defaultRoot, loadConfigDetail } = await import("./tree.mjs");
   const { remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);

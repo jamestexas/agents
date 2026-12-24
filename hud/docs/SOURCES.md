@@ -3,8 +3,9 @@
 The switchboard, key by key. A source present enables its panel; a source
 absent removes it, and there is no code change either way. This file is the
 reference `hud init` points at when it leaves something commented out, and it
-is written against the server's **consumers** — the lines in `server.mjs` that
-actually read each key — not against any particular person's config.
+is written against the server's **consumers** — the lines in `server.mjs` and
+`tree.mjs` that actually read each key — not against any particular person's
+config.
 
 Read [CLI.md](CLI.md) for the verbs and [STATUS-JSON.md](STATUS-JSON.md) for the
 machine-readable state contract. `[cards.*]` — the declared-source schema that
@@ -226,7 +227,7 @@ that had no home before this file had a generated one.
 
 Those two columns are not the same claim. `notes/` means nothing to the
 reader because the reader has **never heard of it** — the name appears
-nowhere in `server.mjs`, so an entry inside it and one beside it are
+nowhere in `tree.mjs`, so an entry inside it and one beside it are
 indistinguishable. `raw/` is the opposite: the reader knows it, matches it
 at any depth, and changes how its entries display. One is an accident and
 one is a decision, and a table that called both "inert" would hide that.
@@ -308,7 +309,7 @@ meta slot already shows a size instead of a date for exactly those entries.
 
 | Key | Type | Read by |
 | --- | --- | --- |
-| `path` | string, `~` expanded | `readStores()` in `server.mjs` |
+| `path` | string, `~` expanded | `readStores()` in `tree.mjs` |
 | `remote` | string, a host name under `[remote]` | `readStores()`, which reads that host's pulled cache; see [`[remote]`](#remote) |
 
 Name exactly one of the two. A store with both is refused with a warning.

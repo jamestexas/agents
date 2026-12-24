@@ -58,6 +58,9 @@ pipeline:
       # The section vocabulary server.mjs re-exports; it was missing from this
       # list, and the import test below is what noticed.
       install -Dm644 hud-contract.mjs "${{targets.destdir}}/usr/share/hud/hud-contract.mjs"
+      # The tree's reader: where it is, its config and its entries. server.mjs,
+      # container-entry.mjs and hud-index.mjs all import it.
+      install -Dm644 tree.mjs "${{targets.destdir}}/usr/share/hud/tree.mjs"
       # server.mjs imports the card registry, kinds and normalisers from
       # cards/; the module graph has to resolve under the installed layout or
       # the test below fails at import. Two levels deep by construction.

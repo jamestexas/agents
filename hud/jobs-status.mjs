@@ -12,9 +12,9 @@ import path from "node:path";
 
 import { SAFE_ERROR, loadJobs, readHeartbeat } from "./jobs.mjs";
 import { OTHER, loadDef, localDay, machineId, readState } from "./loop.mjs";
-import { listReviews, loadConfig, readStores } from "./server.mjs";
+import { loadConfig, readStores } from "./tree.mjs";
 import { loadCards } from "./cards/registry.mjs";
-import { collectRows } from "./cards/serve.mjs";
+import { collectRows, listReviews } from "./cards/serve.mjs";
 import { joinRows } from "./cards/join.mjs";
 import { prUrl } from "./cards/keys.mjs";
 import { forJoin } from "./cards/normalize/review-state.mjs";

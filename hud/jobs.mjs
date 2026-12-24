@@ -33,13 +33,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { checkHours, inHours, listLoops, localDay, machineId, parseDuration, run as runLoop } from "./loop.mjs";
-import { CONFIG_TOML, DEFAULT_PORT, expandHome, loadConfig, loadLocalLayers, parseToml } from "./server.mjs";
+import { CONFIG_TOML, DEFAULT_PORT, loadConfig, loadLocalLayers, parseToml } from "./tree.mjs";
 import { writeBoard } from "./boards.mjs";
 import { defaultManager } from "./service/manager.mjs";
 import { statusText, summarize } from "./jobs-status.mjs";
 import { codeWatcher } from "./code-change.mjs";
 import { withGhToken } from "./gh-token.mjs";
-import { readStores } from "./server.mjs";
+import { readStores } from "./tree.mjs";
 import { loadDef, readState } from "./loop.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url));

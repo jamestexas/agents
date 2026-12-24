@@ -20,7 +20,8 @@
 // The HUD's watch-only posture is unchanged — this file adds no route, no
 // method, and no capability. It only decides where the socket lives.
 
-import { configWarnLine, createServer, DEFAULT_PORT, defaultRoot, loadConfigDetail } from "./server.mjs";
+import { createServer } from "./server.mjs";
+import { configWarnLine, DEFAULT_PORT, defaultRoot, loadConfigDetail } from "./tree.mjs";
 
 const root = defaultRoot();
 const port = Number(process.env.HUD_PORT || DEFAULT_PORT);

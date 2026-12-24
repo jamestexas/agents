@@ -16,7 +16,7 @@
  * the fields written here, so adding a directory or a frontmatter value adds
  * graph structure with no schema edit.
  *
- * Frontmatter is not re-parsed: `buildTree` from server.mjs is the single
+ * Frontmatter is not re-parsed: `buildTree` from tree.mjs is the single
  * parse contract, so the graph and the HUD UI cannot disagree about what an
  * entry says.
  *
@@ -30,7 +30,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
-import { buildTree, defaultRoot, generatedDir, loadConfig } from "./server.mjs";
+import { buildTree, defaultRoot, generatedDir, loadConfig } from "./tree.mjs";
 
 /** Sentinel for "this entry sits directly in its group directory". */
 const NO_SUBGROUP = "_";

@@ -41,7 +41,7 @@ flowchart LR
 
 | piece | what it is | doc |
 | --- | --- | --- |
-| **content tree** | Markdown under `$HUD_ROOT`, in a git repo you own. Seven kinds of entry, declared in `hud-contract.mjs`. `hud new` writes them. `hud sync` commits them and sends them nowhere unless `[backup]` says to. | [CLI.md](CLI.md#writing-into-the-tree) |
+| **content tree** | Markdown under `$HUD_ROOT`, in a git repo you own. Seven kinds of entry, declared in `hud-contract.mjs`. `hud new` writes them. `hud sync` commits them and sends them nowhere unless `[backup]` says to. `tree.mjs` finds the tree and reads its config and entries for every piece below. | [CLI.md](CLI.md#writing-into-the-tree) |
 | **server and page** | `server.mjs` serves the tree and the panels. It has no write route, and a test keeps it that way. | [README](../README.md) |
 | **cards** | A panel is a declared source (`fs`, `http` or `cmd`) whose rows a normaliser whitelists, served at `/api/card/<name>`. | [CARDS.md](CARDS.md), [SOURCES.md](SOURCES.md) |
 | **loops** | Work on a cycle: a discover command prints items, lanes rank them, an act command runs per item, and a done mark in the tree says it worked. | [LOOPS.md](LOOPS.md) |
@@ -194,6 +194,11 @@ below is an add-on for one tool, and the core never depends on it.
   'hud/test/*.test.mjs'` (hermetic, so it never touches your tree) and
   `hud docgen --check`. A test fails if a verb or job kind is missing from
   the README, `--help` or [JOBS.md](JOBS.md).
+- **Read the tree through `tree.mjs`.** It says where the tree is, what its
+  config holds, and what entries and stores are in it. Every tool imports
+  it, and only what starts the server imports `server.mjs`. A test fails
+  otherwise: importing the server for one config value is how a mail hook
+  came to load all of it.
 - **Keep `hud/` self-contained.** It imports only Node builtins and its own
   modules. It is AGPL-3.0-only, unlike the rest of the repository; see
   [LICENSING.md](LICENSING.md) for what that means for a fork you share.

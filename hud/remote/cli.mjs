@@ -27,7 +27,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
-import { configWarnLine, defaultRoot, loadConfigDetail } from "../server.mjs";
+import { configWarnLine, defaultRoot, loadConfigDetail } from "../tree.mjs";
 import { archive, archiveDay, fetchArchive, listArchives } from "./archive.mjs";
 import { openBackend } from "./backend.mjs";
 import { remoteCacheBase, remoteCacheDir, remoteConfig } from "./config.mjs";

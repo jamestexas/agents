@@ -23,7 +23,7 @@
 import { execFile, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { defaultRoot, parseFrontmatter } from "./server.mjs";
+import { defaultRoot, parseFrontmatter } from "./tree.mjs";
 
 const PR_DIR = /^PR-(\d+)$/;
 const REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;

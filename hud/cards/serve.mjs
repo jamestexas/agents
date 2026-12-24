@@ -10,8 +10,9 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 
 import { errText } from "../errtext.mjs";
-import { DEFAULT_REFRESH_S, KINDS, SHAPES, getCard } from "./registry.mjs";
+import { DEFAULT_REFRESH_S, DEFAULT_REVIEWS_GLOB, KINDS, SHAPES, getCard } from "./registry.mjs";
 import { joinRows } from "./join.mjs";
+import { parseGlob as parseReviewsGlob } from "./kinds/fs.mjs";
 
 /** Rows one response may carry. The sort needs every item, so the walk is bounded separately. */
 export const MAX_ROWS = 200;
@@ -90,6 +91,24 @@ export async function collectRowsAsync(card, ctx = {}, opts = {}) {
   const now = ctx.now ?? Date.now();
   const read = await kindOf(card).module.read(card, { ...ctx, now });
   return { read, ...shapeRows(shapeOf(card), read, { ...ctx, now }, opts) };
+}
+
+/**
+ * Every review run under `root`, sorted for the panel: the reviews card's
+ * rows, read through the same `fs` kind and `review-state` normaliser the
+ * card route uses, so there is one reading of a state file.
+ *
+ * @param {string} root
+ * @param {{glob?: string, now?: number}} [opts]
+ * @returns {{items: object[], scanned: number, truncated: boolean}}
+ */
+export function listReviews(root, opts = {}) {
+  const glob = opts.glob ?? DEFAULT_REVIEWS_GLOB;
+  const parsed = parseReviewsGlob(glob);
+  if (parsed.error) throw new Error(`reviews glob: ${parsed.error}`);
+  const card = { name: "reviews", kind: "fs", root, glob, shape: "review-state" };
+  const { items, scanned, truncated } = collectRows(card, { now: opts.now ?? Date.now() });
+  return { items, scanned, truncated };
 }
 
 /**

@@ -26,7 +26,7 @@ import { fileURLToPath } from "node:url";
 import { collectRows } from "./cards/serve.mjs";
 import { loadCards } from "./cards/registry.mjs";
 import { ghLookup, repoOf } from "./hud-tidy.mjs";
-import { CONFIG_TOML, defaultRoot, loadConfig, parseFrontmatter, readSnapshot, writeSnapshot } from "./server.mjs";
+import { CONFIG_TOML, defaultRoot, loadConfig, parseFrontmatter, readSnapshot, writeSnapshot } from "./tree.mjs";
 
 export const PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const PR_DIR = /^PR-(\d+)$/;

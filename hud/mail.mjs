@@ -638,7 +638,7 @@ export function installHooks({ file, commands, dryRun = false, mark = HOOK_MARK 
 // --------------------------------------------------------------------- cli
 
 async function context() {
-  const { defaultRoot, loadConfigDetail } = await import("./server.mjs");
+  const { defaultRoot, loadConfigDetail } = await import("./tree.mjs");
   const { remoteCacheDir, remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);
@@ -840,7 +840,7 @@ async function main(argv) {
   const args = [...argv];
   if (args[0] === "--install-hooks") {
     const dryRun = args.includes("--dry-run");
-    const { defaultRoot } = await import("./server.mjs");
+    const { defaultRoot } = await import("./tree.mjs");
     const machinery = path.dirname(fileURLToPath(import.meta.url));
     const file = path.join(claudeDir(), "settings.json");
     const r = installHooks({ file, commands: hookCommands({ root: defaultRoot(), machinery }), dryRun });
