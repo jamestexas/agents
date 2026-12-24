@@ -21,8 +21,13 @@ import * as loop from "./normalize/loop.mjs";
 import * as pages from "./normalize/pages.mjs";
 import * as reviewState from "./normalize/review-state.mjs";
 import * as workBoard from "./normalize/work-board.mjs";
+import { DEFAULT_REFRESH_S, parseRefresh } from "./refresh.mjs";
 
 export { expandHome } from "./kinds/fs.mjs";
+
+// The refresh default and its parser are in refresh.mjs, which the `cmd` kind
+// reads too. They stay exported from here for what takes them from the registry.
+export { DEFAULT_REFRESH_S, parseRefresh };
 
 /** The panel order when `[layout].order` is absent: today's aside, top to bottom. */
 export const DEFAULT_LAYOUT_ORDER = Object.freeze([
@@ -99,21 +104,6 @@ export const SHAPES = Object.freeze({
   "work-board": workBoard,
   pages,
 });
-
-/** Seconds between a page's polls of a card that declares no `refresh`. */
-export const DEFAULT_REFRESH_S = 60;
-
-/**
- * A `refresh` value in seconds: a whole number of seconds or minutes, `"15s"`
- * or `"2m"`, at least one second. Anything else — a bare number, a fraction,
- * a word — is null, and the card is misconfigured rather than polled at a
- * cadence nobody wrote.
- */
-export function parseRefresh(v) {
-  const m = typeof v === "string" ? /^([1-9][0-9]*)([sm])$/.exec(v) : null;
-  if (!m) return null;
-  return Number(m[1]) * (m[2] === "m" ? 60 : 1);
-}
 
 const NAME_RE = /^[A-Za-z0-9_-]+$/;
 

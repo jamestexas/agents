@@ -11,6 +11,7 @@
 //   2. Nothing tree.mjs loads leads back to tree.mjs, or to the server.
 //   3. A command is imported by nothing, but for the few listed below.
 //   4. The server loads nothing that runs a job or a loop.
+//   5. No module imports another in a circle.
 //
 // Read from the import lines themselves, so a new module is covered the day
 // it is written. Tests are exempt: they reach the moved names through the
@@ -38,8 +39,6 @@ const IMPORTED_COMMANDS = {
   "boards.mjs": ["boards-build.mjs", "cards/normalize/boards.mjs", "hud-lint.mjs", "jobs.mjs", "tree.mjs"],
   // The project inventory and `hud project`; the page shows the inventory.
   "project.mjs": ["server.mjs"],
-  // Not yet its own module: how a PR folder's repository and state are found.
-  "hud-tidy.mjs": ["project.mjs"],
 };
 
 /**
@@ -75,21 +74,22 @@ const commands = () =>
 /**
  * The relative specifiers a module imports: `import … from`, `export … from`
  * and `import("…")` with a literal. A whole-line comment is skipped, so an
- * import named in prose is not an edge.
+ * import named in prose is not an edge. `lazy: false` leaves out `import("…")`,
+ * which runs when its line does and not when the module loads.
  */
-function specifiers(source) {
+function specifiers(source, { lazy = true } = {}) {
   const code = codeOf(source);
   const out = [];
   for (const m of code.matchAll(/^\s*(?:import|export)\s+(?:[\w$*{},\s]+?\s+from\s+)?["']([^"']+)["']/gm)) out.push(m[1]);
-  for (const m of code.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) out.push(m[1]);
+  if (lazy) for (const m of code.matchAll(/\bimport\(\s*["']([^"']+)["']\s*\)/g)) out.push(m[1]);
   return out.filter((s) => s.startsWith("."));
 }
 
 /** Every module under hud/, by path from hud/, with the modules it imports. */
-function graph() {
+function graph(opts) {
   const g = new Map();
   for (const abs of modules()) {
-    const imports = specifiers(fs.readFileSync(abs, "utf8")).map((s) => path.relative(HUD, path.resolve(path.dirname(abs), s)));
+    const imports = specifiers(fs.readFileSync(abs, "utf8"), opts).map((s) => path.relative(HUD, path.resolve(path.dirname(abs), s)));
     g.set(path.relative(HUD, abs), [...new Set(imports)]);
   }
   return g;
@@ -126,6 +126,7 @@ test("the import scan reads static, re-exporting and lazy imports, and skips pro
     "}",
   ].join("\n");
   assert.deepEqual(specifiers(source), ["./static.mjs", "../up/multi.mjs", "./reexport.mjs", "./side-effect.mjs", "./lazy.mjs"]);
+  assert.deepEqual(specifiers(source, { lazy: false }), ["./static.mjs", "../up/multi.mjs", "./reexport.mjs", "./side-effect.mjs"]);
 });
 
 test("only what starts the server imports server.mjs", () => {
@@ -188,5 +189,19 @@ test("the server loads nothing that runs a job or a loop", () => {
     [],
     `server.mjs loads ${runs.join(" and ")} through its imports. The server reports on jobs and loops from their files and starts nothing: ` +
       "what a job is and its heartbeat are in jobs-config.mjs, a loop's definition in loop/config.mjs and its state in loop/state.mjs. Import those.",
+  );
+});
+
+test("no module imports another in a circle", () => {
+  // At load only: boards.mjs calls import("./boards-build.mjs") when a board
+  // is built, and by then both modules have long finished loading.
+  const g = graph({ lazy: false });
+  assert.ok(g.size > 50, `the scan found ${g.size} modules`);
+  const circles = [...g.keys()].filter((file) => reaches(g, file).has(file)).sort();
+  assert.deepEqual(
+    circles,
+    [],
+    `${circles.join(", ")}: each of these loads itself through its imports. One of them takes a name from another that ` +
+      "imports it back. Move that name into a module that imports neither, as cards/refresh.mjs and jobs-config.mjs were.",
   );
 });

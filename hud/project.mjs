@@ -25,7 +25,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectRows } from "./cards/serve.mjs";
 import { loadCards } from "./cards/registry.mjs";
-import { ghLookup, repoOf } from "./hud-tidy.mjs";
+import { ghLookup, repoOf } from "./pr-lookup.mjs";
 import { CONFIG_TOML, defaultRoot, loadConfig, parseFrontmatter, readSnapshot, writeSnapshot } from "./tree.mjs";
 
 export const PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -188,9 +188,10 @@ function prFolders(root, project, states) {
 
 /**
  * Ask GitHub about one project's PR folders and keep the answer, merged into
- * what other projects' checks recorded. The repository comes from tidy's own
- * rule; a folder with none is recorded as such rather than guessed at.
- * `lookup` is tidy's batched GraphQL query, injectable for tests.
+ * what other projects' checks recorded. The repository comes from the rule
+ * tidy uses (pr-lookup.mjs); a folder with none is recorded as such rather
+ * than guessed at. `lookup` is the batched GraphQL query tidy uses,
+ * injectable for tests.
  */
 export async function checkPrs(root, project, { lookup = ghLookup, now = Date.now() } = {}) {
   const wanted = [];
