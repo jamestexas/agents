@@ -194,11 +194,12 @@ below is an add-on for one tool, and the core never depends on it.
   'hud/test/*.test.mjs'` (hermetic, so it never touches your tree) and
   `hud docgen --check`. A test fails if a verb or job kind is missing from
   the README, `--help` or [JOBS.md](JOBS.md).
-- **Read the tree through `tree.mjs`.** It says where the tree is, what its
-  config holds, and what entries and stores are in it. Every tool imports
-  it, and only what starts the server imports `server.mjs`. A test fails
-  otherwise: importing the server for one config value is how a mail hook
-  came to load all of it.
+- **Share through a module, not through a tool.** `tree.mjs` says where the
+  tree is, what its config holds, and what entries and stores are in it.
+  `claude-code.mjs` holds what the hooks know about Claude Code. Tools import
+  those, and only what starts the server imports `server.mjs`; a test fails
+  if anything else does. Importing the server for one config value is how a
+  mail hook came to load all of it.
 - **Keep `hud/` self-contained.** It imports only Node builtins and its own
   modules. It is AGPL-3.0-only, unlike the rest of the repository; see
   [LICENSING.md](LICENSING.md) for what that means for a fork you share.

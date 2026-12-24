@@ -47,11 +47,16 @@
 // `to_session` field, and the sender's own session name is `from_session`.
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { SESSION, claudeDir, hooksOff, installHooks as installMarked, sessionName } from "./claude-code.mjs";
 import { hostPrefix } from "./remote/sync.mjs";
+
+// Where Claude Code keeps its files, what a session is called and when a hook
+// does nothing are in claude-code.mjs, which `hud chat` reads too. The names
+// stay exported from here for the tests that take them from mail.
+export { claudeDir, hooksOff, sessionName };
 
 const MAIL = "mail";
 
@@ -63,8 +68,6 @@ function checkHost(h) {
     throw new Error(`not a usable host name: ${JSON.stringify(h)}`);
   }
 }
-
-const SESSION = /^[A-Za-z0-9_-]+$/;
 
 /** A Claude Code session name as mail addresses it: newproj's rule. */
 export function checkSession(name) {
@@ -290,37 +293,6 @@ export function hookText(opts) {
 
 
 // ------------------------------------------------------- session delivery
-
-/** Where Claude Code keeps its per-process session files. */
-export function claudeDir(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
-}
-
-/**
- * The name of the Claude Code session with this id, from
- * <claude dir>/sessions/<pid>.json; null when there is none or it is not a
- * name mail can address.
- */
-export function sessionName(sessionId, { dir = claudeDir() } = {}) {
-  if (!sessionId) return null;
-  const sdir = path.join(dir, "sessions");
-  let files = [];
-  try {
-    files = fs.readdirSync(sdir).filter((f) => f.endsWith(".json"));
-  } catch {
-    return null;
-  }
-  for (const f of files) {
-    let d;
-    try {
-      d = JSON.parse(fs.readFileSync(path.join(sdir, f), "utf8"));
-    } catch {
-      continue;
-    }
-    if (d?.sessionId === sessionId && typeof d.name === "string" && SESSION.test(d.name)) return d.name;
-  }
-  return null;
-}
 
 // The keys a session has already been shown, so the Stop hook blocks once per
 // message and a notice is not repeated on every prompt. Local only: .generated
@@ -582,57 +554,8 @@ export function hookCommands({ root, machinery }) {
  * installed and is left as it is; every other hook is untouched.
  * @returns {{file: string, added: string[], present: string[], text: string}}
  */
-export function installHooks({ file, commands, dryRun = false, mark = HOOK_MARK }) {
-  let settings = {};
-  let raw = null;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err;
-  }
-  if (raw != null && raw.trim()) {
-    try {
-      settings = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(`${file} is not valid JSON, so it was left alone: ${err.message}`);
-    }
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error(`${file} is not a JSON object, so it was left alone`);
-  }
-  const hooks = settings.hooks && typeof settings.hooks === "object" ? settings.hooks : (settings.hooks = {});
-  const added = [];
-  const present = [];
-  for (const [event, spec] of Object.entries(commands)) {
-    const { command, matcher = null } = typeof spec === "string" ? { command: spec } : spec;
-    const list = Array.isArray(hooks[event]) ? hooks[event] : (hooks[event] = []);
-    const has = list.some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => typeof h?.command === "string" && h.command.includes(mark)));
-    if (has) {
-      present.push(event);
-      continue;
-    }
-    list.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
-    added.push(event);
-  }
-  const text = `${JSON.stringify(settings, null, 2)}\n`;
-  if (added.length && !dryRun) {
-    // Write through a symlink, keep the mode, and never leave a half file.
-    let target = file;
-    try {
-      target = fs.realpathSync(file);
-    } catch {
-      // a new file
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    let mode = 0o600;
-    try {
-      mode = fs.statSync(target).mode & 0o777;
-    } catch {
-      // a new file
-    }
-    const tmpFile = `${target}.hud-${process.pid}.tmp`;
-    fs.writeFileSync(tmpFile, text, { mode });
-    fs.renameSync(tmpFile, target);
-  }
-  return { file, added, present, text };
+export function installHooks({ mark = HOOK_MARK, ...rest }) {
+  return installMarked({ ...rest, mark });
 }
 
 // --------------------------------------------------------------------- cli
@@ -685,18 +608,6 @@ function hookSession(flagSession) {
     return null;
   }
   return sessionName(input?.session_id);
-}
-
-/**
- * Whether the mail hooks stay silent in this process: HUD_MAIL=off (the
- * loop sets it on everything it starts), or a headless Claude Code session
- * (`claude -p` and the SDK report an sdk-* entrypoint; interactive ones say
- * cli, or name their app). A headless session told to arm a watch would
- * wait on it forever, never finishing its work.
- */
-export function hooksOff(env = process.env) {
-  if (String(env.HUD_MAIL ?? "").toLowerCase() === "off") return true;
-  return /^sdk/i.test(String(env.CLAUDE_CODE_ENTRYPOINT ?? ""));
 }
 
 async function hookMain(args) {
