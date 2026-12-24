@@ -18,9 +18,26 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { DEFAULT_KEEP_DAYS } from "./archive.mjs";
-import { AUTH_MODES } from "./auth.mjs";
-import { hostPrefix } from "./sync.mjs";
+// What a [remote] table may say. The modules that act on it (auth.mjs,
+// archive.mjs, sync.mjs) take these from here, so reading the config loads
+// none of them.
+
+/** The token sources `auth` may name; auth.mjs says what each one is. */
+export const AUTH_MODES = ["auto", "adc", "metadata", "gcloud"];
+
+/** How many days of archives are kept when `archive_days` is not set. */
+export const DEFAULT_KEEP_DAYS = 14;
+
+/**
+ * A machine's prefix on the remote, `hosts/<host>/`. Throws on a name that
+ * is not one path segment: a push lists and deletes under this prefix.
+ */
+export function hostPrefix(host) {
+  if (typeof host !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host) || host.includes("..")) {
+    throw new Error(`host must be one path segment of letters, digits, '.', '_' or '-': ${JSON.stringify(host)}`);
+  }
+  return `hosts/${host}/`;
+}
 
 const isTable = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 

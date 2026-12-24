@@ -21,8 +21,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { execFile } from "node:child_process";
 
+import { AUTH_MODES } from "./config.mjs";
+
+// The modes are listed in config.mjs, which checks [remote] auth by them.
+// They stay exported from here.
+export { AUTH_MODES };
+
 const MARGIN_MS = 60_000;
-export const AUTH_MODES = ["auto", "adc", "metadata", "gcloud"];
 const GCLOUD_TTL_S = 300;
 
 function defaultExec(cmd, args) {

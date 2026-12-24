@@ -197,7 +197,8 @@ below is an add-on for one tool, and the core never depends on it.
 - **Share through a module, not through a tool.** `tree.mjs` says where the
   tree is, what its config holds, and what entries and stores are in it.
   `claude-code.mjs` holds what the hooks know about Claude Code,
-  `jobs-config.mjs` what a job is and the heartbeat it keeps, and `loop/` a
+  `jobs-config.mjs` what a job is and the heartbeat it keeps,
+  `remote/config.mjs` what a `[remote]` table may say, and `loop/` a
   loop's definition and state. A command with something to share keeps it
   in a module beside it: `boards-format.mjs` for `hud board`,
   `project-inventory.mjs` for `hud project`. A command imports those, and

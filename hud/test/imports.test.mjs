@@ -12,6 +12,7 @@
 //   3. No other command is imported by anything.
 //   4. The server loads nothing that runs a job or a loop.
 //   5. No module imports another in a circle.
+//   6. Reading the tree loads the remote's config, and none of the rest of it.
 //
 // Read from the import lines themselves, so a new module is covered the day
 // it is written. Tests are exempt: they reach the moved names through the
@@ -128,4 +129,19 @@ test("no module imports another in a circle", () => {
     `${circles.join(", ")}: each of these loads itself through its imports. One of them takes a name from another that ` +
       "imports it back. Move that name into a module that imports neither, as cards/refresh.mjs and jobs-config.mjs were.",
   );
+});
+
+test("reading the tree loads the remote's config, and none of the rest of it", () => {
+  const g = graph();
+  assert.ok(g.has("remote/config.mjs") && g.has("remote/sync.mjs"), "the scan did not find the remote modules");
+  const remote = [...reaches(g, "tree.mjs")].filter((f) => f.startsWith("remote/")).sort();
+  const extra = remote.filter((f) => f !== "remote/config.mjs");
+  assert.deepEqual(
+    extra,
+    [],
+    `tree.mjs loads ${extra.join(", ")} through its imports. It is below every tool, and of the remote it needs only what [remote] and ` +
+      "[read.<name>] say, which remote/config.mjs reads. What config.mjs and the modules that push, pull and sign in both need is " +
+      "defined in config.mjs: they import it from there, and config.mjs imports none of them.",
+  );
+  assert.deepEqual(remote, ["remote/config.mjs"], "tree.mjs no longer loads remote/config.mjs; the scan is not reading it");
 });

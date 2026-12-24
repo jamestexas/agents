@@ -51,7 +51,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { SESSION, claudeDir, hooksOff, installHooks as installMarked, sessionName } from "./claude-code.mjs";
-import { hostPrefix } from "./remote/sync.mjs";
+import { hostPrefix } from "./remote/config.mjs";
 
 // Where Claude Code keeps its files, what a session is called and when a hook
 // does nothing are in claude-code.mjs, which `hud chat` reads too. The names
