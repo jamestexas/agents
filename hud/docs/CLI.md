@@ -500,7 +500,8 @@ A sync is thousands of requests, so it is built to survive one failing:
 - **One push per host and one pull per store at a time.** A `hud sync` while
   `hud remote run` is pushing waits for it (up to two minutes), then fails
   naming the pid that holds the lock. A lock left by a process that has died
-  is taken over.
+  is taken over, by one process at a time: two that find it at the same moment
+  do not both get in.
 
 Two refusals:
 
