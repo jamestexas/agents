@@ -33,7 +33,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-import { DEFAULT_PORT, defaultRoot, loadConfig, localDay } from "./server.mjs";
+import { DEFAULT_PORT, defaultRoot, loadConfig, localDay } from "./tree.mjs";
 import {
   BOOKKEEPING,
   KINDS,

@@ -154,7 +154,7 @@ jq -r '[.sections[].entries[] | select(.listed != true) | .path // empty | selec
 #
 # Root-level files (HUD.md, index.md, log.md), `_hud/` and anything under a
 # `raw/` directory are excluded because the server does not serve them as
-# parsed entries — see SKIP_NAMES and the raw/ listing rule in server.mjs.
+# parsed entries — see SKIP_NAMES and the raw/ listing rule in tree.mjs.
 EXPECTED=""
 EXPECTED_SRC=""
 if git -C "$HUD_DIR" rev-parse --git-dir >/dev/null 2>&1; then

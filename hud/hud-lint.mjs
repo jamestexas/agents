@@ -14,8 +14,8 @@
 //             note? A PR is the strongest key (it already has a folder, prs/);
 //             a ticket named by several notes in one project is the next.
 import path from "node:path";
-import { buildTree, defaultRoot } from "./server.mjs";
-import { checkBoards } from "./boards.mjs";
+import { buildTree, defaultRoot } from "./tree.mjs";
+import { checkBoards } from "./boards-format.mjs";
 
 const TICKET = /^[a-z]+-\d+$/i;
 // Words that say what an entry is or where it is in its life. Each has a home

@@ -12,9 +12,7 @@ import { execFile } from "node:child_process";
 
 import { tokenizeCommand } from "../../cmdline.mjs";
 import { errText } from "../../errtext.mjs";
-// A cycle (the registry imports this module), safe because the constant is
-// read inside read(), long after both modules have evaluated.
-import { DEFAULT_REFRESH_S } from "../registry.mjs";
+import { DEFAULT_REFRESH_S } from "../refresh.mjs";
 import { readSnapshotFile, snapshotFile, writeSnapshotFile } from "./http.mjs";
 
 /** Every run is bounded in time and output. */

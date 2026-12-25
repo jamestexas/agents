@@ -24,7 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { claudeDir, hooksOff, installHooks, sessionName } from "./mail.mjs";
+import { claudeDir, hooksOff, installHooks, sessionName } from "./claude-code.mjs";
 
 const MARKER = '"isCompactSummary":true';
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -180,7 +180,7 @@ export function hookCommands({ root, machinery }) {
 // --------------------------------------------------------------------- cli
 
 async function hostAndRoot() {
-  const { defaultRoot, loadConfigDetail } = await import("./server.mjs");
+  const { defaultRoot, loadConfigDetail } = await import("./tree.mjs");
   const { remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);

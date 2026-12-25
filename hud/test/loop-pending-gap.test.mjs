@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { DEFAULTS_FILE, HANDLED, audit, auditText, keepSettled, nextWait, pending, pendingText, plan, readState, tick, tickNotes, validateDef } from "../loop.mjs";
+import { hasLine } from "./wait.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LOOP_CLI = path.join(HERE, "..", "loop.mjs");
@@ -77,7 +78,7 @@ test("an act that settles with a rendered APPROVE at the head is held at once, a
   assert.deepEqual(doc.items.map((r) => [r.id, r.kind, r.verdict, r.head]), [["owner/repo#1", "awaiting", "APPROVE", HEAD]]);
   const events = fs.readFileSync(path.join(root, "loops/reviews/events.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l).event);
   assert.deepEqual(events.slice(-2), ["done", "hold"], "the act is done, and its result is announced as a hold");
-  for (let i = 0; i < 50 && !fs.existsSync(log); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 50 && !hasLine(log); i++) await new Promise((r) => setTimeout(r, 50));
   assert.match(fs.readFileSync(log, "utf8"), /^owner\/repo#1 rendered APPROVE at a{40}, not posted$/m, "the shared notify hears it at settle");
   // The next pass agrees, and does not announce the same hold twice.
   const again = await tick(root, "reviews");

@@ -8,12 +8,15 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
 
 import { claimWatch, done, releaseWatch, send, sessionHook, startHook, WAKE_CAP, watchCommand, watchStep } from "../mail.mjs";
+import { hasText } from "./wait.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 const HUD_CLI = path.join(MACHINERY, "hud");
@@ -140,6 +143,252 @@ test("one watch per session: a live holder refuses a second, a dead one is taken
   releaseWatch(b.root, "orch", process.pid);
 });
 
+// ------------------------------------------ one watch, when several start at once
+//
+// Two watches for one session can start at the same moment, and then what one
+// does to the claim lands between two steps of the other. So these run the
+// claim with another watch cutting in, at every place one can.
+
+/**
+ * Other processes, for the length of a test. A made-up pid is a live process
+ * while it is in `alive`. `stepping(before, fn)` runs `fn` and calls
+ * `before(n)` ahead of its nth file operation, where another process can do
+ * anything, or this one can die by throwing. A write that creates a file is
+ * two operations, as it is for the kernel: the file is there, empty, and then
+ * it has its text.
+ */
+function standIns(t) {
+  const alive = new Set();
+  const kill = process.kill;
+  process.kill = (pid, signal) => (signal === 0 && alive.has(pid) ? true : kill.call(process, pid, signal));
+  const real = {};
+  const under = []; // one entry per claim under way, the innermost last; null while its `before` runs
+  const step = () => {
+    const before = under.at(-1);
+    if (!before) return;
+    under.push(null);
+    try {
+      before();
+    } finally {
+      under.pop();
+    }
+  };
+  for (const name of Object.keys(fs)) {
+    if (!name.endsWith("Sync") || typeof fs[name] !== "function") continue;
+    real[name] = fs[name];
+    fs[name] = (...args) => {
+      step();
+      return real[name](...args);
+    };
+  }
+  fs.writeFileSync = (file, data, options) => {
+    step();
+    const fd = real.openSync(file, options?.flag ?? "w");
+    try {
+      step();
+      real.writeSync(fd, data);
+    } finally {
+      real.closeSync(fd);
+    }
+  };
+  t.after(() => {
+    Object.assign(fs, real);
+    process.kill = kill;
+  });
+  const stepping = (before, fn) => {
+    let n = 0;
+    under.push(() => before(n++));
+    try {
+      return fn();
+    } finally {
+      under.pop();
+    }
+  };
+  return { alive, stepping };
+}
+
+test("watches that claim at one moment: one holds the claim, wherever each cut in on the one before", (t) => {
+  const root = tmp(t, "race");
+  const dir = path.join(root, ".generated", "mail", "watch");
+  const file = path.join(dir, "orch.pid");
+  const { alive, stepping } = standIns(t);
+  // No real process has a pid this high, so only `alive` says which of these run.
+  const [GONE, DYING, ...WATCHES] = [5_000_000, 5_000_001, 5_000_002, 5_000_003, 5_000_004];
+  const claim = (pid) => claimWatch(root, "orch", pid);
+  class Died extends Error {}
+
+  /** A watch claims, and dies before its `at`th file operation: false if its claim has no such operation. */
+  const dies = (at) => {
+    let died = false;
+    alive.add(DYING);
+    try {
+      stepping((n) => {
+        if (n < at) return;
+        died = true;
+        alive.delete(DYING);
+        throw new Died();
+      }, () => claim(DYING));
+    } catch (err) {
+      if (!(err instanceof Died)) throw err;
+    }
+    return died;
+  };
+  const leave = (text) => {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, text);
+  };
+
+  let runs = 0;
+  /**
+   * `watches` claim from what `start` leaves: the second cuts in ahead of one
+   * file operation of the first, the third ahead of one of the second's, and
+   * so on, for every choice of those operations. A watch that gets no chance
+   * to cut in claims straight after the one before it.
+   */
+  const everyCutIn = (label, start, watches, { clean }) => {
+    const at = watches.slice(1).map(() => 0);
+    for (;;) {
+      fs.rmSync(dir, { recursive: true, force: true });
+      alive.clear();
+      for (const pid of watches) alive.add(pid);
+      start();
+      const cutIn = at.map(() => false);
+      const told = new Map();
+      const go = (i) => {
+        const answer = stepping((n) => {
+          if (i < at.length && n === at[i]) {
+            cutIn[i] = true;
+            go(i + 1);
+          }
+        }, () => claim(watches[i]));
+        told.set(watches[i], answer);
+        if (i < at.length && !cutIn[i]) go(i + 1);
+      };
+      go(0);
+      runs++;
+
+      const where = `${label}, ${watches.length} watches, cutting in ahead of operations ${at.join(" and ")}`;
+      const holders = watches.filter((pid) => told.get(pid) === null);
+      assert.equal(holders.length, 1, `${where}: ${holders.length} hold the claim`);
+      for (const pid of watches) {
+        if (pid !== holders[0]) assert.ok(told.get(pid) !== pid && watches.includes(told.get(pid)), `${where}: ${pid} was told ${told.get(pid)} holds it`);
+      }
+      assert.equal(fs.readFileSync(file, "utf8"), `${holders[0]}\n`, `${where}: the claim names its holder`);
+      releaseWatch(root, "orch", holders[0]);
+      const theirs = (f) => watches.some((pid) => f.includes(`.${pid}.`) || fs.readFileSync(path.join(dir, f), "utf8") === `${pid}\n`);
+      assert.deepEqual(fs.readdirSync(dir).filter((f) => clean || theirs(f)), [], `${where}: left behind after the holder gave it up`);
+
+      let i = at.length - 1;
+      while (i >= 0 && !cutIn[i]) at[i--] = 0;
+      if (i < 0) return;
+      at[i]++;
+    }
+  };
+
+  const plain = [
+    ["no claim", () => {}],
+    ["a dead watch's claim", () => assert.equal(claim(GONE), null)],
+    ["a claim with nothing in it", () => leave("")],
+    ["a claim that names no process", () => leave("0\n")],
+  ];
+  for (const [label, start] of plain) everyCutIn(label, start, WATCHES.slice(0, 2), { clean: true });
+  for (const [label, start] of plain.slice(0, 2)) everyCutIn(label, start, WATCHES, { clean: true });
+  // A watch that died part-way leaves its files as they were at that moment,
+  // and its own right to replace a claim if it held that. Whatever it leaves,
+  // the next watches claim as above; only what the dead one left may remain.
+  for (const [label, start] of plain.slice(0, 2)) {
+    for (let at = 0; ; at++) {
+      const started = () => {
+        start();
+        return dies(at);
+      };
+      fs.rmSync(dir, { recursive: true, force: true });
+      alive.clear();
+      if (!started()) break;
+      everyCutIn(`${label}, then a watch that died ahead of its operation ${at}`, started, WATCHES.slice(0, 2), { clean: false });
+    }
+  }
+  assert.ok(runs > 500, `${runs} orders were tried, which is too few to mean anything`);
+
+  // A holder that gives the claim up while another watch is claiming it: the
+  // other is told of the holder or holds the claim itself, and does not fail.
+  const [holder, other] = WATCHES;
+  for (let at = 0; ; at++) {
+    fs.rmSync(dir, { recursive: true, force: true });
+    alive.clear();
+    alive.add(holder).add(other);
+    assert.equal(claim(holder), null);
+    let gaveUp = false;
+    const answer = stepping((n) => {
+      if (n !== at) return;
+      gaveUp = true;
+      releaseWatch(root, "orch", holder);
+    }, () => claim(other));
+    if (!gaveUp) break;
+    const where = `the holder gave it up ahead of the other's operation ${at}`;
+    assert.ok(answer === null || answer === holder, `${where}: the other was told ${answer}`);
+    assert.deepEqual(fs.readdirSync(dir), answer === null ? ["orch.pid"] : [], where);
+    if (answer === null) assert.equal(fs.readFileSync(file, "utf8"), `${other}\n`, where);
+  }
+});
+
+test("a claim is never there without its pid: a reader in another thread sees it whole or not at all", async (t) => {
+  const root = tmp(t, "reader");
+  const file = path.join(root, ".generated", "mail", "watch", "orch.pid");
+  const STOP = 0, WHOLE = 1, OTHER = 2;
+  const seen = new Int32Array(new SharedArrayBuffer(12));
+  const reader = new Worker(
+    `const { workerData, parentPort } = require("node:worker_threads");
+     const fs = require("node:fs");
+     const { file, seen, whole } = workerData;
+     parentPort.postMessage("reading");
+     while (Atomics.load(seen, ${STOP}) === 0) {
+       let text;
+       try { text = fs.readFileSync(file, "utf8"); } catch { continue; }
+       Atomics.add(seen, text === whole ? ${WHOLE} : ${OTHER}, 1);
+     }`,
+    { eval: true, workerData: { file, seen, whole: `${process.pid}\n` } },
+  );
+  t.after(() => reader.terminate());
+  await once(reader, "message");
+  // At least 2000 claims, and more until the reader has caught 500 of them, so
+  // that a reader which got little time cannot pass this by seeing nothing.
+  const giveUp = Date.now() + 30_000;
+  for (let claims = 0; (claims < 2000 || Atomics.load(seen, WHOLE) < 500) && Date.now() < giveUp; claims++) {
+    assert.equal(claimWatch(root, "orch"), null);
+    releaseWatch(root, "orch");
+  }
+  Atomics.store(seen, STOP, 1);
+  await once(reader, "exit");
+  assert.equal(seen[OTHER], 0, `the reader found the claim without its pid ${seen[OTHER]} times`);
+  assert.ok(seen[WHOLE] >= 500, `the reader saw the claim only ${seen[WHOLE]} times`);
+});
+
+test("on a filesystem with no hard links a claim is still made, and a live holder still refuses a second", (t) => {
+  const link = t.mock.method(fs, "linkSync");
+  const refuse = (code) => link.mock.mockImplementation(() => {
+    throw Object.assign(new Error(`${code}: link`), { code });
+  });
+  for (const code of ["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]) {
+    const root = tmp(t, "nolinks");
+    const dir = path.join(root, ".generated", "mail", "watch");
+    refuse(code);
+    assert.equal(claimWatch(root, "orch", process.pid), null, code);
+    assert.equal(fs.readFileSync(path.join(dir, "orch.pid"), "utf8"), `${process.pid}\n`, code);
+    assert.equal(claimWatch(root, "orch", process.pid + 1_000_000), process.pid, `${code}: the live holder is named`);
+    releaseWatch(root, "orch", process.pid);
+    assert.deepEqual(fs.readdirSync(dir), [], `${code}: nothing left behind`);
+    fs.writeFileSync(path.join(dir, "orch.pid"), "5000000\n");
+    assert.equal(claimWatch(root, "orch", process.pid), null, `${code}: a dead watch's claim is taken over`);
+    assert.deepEqual(fs.readdirSync(dir), ["orch.pid"], code);
+  }
+  // Any other refusal is a failure, not a reason to make the claim another way.
+  const root = tmp(t, "nolinks");
+  refuse("EACCES");
+  assert.throws(() => claimWatch(root, "orch", process.pid), /EACCES/);
+  assert.deepEqual(fs.readdirSync(path.join(root, ".generated", "mail", "watch")), [], "and nothing is left behind");
+});
+
 // ---------------------------------------------------------------------- cli
 
 function cliTree(t) {
@@ -176,8 +425,10 @@ test("hud mail watch blocks until mail for its session lands, prints it and exit
   const exited = new Promise((res) => child.on("exit", (code) => res(code)));
 
   // The watch holds its claim before mail lands: a second one refuses at once.
+  // Wait for the pid in the claim, not for the file: a watch that finds the
+  // claim empty takes it over.
   const pidFile = path.join(b, ".generated", "mail", "watch", "orch.pid");
-  for (let i = 0; i < 100 && !fs.existsSync(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
+  for (let i = 0; i < 100 && !hasText(pidFile); i++) await new Promise((r) => setTimeout(r, 50));
   const second = spawnSync("bash", [HUD_CLI, "mail", "watch", "--session", "orch"], { encoding: "utf8", env });
   assert.equal(second.status, 0, second.stderr);
   assert.match(second.stdout, /already armed .*Leave it; do not start another/);

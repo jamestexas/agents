@@ -50,8 +50,10 @@
 //   loop/report.mjs   reading: status, stats, pending, audit, warnings
 //   loop/cli.mjs      the command line: main
 //
-// This file is the entry point (`hud loop` runs it) and the import surface:
-// everything other modules and tests import from loop.mjs is re-exported here.
+// This file is the entry point (`hud loop` runs it). It also re-exports what
+// the tests take from it. Every other module imports the loop/ module that
+// defines a name, so that reading a loop's definition or state does not load
+// the command line and the runner with it; test/imports.test.mjs holds that.
 
 import fs from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -97,6 +99,7 @@ export {
   emptyState,
   globFiles,
   isDone,
+  machineId,
   maxBudgetOf,
   PROJECT_FROM,
   projectedCost,
@@ -123,7 +126,6 @@ export {
   lanesMatching,
   laneVarsFor,
   lastJsonObject,
-  machineId,
   nextWait,
   parseItems,
   parseTriage,

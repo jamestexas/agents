@@ -18,9 +18,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { hostPrefix } from "./sync.mjs";
+import { DEFAULT_KEEP_DAYS, hostPrefix } from "./config.mjs";
 
-export const DEFAULT_KEEP_DAYS = 14;
+// The default is in config.mjs, which reads [remote] archive_days. It stays
+// exported from here.
+export { DEFAULT_KEEP_DAYS };
 
 const DAY = /^\d{4}-\d{2}-\d{2}$/;
 

@@ -31,7 +31,7 @@
 // The asymmetry that survives: SECTIONS are an OPEN set — any top-level
 // directory becomes one, zero config — while KINDS are a CLOSED set. The
 // escape hatches that make sections open (`inferType`'s fallback to note,
-// `aboutSection`'s fallback sentence) stay in server.mjs as code, precisely so
+// `aboutSection`'s fallback sentence) stay in tree.mjs as code, precisely so
 // they do not look like entries in a table someone could close.
 //
 // ---------------------------------------------------------------------------
@@ -49,7 +49,7 @@
 //
 // So `composePath` and `decomposePath` below are generated from one `segments`
 // array per kind. `decomposePath` is written and tested here but called by
-// nothing yet; wiring it into server.mjs is a separate bead, and it lands with
+// nothing yet; wiring it into tree.mjs is a separate bead, and it lands with
 // evidence rather than as a new idea.
 //
 // No imports, by design: nothing in here may depend on anything, so both the
@@ -63,7 +63,7 @@
  * `readDefault` and `emit` are SEPARATE CONCERNS and collapsing them into one
  * `default` field is how the drift in docs/SOURCES.md happened. `status` has a
  * readDefault of "active" — the reader substitutes it when the key is absent
- * (server.mjs buildEntry) — but almost nothing EMITS it, so documenting it as
+ * (tree.mjs buildEntry) — but almost nothing EMITS it, so documenting it as
  * a fact about the file is false. One says what the reader assumes; the other
  * says what lands on disk. A kind's `emit` list, below, is the second half.
  *
@@ -128,7 +128,7 @@ export const FIELDS = Object.freeze({
 /**
  * Left-column order for the sections the HUD knows. Any OTHER top-level
  * directory is a section too, appended alphabetically — that openness lives in
- * server.mjs's walk, not here, so this list cannot be mistaken for the whole
+ * tree.mjs's walk, not here, so this list cannot be mistaken for the whole
  * set.
  */
 export const SECTIONS = Object.freeze([
@@ -174,7 +174,7 @@ export const CONTAINERS = Object.freeze({
     within: "projects",
     // NOT `inert`. Inert would mean the reader considered this name and chose
     // to ignore it; `unknown` means the reader has genuinely never heard of
-    // it — `notes` appears nowhere in server.mjs. Collapsing the two would
+    // it — `notes` appears nowhere in tree.mjs. Collapsing the two would
     // declare an accident as a decision, which is the opposite of the job.
     role: "unknown",
     matches: "exact-depth",
@@ -203,7 +203,7 @@ export const CONTAINERS = Object.freeze({
 /**
  * How deep a kind sits is NOT declared as a number: the segment grammar below
  * states it exactly, and a second statement of the same fact is what produced
- * the disagreement that exists today. server.mjs assigns a group at
+ * the disagreement that exists today. tree.mjs assigns a group at
  * `parts.length >= 3` (minimum depth) but infers a project brief only at
  * `parts.length === 3` (exact depth), so a brief one level deeper silently
  * stops being a brief while its neighbours are still absorbed into the group.

@@ -12,6 +12,7 @@ import path from "node:path";
 import { addRequest, configWarnings, emptyState, localDay, main, maxBudgetOf, parseTriage, pending, plan, projectedCost, readActs, readRequests, reap, requestEnv, spendLine, stats, statsText, tick, triageFor, validateDef } from "../loop.mjs";
 import { parseArgs, toItem } from "../loops/github-prs.mjs";
 import { sourcesFor } from "../review-sources.mjs";
+import { hasLine } from "./wait.mjs";
 
 const RAW = {
   schema: "hud.loop/1",
@@ -70,8 +71,9 @@ const ACT = (cost) => {
 };
 const MODE_ACT = (cost) => ({ ...ACT(cost), cmd: [...ACT(cost).cmd, "{mode}"] });
 
+/** Waits for a line in `file`, which lands a moment after the file itself. */
 async function waitForFile(file, ms = 2000) {
-  for (let i = 0; i < ms / 20 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < ms / 20 && !hasLine(file); i++) await new Promise((r) => setTimeout(r, 20));
   await new Promise((r) => setTimeout(r, 100));
 }
 

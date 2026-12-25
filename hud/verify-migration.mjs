@@ -15,7 +15,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync, statSync, existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 
-import { defaultRoot, generatedDir } from "./server.mjs";
+import { defaultRoot, generatedDir } from "./tree.mjs";
 
 // The tree being verified cannot be derived from this file's location: the
 // machinery lives in a shared repo and the content tree is somewhere else

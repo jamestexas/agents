@@ -47,11 +47,16 @@
 // `to_session` field, and the sender's own session name is `from_session`.
 
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { hostPrefix } from "./remote/sync.mjs";
+import { SESSION, claudeDir, hooksOff, installHooks as installMarked, sessionName } from "./claude-code.mjs";
+import { hostPrefix } from "./remote/config.mjs";
+
+// Where Claude Code keeps its files, what a session is called and when a hook
+// does nothing are in claude-code.mjs, which `hud chat` reads too. The names
+// stay exported from here for the tests that take them from mail.
+export { claudeDir, hooksOff, sessionName };
 
 const MAIL = "mail";
 
@@ -63,8 +68,6 @@ function checkHost(h) {
     throw new Error(`not a usable host name: ${JSON.stringify(h)}`);
   }
 }
-
-const SESSION = /^[A-Za-z0-9_-]+$/;
 
 /** A Claude Code session name as mail addresses it: newproj's rule. */
 export function checkSession(name) {
@@ -291,37 +294,6 @@ export function hookText(opts) {
 
 // ------------------------------------------------------- session delivery
 
-/** Where Claude Code keeps its per-process session files. */
-export function claudeDir(env = process.env) {
-  return env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
-}
-
-/**
- * The name of the Claude Code session with this id, from
- * <claude dir>/sessions/<pid>.json; null when there is none or it is not a
- * name mail can address.
- */
-export function sessionName(sessionId, { dir = claudeDir() } = {}) {
-  if (!sessionId) return null;
-  const sdir = path.join(dir, "sessions");
-  let files = [];
-  try {
-    files = fs.readdirSync(sdir).filter((f) => f.endsWith(".json"));
-  } catch {
-    return null;
-  }
-  for (const f of files) {
-    let d;
-    try {
-      d = JSON.parse(fs.readFileSync(path.join(sdir, f), "utf8"));
-    } catch {
-      continue;
-    }
-    if (d?.sessionId === sessionId && typeof d.name === "string" && SESSION.test(d.name)) return d.name;
-  }
-  return null;
-}
-
 // The keys a session has already been shown, so the Stop hook blocks once per
 // message and a notice is not repeated on every prompt. Local only: .generated
 // is a dot-prefixed directory, which the remote sync never pushes.
@@ -528,26 +500,111 @@ const alive = (pid) => {
   }
 };
 
+// A claim is a file that names the process holding it: "<pid>\n". Two watches
+// for one session can start at the same moment, so a claim is made, and a dead
+// holder's claim is replaced, in steps that nothing can get between:
+//
+// - Made: the pid goes into a file of this process's own, and that file is
+//   hard-linked into place. link() refuses a name that is taken, and the name
+//   appears with the pid already in it. Creating the file and then writing it
+//   would leave it empty for a moment, and an empty claim reads as nobody's.
+// - Replaced: by rename, and only by the process that holds the right to, which
+//   is itself a claim, on the name plus ".takeover". Removing the dead claim
+//   and then making a new one would let a second watch remove the first one's
+//   new claim and make its own.
+
+/** What link() fails with on a filesystem that has no hard links. */
+const NO_HARD_LINKS = new Set(["EPERM", "ENOTSUP", "EOPNOTSUPP", "ENOSYS"]);
+
+/** Put `mine`, a file holding `text`, at `file`, unless something is there: whether it did. */
+function place(mine, file, text) {
+  try {
+    fs.linkSync(mine, file);
+    return true;
+  } catch (err) {
+    if (err.code === "EEXIST") return false;
+    if (!NO_HARD_LINKS.has(err.code)) throw err;
+  }
+  // No hard links here. Create the file and then write it, which is all this
+  // did before: the claim is empty for a moment, so on such a filesystem two
+  // watches that start at one moment can still both arm.
+  try {
+    fs.writeFileSync(file, text, { flag: "wx" });
+    return true;
+  } catch (err) {
+    if (err.code === "EEXIST") return false;
+    throw err;
+  }
+}
+
+/**
+ * The live process, other than `pid`, that the claim `file` names. null when
+ * it names none: its process is gone, it names `pid`, or it holds no pid.
+ * undefined when there is no such file.
+ */
+function holderOf(file, pid) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch (err) {
+    if (err.code === "ENOENT") return undefined;
+    throw err;
+  }
+  const held = Number.parseInt(text, 10);
+  return Number.isInteger(held) && held > 0 && held !== pid && alive(held) ? held : null;
+}
+
+/**
+ * Claim `file` for `pid`: null when claimed, else the pid of a live process
+ * that holds it, or that is replacing a dead holder's claim.
+ */
+function claim(file, pid) {
+  const text = `${pid}\n`;
+  const mine = `${file}.${pid}.tmp`;
+  try {
+    // Made fresh, so that writing it cannot reach a claim an earlier process
+    // with this pid left linked to the same name.
+    fs.rmSync(mine, { force: true });
+    fs.writeFileSync(mine, text);
+    // Another go is needed only when the claim changed hands between two of
+    // these steps, so a few are plenty.
+    for (let i = 0; i < 5; i++) {
+      if (place(mine, file, text)) return null;
+      const holder = holderOf(file, pid);
+      if (holder) return holder;
+      if (holder === undefined) continue; // given up since the look: try again
+      // Nobody live holds it, so it is replaced, by one process at a time. A
+      // process that died holding the right left a claim like any other, and
+      // the same steps replace that.
+      const right = `${file}.takeover`;
+      const ahead = claim(right, pid);
+      if (ahead) return ahead;
+      try {
+        // Looked at again now that nothing else may replace it: another
+        // process may have, before this one had the right.
+        if (holderOf(file, pid) === null) {
+          fs.renameSync(mine, file);
+          return null;
+        }
+      } finally {
+        fs.rmSync(right, { force: true });
+      }
+    }
+    throw new Error(`could not claim ${file}`);
+  } finally {
+    fs.rmSync(mine, { force: true });
+  }
+}
+
 /**
  * Claim the one watch for a session: null when claimed, else the pid of a
- * live watch that already holds it. A pid file whose process is gone (a
- * session that ended) is taken over.
+ * live watch that already holds it, or that is taking over from a dead one.
+ * A pid file whose process is gone (a session that ended) is taken over.
  */
 export function claimWatch(root, session, pid = process.pid) {
   const file = watchPidFile(root, session);
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  for (let i = 0; i < 2; i++) {
-    try {
-      fs.writeFileSync(file, `${pid}\n`, { flag: "wx" });
-      return null;
-    } catch (err) {
-      if (err.code !== "EEXIST") throw err;
-    }
-    const held = Number.parseInt(fs.readFileSync(file, "utf8"), 10);
-    if (Number.isInteger(held) && held !== pid && alive(held)) return held;
-    fs.rmSync(file, { force: true });
-  }
-  throw new Error(`could not claim ${file}`);
+  return claim(file, pid);
 }
 
 /** Give up a claim, only if it is still this process's. */
@@ -582,63 +639,14 @@ export function hookCommands({ root, machinery }) {
  * installed and is left as it is; every other hook is untouched.
  * @returns {{file: string, added: string[], present: string[], text: string}}
  */
-export function installHooks({ file, commands, dryRun = false, mark = HOOK_MARK }) {
-  let settings = {};
-  let raw = null;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (err) {
-    if (err.code !== "ENOENT") throw err;
-  }
-  if (raw != null && raw.trim()) {
-    try {
-      settings = JSON.parse(raw);
-    } catch (err) {
-      throw new Error(`${file} is not valid JSON, so it was left alone: ${err.message}`);
-    }
-    if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error(`${file} is not a JSON object, so it was left alone`);
-  }
-  const hooks = settings.hooks && typeof settings.hooks === "object" ? settings.hooks : (settings.hooks = {});
-  const added = [];
-  const present = [];
-  for (const [event, spec] of Object.entries(commands)) {
-    const { command, matcher = null } = typeof spec === "string" ? { command: spec } : spec;
-    const list = Array.isArray(hooks[event]) ? hooks[event] : (hooks[event] = []);
-    const has = list.some((e) => Array.isArray(e?.hooks) && e.hooks.some((h) => typeof h?.command === "string" && h.command.includes(mark)));
-    if (has) {
-      present.push(event);
-      continue;
-    }
-    list.push({ ...(matcher ? { matcher } : {}), hooks: [{ type: "command", command }] });
-    added.push(event);
-  }
-  const text = `${JSON.stringify(settings, null, 2)}\n`;
-  if (added.length && !dryRun) {
-    // Write through a symlink, keep the mode, and never leave a half file.
-    let target = file;
-    try {
-      target = fs.realpathSync(file);
-    } catch {
-      // a new file
-    }
-    fs.mkdirSync(path.dirname(target), { recursive: true });
-    let mode = 0o600;
-    try {
-      mode = fs.statSync(target).mode & 0o777;
-    } catch {
-      // a new file
-    }
-    const tmpFile = `${target}.hud-${process.pid}.tmp`;
-    fs.writeFileSync(tmpFile, text, { mode });
-    fs.renameSync(tmpFile, target);
-  }
-  return { file, added, present, text };
+export function installHooks({ mark = HOOK_MARK, ...rest }) {
+  return installMarked({ ...rest, mark });
 }
 
 // --------------------------------------------------------------------- cli
 
 async function context() {
-  const { defaultRoot, loadConfigDetail } = await import("./server.mjs");
+  const { defaultRoot, loadConfigDetail } = await import("./tree.mjs");
   const { remoteCacheDir, remoteConfig } = await import("./remote/config.mjs");
   const root = defaultRoot();
   const rc = remoteConfig(loadConfigDetail(root).data);
@@ -685,18 +693,6 @@ function hookSession(flagSession) {
     return null;
   }
   return sessionName(input?.session_id);
-}
-
-/**
- * Whether the mail hooks stay silent in this process: HUD_MAIL=off (the
- * loop sets it on everything it starts), or a headless Claude Code session
- * (`claude -p` and the SDK report an sdk-* entrypoint; interactive ones say
- * cli, or name their app). A headless session told to arm a watch would
- * wait on it forever, never finishing its work.
- */
-export function hooksOff(env = process.env) {
-  if (String(env.HUD_MAIL ?? "").toLowerCase() === "off") return true;
-  return /^sdk/i.test(String(env.CLAUDE_CODE_ENTRYPOINT ?? ""));
 }
 
 async function hookMain(args) {
@@ -840,7 +836,7 @@ async function main(argv) {
   const args = [...argv];
   if (args[0] === "--install-hooks") {
     const dryRun = args.includes("--dry-run");
-    const { defaultRoot } = await import("./server.mjs");
+    const { defaultRoot } = await import("./tree.mjs");
     const machinery = path.dirname(fileURLToPath(import.meta.url));
     const file = path.join(claudeDir(), "settings.json");
     const r = installHooks({ file, commands: hookCommands({ root: defaultRoot(), machinery }), dryRun });

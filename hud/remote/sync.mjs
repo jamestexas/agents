@@ -17,6 +17,7 @@ import { randomBytes } from "node:crypto";
 
 import { SKIP_NAMES } from "../cards/kinds/fs.mjs";
 import { md5 } from "./backend.mjs";
+import { hostPrefix } from "./config.mjs";
 import { withLock } from "./lock.mjs";
 
 // Transfers in flight at once. Each one is a round trip to the object store,
@@ -76,12 +77,9 @@ const isLoopCache = (rel) => {
   return segs.length === 3 && segs[0] === "loops" && LOOP_CACHES.has(segs[2]);
 };
 
-export function hostPrefix(host) {
-  if (typeof host !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(host) || host.includes("..")) {
-    throw new Error(`host must be one path segment of letters, digits, '.', '_' or '-': ${JSON.stringify(host)}`);
-  }
-  return `hosts/${host}/`;
-}
+// A machine's prefix is in config.mjs, which checks [remote] host by it. It
+// stays exported from here.
+export { hostPrefix };
 
 /**
  * Every file a push would send, as {rel, abs}. Skips what the tree walk

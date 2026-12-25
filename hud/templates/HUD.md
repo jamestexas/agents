@@ -86,7 +86,7 @@ its `CONTEXT.md` is the brief.
 
 Those two columns are not the same claim. `notes/` means nothing to the
 reader because the reader has **never heard of it** — the name appears
-nowhere in `server.mjs`, so an entry inside it and one beside it are
+nowhere in `tree.mjs`, so an entry inside it and one beside it are
 indistinguishable. `raw/` is the opposite: the reader knows it, matches it
 at any depth, and changes how its entries display. One is an accident and
 one is a decision, and a table that called both "inert" would hide that.

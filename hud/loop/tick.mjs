@@ -6,10 +6,9 @@
 import { spawn, execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 
-import { readStores } from "../server.mjs";
+import { readStores } from "../tree.mjs";
 import { codeWatcher } from "../code-change.mjs";
 import { isClosed, isFresh, readSnapshot } from "./snapshot.mjs";
 import { appendFallback } from "./fallbacks.mjs";
@@ -49,6 +48,7 @@ import {
   emptyState,
   isDone,
   logDir,
+  machineId,
   maxBudgetIn,
   maxBudgetOf,
   projectedCost,
@@ -487,20 +487,6 @@ const alive = (pid) => {
     return false;
   }
 };
-
-/**
- * What a recorded pid is a pid on: this boot of this machine. A state restored
- * onto a new machine, or read after a reboot, carries pids that name nothing
- * there, or name some other process. The boot id tells them apart on Linux;
- * elsewhere the host name is the best there is.
- */
-export function machineId() {
-  try {
-    return `${os.hostname()}/${fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim()}`;
-  } catch {
-    return os.hostname();
-  }
-}
 
 /** Children this process started, by item id, so a long `run` can hear them exit. */
 const children = new Map();

@@ -15,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { readActs, tick } from "../loop.mjs";
+import { hasText } from "./wait.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
 const HUD_CLI = path.join(MACHINERY, "hud");
@@ -64,8 +65,9 @@ async function tickAndSettle(root, opts = {}) {
   return p;
 }
 
+/** Waits for `file` to have its text, which lands a moment after the file itself. */
 async function waitForFile(file, ms = 5000) {
-  for (let i = 0; i < ms / 20 && !fs.existsSync(file); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < ms / 20 && !hasText(file); i++) await new Promise((r) => setTimeout(r, 20));
 }
 
 /** A `node -e` script that writes the HUD_MAIL it was given to out/<name>.txt, then runs `tail`. */

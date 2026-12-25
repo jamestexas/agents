@@ -34,8 +34,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { md5 } from "./backend.mjs";
-import { remoteCacheBase, remoteCacheDir } from "./config.mjs";
-import { hostPrefix } from "./sync.mjs";
+import { hostPrefix, remoteCacheBase, remoteCacheDir } from "./config.mjs";
 
 export const MAIL_STATUSES = Object.freeze(["ok", "auth-failed", "failed", "off"]);
 

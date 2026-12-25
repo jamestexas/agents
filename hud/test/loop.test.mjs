@@ -11,6 +11,7 @@ import path from "node:path";
 import { BACKOFF_BASE, awaitingFor, lastJsonObject, stillRunning, addRequest, readRequests, emptyState, machineId, reap, treesFor, fill, globFiles, inHours, isDone, laneOf, laneVarsFor, lanesMatching, localDay, parseDuration, parseItems, plan, rows, tick, validateDef, wallClock } from "../loop.mjs";
 import { MAX_RESULTS, ciHold, holdForCi, merge, parseArgs, searchAll, toItem } from "../loops/github-prs.mjs";
 import * as shape from "../cards/normalize/loop.mjs";
+import { hasLine } from "./wait.mjs";
 
 // A Wednesday, 10:00 local.
 const NOW = new Date(2026, 5, 17, 10, 0, 0);
@@ -215,7 +216,7 @@ test("notify runs once per new hold of a kind it names, with the item's vars", a
   ];
   await tick(root, "example", { discover: async () => found });
   await tick(root, "example", { discover: async () => found });
-  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 50 && !hasLine(out); i++) await new Promise((r) => setTimeout(r, 20));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|you|sam approved; still waiting on you\n", "only the kind it names, and only once");
 });
@@ -608,7 +609,7 @@ test("notify.outcomes names act outcomes to notify on: a deadletter (and, if nam
     notify: { cmd: ["sh", "-c", 'printf "%s|%s|%s\\n" "$0" "$1" "$2" >> ' + out, "{id}", "{kind}", "{text}"], outcomes: ["deadletter"] },
   });
   await tickAndSettle(root, [item("o/r#1", { number: 1, title: "one" })]);
-  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 50 && !hasLine(out); i++) await new Promise((r) => setTimeout(r, 20));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|deadletter|gave up after 1 attempt(s): exited 3\n");
 });
@@ -1097,7 +1098,7 @@ test("an attention notice carries its kind, and notify can name attention kinds"
     item("o/r#2", { attention: "3 replies since your last review" }),
   ];
   await tick(root, "example", { discover: async () => found });
-  for (let i = 0; i < 50 && !fs.existsSync(out); i++) await new Promise((r) => setTimeout(r, 20));
+  for (let i = 0; i < 50 && !hasLine(out); i++) await new Promise((r) => setTimeout(r, 20));
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(fs.readFileSync(out, "utf8"), "o/r#1|blocking\n", "only the attention kind it names");
 });
