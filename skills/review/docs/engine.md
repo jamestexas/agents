@@ -92,6 +92,12 @@ classification remain explicit questions (Q03, Q07, Q10). The existing extension
 inventory and Q01–Q24 record are in [stage0.md](stage0.md); this amendment overrides
 its receipt/cancellation and stronger recovery proposals wherever applicable.
 
+Proposed answers to the questions this section leaves open (Q01, Q03, Q04, Q05,
+Q07, Q09, Q10) and to Q16 are in [stage1-proposals.md](stage1-proposals.md),
+with two decisions the operator made on 2026-12-26: one flip, and judgment
+stays with the orchestrator at the flip. Nothing in this file changes until an
+answer lands as its own change.
+
 ## Tests and remaining work
 
 The amended subprocess tests were written before changing the core: **14 failed,
