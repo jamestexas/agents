@@ -137,12 +137,16 @@ live reviews, so it can land whenever it is wanted.
 - **Today.** The HUD loop sets it to the mode it also fills into `{mode}` in
   the act's command: `fast`, `full`, `followup`, `--engage --fresh`, or the
   operator's own `vars.mode`. `SKILL.md` reads it for `followup` only, and
-  `followup` from any source wins over the mode flags.
-- **Proposed.** Keep exactly that. The arguments are the instruction. The
-  variable selects the follow-up and is otherwise ignored. Until the
-  follow-up is driven, the driver stops on it as it stops on `--followup`.
-- **Test first.** With the variable set to `fast` and no mode in the
-  arguments, the run resolves its mode as if the variable were unset.
+  `followup` from any source (the flag, the bare word, the variable) wins
+  over the mode flags. The adapter stops on the flag, ignores the variable,
+  and reads the bare word as the operator's question: `start <pr> followup`
+  begins a full review.
+- **Proposed.** Keep the skill's behaviour. The arguments are the
+  instruction. The variable selects the follow-up and is otherwise ignored.
+  Until the follow-up is driven, the driver stops on all three forms.
+- **Test first.** The bare word and the variable each stop before a run
+  starts. With the variable set to `fast` and no mode in the arguments, the
+  run resolves its mode as if the variable were unset.
 
 ### Q03: when teach is complete
 
@@ -275,6 +279,16 @@ removes the phase's files before the retry, as today.
 
 `SKILL.md` does not get shorter until step 4. The contract reorganisation is
 independent of all five.
+
+## Found while writing this
+
+Two things in the experimental adapter. Neither is live.
+
+- `start <pr> followup` begins a full review with `followup` as the
+  operator's question. It is the word the HUD loop passes for a follow-up.
+  Q09's answer covers it.
+- With no `gh` on the path, `start` exits with a TypeError where it means to
+  go on without knowing the head. It needs its own regression and fix.
 
 ## For the operator to decide
 
