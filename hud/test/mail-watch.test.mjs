@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 
 import { claimWatch, done, releaseWatch, send, sessionHook, startHook, WAKE_CAP, watchCommand, watchStep } from "../mail.mjs";
+import { standIns } from "./stand-ins.mjs";
 import { hasText } from "./wait.mjs";
 
 const MACHINERY = path.dirname(fileURLToPath(import.meta.url)).replace(/\/test$/, "");
@@ -148,64 +149,6 @@ test("one watch per session: a live holder refuses a second, a dead one is taken
 // Two watches for one session can start at the same moment, and then what one
 // does to the claim lands between two steps of the other. So these run the
 // claim with another watch cutting in, at every place one can.
-
-/**
- * Other processes, for the length of a test. A made-up pid is a live process
- * while it is in `alive`. `stepping(before, fn)` runs `fn` and calls
- * `before(n)` ahead of its nth file operation, where another process can do
- * anything, or this one can die by throwing. A write that creates a file is
- * two operations, as it is for the kernel: the file is there, empty, and then
- * it has its text.
- */
-function standIns(t) {
-  const alive = new Set();
-  const kill = process.kill;
-  process.kill = (pid, signal) => (signal === 0 && alive.has(pid) ? true : kill.call(process, pid, signal));
-  const real = {};
-  const under = []; // one entry per claim under way, the innermost last; null while its `before` runs
-  const step = () => {
-    const before = under.at(-1);
-    if (!before) return;
-    under.push(null);
-    try {
-      before();
-    } finally {
-      under.pop();
-    }
-  };
-  for (const name of Object.keys(fs)) {
-    if (!name.endsWith("Sync") || typeof fs[name] !== "function") continue;
-    real[name] = fs[name];
-    fs[name] = (...args) => {
-      step();
-      return real[name](...args);
-    };
-  }
-  fs.writeFileSync = (file, data, options) => {
-    step();
-    const fd = real.openSync(file, options?.flag ?? "w");
-    try {
-      step();
-      real.writeSync(fd, data);
-    } finally {
-      real.closeSync(fd);
-    }
-  };
-  t.after(() => {
-    Object.assign(fs, real);
-    process.kill = kill;
-  });
-  const stepping = (before, fn) => {
-    let n = 0;
-    under.push(() => before(n++));
-    try {
-      return fn();
-    } finally {
-      under.pop();
-    }
-  };
-  return { alive, stepping };
-}
 
 test("watches that claim at one moment: one holds the claim, wherever each cut in on the one before", (t) => {
   const root = tmp(t, "race");
