@@ -32,33 +32,54 @@ it in place of the agent's name: `record.mjs <verb> <run> --ticket <t>` for
 each entry, and `adapter/ready.mjs <run> --ticket <t>` as its last command.
 Every line a call adds to the agent's log, `work/entries/<id>.jsonl`, carries
 the ticket, and when `record.mjs status` passes the ready call adds the done
-line. A task completes on that done line, under the agent's current ticket,
-together with a passing status; the adapter then renders the entries and
-calls today's scripts. Status alone is not completion: the required entries
-can all exist while the agent is still recording, and the rest would be
-dropped. The done line stands in for the output file an agent used to write
-once, at the end. Neither a done line under another ticket nor markdown
-existence can complete these tasks.
+line. That line closes the log: what the agent handed in before it is what is
+read, by status, by the wait and by the render, however often and whenever. A
+task completes on that done line, under the agent's current ticket, together
+with a passing status; the adapter then renders the entries and calls today's
+scripts. Status alone is not completion: the required entries can all exist
+while the agent is still recording, and the rest would be dropped. The done
+line stands in for the output file an agent used to write once, at the end.
+Neither a done line under another ticket nor markdown existence can complete
+these tasks.
 
-A recording call is refused, and told why, when it passes a name in place of
-the ticket, when its agent has already said it is done, when a retry or a
-takeover has issued that agent a newer ticket, and when the phase has closed
-or the run has ended. The done call is refused on the last three grounds; run
-again after it succeeded, it changes nothing and gives the same answer. Only
-lines under the current ticket are read, so what a replaced attempt still
-writes after the retry cleared its log is not read and cannot close the phase
-(Q16, for entries). This guards against slips, not intent: a sub-agent can
-read every file in the run.
+A call is refused, and told why, in four cases: it passes a name, or a ticket
+the run never issued; a retry or a takeover has issued its agent a newer
+ticket; its phase has closed or the run has ended; or it is a recording call
+and its agent has already said it is done. The done call run again, and
+`record.mjs status`, are still answered once the agent is done, and change
+nothing. Only lines under the current ticket are read, so what a replaced
+attempt still writes after the retry cleared its log is not read and cannot
+close the phase (Q16, for entries). A write that was cut short is nobody's
+line, and the calls after it are unaffected. This guards against slips, not
+intent: a sub-agent can read every file in the run.
 
-Two cases stay open. A call is checked and then written, with nothing held
-between the two, so one that passes its check just before its phase closes can
-be written after the adapter has rendered: it is acknowledged and not read.
-That takes an agent that ran its done call alongside other calls, or a reader
-the phase had just closed without. Written before the adapter renders, such a
-call is read like any other, and if it is a withdrawal that leaves the entries
-failing status, the phase stays open until its budget is spent. And files an
-agent writes directly are not covered, which is all of explain's and teach's
-output: those phases still close on a file existing.
+A ticket is checked when a call starts, and nothing is held between that check
+and the write. So a recording call looks again once its line is in the log,
+and answers for where the line landed. Each line carries an id of its own, so
+a call finds its own line and no other. A line after the agent's done line is
+not read, and neither is one under a ticket that a retry replaced while the
+entry was arriving: that call is rejected and says so, and its line stays in
+the log where nothing reads it. A call that answers `recorded` or `withdrew`
+wrote a line that is part of what its attempt hands in. The done call answers
+for the log as it closed: `complete` means the phase will take those entries.
+
+What stays open:
+
+- A call that lands between the done call's check and its done line is in the
+  closed log. If it leaves the entries failing status, the done call says the
+  attempt cannot finish, nothing more is accepted from it, and the phase waits
+  out its budget before the retry. That takes an agent that ran its done call
+  beside another call, most likely a withdrawal.
+- An agent that says it is done as its budget runs out may be replaced anyway:
+  the driver acts on what it read a moment before.
+- A call written as its phase closes without its agent (a reader that missed
+  twice) is refused, though the adapter may already have read its line.
+- A prompt file is rewritten for each attempt, at the same path. An attempt
+  that reads its prompt file again after it was replaced reads its successor's
+  ticket, and would write as its successor. Handing an agent the prompt's
+  text, not its path, avoids that.
+- Files an agent writes directly are not covered, which is all of explain's
+  and teach's output: those phases still close on a file existing.
 
 Readers that miss twice have their last partial entries rendered and merged
 with gaps. Retries remove only the selected agents' logs and declared outputs.

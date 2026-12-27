@@ -22,8 +22,9 @@ entries exist; it does not end your work.
 When every entry you mean to record is in, finish by running this argv:
 {{READY_ARGV}}
 It is the last command you run, not a progress check. Run it on its own, after
-your last record call has returned. It exits 0 only when nothing is open, and
-that is what tells the adapter you have finished. Otherwise it lists your open
+your last record call has returned: an entry still being recorded when you say
+you are done is not read. It exits 0 only when nothing is open, and that is
+what tells the adapter you have finished. Otherwise it lists your open
 work: complete it and run the argv again. Once it exits 0 your ticket is
 spent: the adapter renders your entries and advances the phase, and any later
 entry is refused. If a call is refused because the ticket was replaced, the

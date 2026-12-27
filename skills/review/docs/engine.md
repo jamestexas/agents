@@ -147,7 +147,9 @@ pass (`scripts/tickets.mjs`). It is the first answer of
 where the code differs from its wording. A retry or a takeover issues the
 agent a new ticket, and only lines under the current one are read. For entries
 that closes the late-writer risk accepted above: a replaced attempt's calls
-are refused, and what it had already begun to write is not read. The risk
+are refused, and what it had already begun to write is not read. The done line
+closes the agent's log, so a finished agent's entries are the same for every
+reader, and a call that lands after it is told it was not read. The risk
 stands for files written directly (explain, teach), and so does the launch
 before a crash.
 

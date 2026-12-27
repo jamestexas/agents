@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 const cli = path.resolve(import.meta.dirname, '../scripts/review.mjs');
 const stateCLI = path.resolve(import.meta.dirname, '../scripts/state.mjs');
 function setup(t) {
@@ -19,7 +19,23 @@ function setup(t) {
   };
   // A whole argv as given, for the calls whose refusal a test reads.
   const exec=(argv,input)=>spawnSync(argv[0],argv.slice(1),{cwd:path.join(dir,'clone'),env,encoding:'utf8',input});
-  return {dir,env,call,exec};
+  // A recording call whose entry is still arriving. Its first write is far
+  // more than a pipe holds, so that write only finishes once the call is
+  // reading its entry, which it does after its ticket was checked. finish()
+  // sends the entry and the end of input. Nothing here waits on a clock.
+  // A test that fails before finish() must fail, not wait for ever on a call
+  // nobody will feed: the call is stopped when its test ends. A call that left
+  // without reading is reported by its exit, not by a broken pipe.
+  const held=argv=>{
+    const child=spawn(argv[0],argv.slice(1),{cwd:path.join(dir,'clone'),env,stdio:['pipe','pipe','pipe']});
+    t.after(()=>{child.kill();});
+    child.stdin.on('error',()=>{});
+    let stdout='',stderr='';child.stdout.on('data',d=>{stdout+=d;});child.stderr.on('data',d=>{stderr+=d;});
+    const exited=new Promise(done=>child.on('close',status=>done({status,stdout,stderr})));
+    const reading=new Promise(done=>child.stdin.write(' '.repeat(1<<20),done));
+    return {reading,finish:entry=>{child.stdin.end(JSON.stringify(entry));return exited;}};
+  };
+  return {dir,env,call,exec,held};
 }
 // The agent's only source for its commands is the prompt it was handed.
 const promptArgvs=(run,agent)=>fs.readFileSync(path.join(run,`work/prompts/${agent}.md`),'utf8').split('\n')
@@ -213,7 +229,7 @@ test('a structured phase closes on the agent\'s ready step, not when status firs
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run,'work/assignments.json'))),fixture.assignments);
 });
 test('ready refuses open work, and nothing but the agent\'s own done call says it is done',t=>{
-  const {run,fixture,record,ready,next,wait}=atQuestions(t);
+  const {run,fixture,record,status,ready,next,wait,ledgerRows}=atQuestions(t);
   const rows=fixture.agents.questions,log=path.join(run,'work/entries/questions.jsonl');
   const lines=()=>fs.readFileSync(log,'utf8').split('\n').filter(Boolean);
   record('questions',rows[0]);
@@ -228,18 +244,95 @@ test('ready refuses open work, and nothing but the agent\'s own done call says i
   // Status passes now, and the agent has not said it is done.
   wait(3,'questions');
   assert.equal(next().action,'wait','only the agent\'s own done call closes its phase');
-  // The bytes a withdrawal writes, kept for later.
+  // The bytes a withdrawal and a changed row write, kept for later.
   record('questions',{verb:'withdraw',entry:{verb:'ledger-row',key:2}});
   const withdrawal=lines().at(-1);
+  record('questions',{...rows[1],entry:{...rows[1].entry,question:'Changed after done?'}});
+  const changed=lines().at(-1);
   record('questions',rows[1]);
   ready('questions');
   wait(0,'questions');
-  // Having said done is not enough alone either. A withdrawal that was checked
-  // before the done call and lands after it leaves the entries failing status,
-  // and that keeps the phase open.
-  fs.appendFileSync(log,`${withdrawal}\n`);
+  // The done line closes the log. Both land after it here, the way a call
+  // does that was checked before the agent said it was done. Neither is read,
+  // by status, by the wait or by the render: the phase closes on what was
+  // handed in, and stays closed on it however often it is read again.
+  fs.appendFileSync(log,`${withdrawal}\n${changed}\n`);
+  status('questions',0);
+  wait(0,'questions');
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  const ledger=fs.readFileSync(path.join(run,'work/ledger.md'),'utf8');
+  assert.equal(ledgerRows(),rows.length,'the withdrawal after the done line withdrew nothing');
+  assert.ok(ledger.includes(rows[1].entry.question));
+  assert.doesNotMatch(ledger,/Changed after done/);
+});
+test('a done line over entries that do not pass status closes nothing, and the done call says the attempt cannot finish',t=>{
+  const {run,fixture,record,next,wait,cmds,exec}=atQuestions(t);
+  const rows=fixture.agents.questions,log=path.join(run,'work/entries/questions.jsonl');
+  for(const row of rows)record('questions',row);
+  record('questions',{verb:'withdraw',entry:{verb:'ledger-row',key:2}});
+  // The done line as the done call writes it, placed by hand after a
+  // withdrawal: the order two calls run side by side can leave. Status passed
+  // when the done call asked, and does not pass for the log as it closed.
+  const mine=cmds('questions');
+  fs.appendFileSync(log,`${JSON.stringify({done:true,ticket:mine.ready.at(-1)})}\n`);
   wait(3,'questions');
+  assert.equal(next().action,'wait','having said done is not enough alone');
+  const again=exec(mine.ready);
+  assert.equal(again.status,1,again.stdout+again.stderr);
+  assert.match(again.stdout,/open: /);
+  assert.match(again.stderr,/rejected: questions said it is done over entries that do not pass.*cannot finish/);
+  const repair=exec(withVerb(mine.record,'ledger-row'),JSON.stringify(rows[1].entry));
+  assert.equal(repair.status,1,repair.stdout+repair.stderr);assert.match(repair.stderr,/rejected: .*done/);
   assert.equal(next().action,'wait');
+});
+test('a withdrawal still arriving when its agent says done lands after the done line: it is not read, and its call is told so',async t=>{
+  const {run,fixture,record,ready,next,cmds,held,ledgerRows}=atQuestions(t);
+  const rows=fixture.agents.questions,log=path.join(run,'work/entries/questions.jsonl');
+  for(const row of rows)record('questions',row);
+  // The agent starts a withdrawal and, against its instructions, says it is
+  // done while that call is still reading its entry.
+  const slow=held(withVerb(cmds('questions').record,'withdraw'));
+  await slow.reading;
+  assert.match(ready('questions'),/complete/);
+  const handedIn=fs.readFileSync(log,'utf8');
+  const r=await slow.finish({verb:'ledger-row',key:2});
+  assert.equal(r.status,1,`the late withdrawal: ${r.stdout}${r.stderr}`);
+  assert.match(r.stderr,/rejected: questions has said it is done.*came too late and is not read/);
+  assert.equal(r.stdout,'','it is not told that it withdrew anything');
+  // Its line is in the log, after the done line, where nothing reads it.
+  const now=fs.readFileSync(log,'utf8');
+  assert.ok(now.startsWith(handedIn)&&now.length>handedIn.length,'the log only grew');
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.equal(ledgerRows(),rows.length,'the phase closed on what the done call checked');
+});
+test('an entry still arriving when a retry replaces its ticket is not read, and its call is told so',async t=>{
+  const {run,env,fixture,next,cmds,exec,recordWith,held,ledgerRows}=atQuestions(t);
+  const rows=fixture.agents.questions,old=cmds('questions');
+  const slow=held(withVerb(old.record,'ledger-row'));
+  await slow.reading;
+  env.REVIEW_NOW=later(env.REVIEW_NOW,1801);
+  const retry=next();assert.deepEqual([retry.action,retry.phase,retry.attempt],['dispatch','questions',2]);
+  const r=await slow.finish({...rows[0].entry,question:`STALE ${rows[0].entry.question}`});
+  assert.equal(r.status,1,`the replaced attempt's entry: ${r.stdout}${r.stderr}`);
+  assert.match(r.stderr,/rejected: this ticket was questions's for attempt 1.*replaced.*came too late and is not read/);
+  assert.equal(r.stdout,'','it is not told that it recorded anything');
+  const now=cmds('questions');
+  for(const row of rows)recordWith(now.record,row);
+  assert.equal(exec(now.ready).status,0);
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.equal(ledgerRows(),rows.length);
+  assert.doesNotMatch(fs.readFileSync(path.join(run,'work/ledger.md'),'utf8'),/STALE/);
+});
+test('a write to an agent\'s log that was cut short is nobody\'s entry, and the calls after it still land whole',t=>{
+  const {run,fixture,record,status,ready,next,ledgerRows}=atQuestions(t);
+  const rows=fixture.agents.questions,log=path.join(run,'work/entries/questions.jsonl');
+  record('questions',rows[0]);
+  fs.appendFileSync(log,'{"verb":"ledger-row","key":2,"entr');   // a call killed as it wrote
+  assert.match(status('questions',1),/open: /,'status still answers');
+  for(const row of rows.slice(1))record('questions',row);
+  assert.match(ready('questions'),/complete/);
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.equal(ledgerRows(),rows.length);
 });
 test('the done call takes the ticket from the prompt and nothing else, and writes nothing when refused',t=>{
   const {run,cmds,exec}=atQuestions(t);
@@ -319,6 +412,12 @@ test('after an agent says it is done its ticket is spent: nothing more is record
   assert.equal(fs.readFileSync(entries,'utf8'),before,'the log is as it was handed in');
   const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
   assert.doesNotMatch(fs.readFileSync(path.join(run,'work/ledger.md'),'utf8'),/Changed after done/);
+  // Its phase has closed since. An agent that finished is still told so, not
+  // that the phase closed on it.
+  for(const argv of [mine.ready,withVerb(mine.record,'status')]){
+    const closed=exec(argv);
+    assert.equal(closed.status,0,closed.stderr);assert.match(closed.stdout,/complete/);
+  }
 });
 test('a retry replaces the ticket: the old attempt\'s calls are refused and only the new attempt\'s are read',t=>{
   const {run,env,fixture,next,cmds,exec,recordWith,ledgerRows}=atQuestions(t);
@@ -331,7 +430,7 @@ test('a retry replaces the ticket: the old attempt\'s calls are refused and only
   // The old attempt wakes up and carries on with the command it was handed.
   const late=exec(withVerb(old.record,'ledger-row'),JSON.stringify(rows[1].entry));
   assert.equal(late.status,1,`the replaced attempt's call: ${late.stdout}${late.stderr}`);
-  assert.match(late.stderr,/rejected: .*replaced/);
+  assert.match(late.stderr,/rejected: this ticket was questions's for attempt 1, and a later attempt replaced it/);
   for(const argv of [old.ready,withVerb(old.record,'status')]){
     const r=exec(argv);
     assert.equal(r.status,1,r.stdout+r.stderr);assert.match(r.stderr,/rejected: .*replaced/);
@@ -374,8 +473,8 @@ test('what a replaced attempt writes after the retry cleared its log is not read
   assert.equal(ledgerRows(),4,'the ledger is the retry\'s, with none of the replaced attempt\'s rows');
   assert.doesNotMatch(fs.readFileSync(path.join(run,'work/ledger.md'),'utf8'),/STALE/);
 });
-test('once a phase has closed, a ticket issued for it is refused',t=>{
-  const {run,env,fixture,record,ready,next,cmds,exec,recordWith,call}=atQuestions(t);
+test('once a phase has closed, a ticket issued for it is refused, and a reader it closed without keeps what it had recorded',async t=>{
+  const {run,env,fixture,record,ready,next,cmds,exec,recordWith,call,held}=atQuestions(t);
   for(const row of fixture.agents.questions)record('questions',row);
   ready('questions');
   const settle=next();assert.equal(settle.phase,'settle');
@@ -386,8 +485,24 @@ test('once a phase has closed, a ticket issued for it is refused',t=>{
   const pr=cmds('reader-pr');
   const [first,second]=fixture.agents['reader-pr'].filter(c=>c.verb==='decide');
   recordWith(pr.record,first);                  // one row in time; it never says done
+  // Its other row is still arriving when the phase gives up on it.
+  const slow=held(withVerb(pr.record,'decide'));
+  await slow.reading;
   env.REVIEW_NOW=later(env.REVIEW_NOW,2701);
   const after=next();assert.deepEqual([after.action,after.phase],['dispatch','refute'],after.reason);
+  // The row it recorded in time was rendered and merged; the other is a gap.
+  const rendered=fs.readFileSync(path.join(run,'work/decisions/reader-pr.md'),'utf8');
+  const ledger=fs.readFileSync(path.join(run,'work/ledger.md'),'utf8');
+  assert.equal(rendered,`| ${first.entry.row} | ${first.entry.decision} |\n`);
+  const decided=Object.fromEntries(ledger.split('\n').filter(l=>/^\|\s*\d+\s*\|/.test(l)).map(l=>{const cells=l.split('|').map(c=>c.trim());return [cells[1],cells.at(-2)];}));
+  assert.deepEqual([decided[first.entry.row],decided[second.entry.row]],[first.entry.decision,'']);
+  const arrived=await slow.finish(second.entry);
+  assert.equal(arrived.status,1,`an entry that arrived after settle closed: ${arrived.stdout}${arrived.stderr}`);
+  assert.match(arrived.stderr,/rejected: the settle phase has closed/);
+  // The adapter may have read a line written as its phase closed, so this
+  // refusal does not claim the line went unread.
+  assert.doesNotMatch(arrived.stderr,/not read/);
+  assert.equal(arrived.stdout,'');
   const entries=path.join(run,'work/entries/reader-pr.jsonl'),before=fs.readFileSync(entries,'utf8');
   const late=exec(withVerb(pr.record,'decide'),JSON.stringify(second.entry));
   assert.equal(late.status,1,`a call after settle closed: ${late.stdout}${late.stderr}`);
@@ -410,6 +525,19 @@ test('once the run has stopped, a ticket for the phase it stopped in is refused'
   for(const argv of [withVerb(mine.record,'ledger-row'),mine.ready]){
     const r=exec(argv,JSON.stringify(fixture.agents.questions[0].entry));
     assert.equal(r.status,1,`a call after the run stopped: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr,/rejected: the run has ended/);
+  }
+  assert.ok(!fs.existsSync(path.join(run,'work/entries/questions.jsonl')));
+});
+test('a run ended from outside while a phase is running refuses that phase\'s tickets',t=>{
+  const {run,fixture,cmds,exec,call}=atQuestions(t);
+  const mine=cmds('questions');
+  call([run,'abandon','reason=the operator stopped it'],0,stateCLI);
+  const state=JSON.parse(fs.readFileSync(path.join(run,'state.json')));
+  assert.deepEqual([state.phase,state.engine.tasks.questions.status],['abandoned','running'],'nothing closed the phase: the run ended around it');
+  for(const argv of [withVerb(mine.record,'ledger-row'),mine.ready]){
+    const r=exec(argv,JSON.stringify(fixture.agents.questions[0].entry));
+    assert.equal(r.status,1,`a call after the run was abandoned: ${r.stdout}${r.stderr}`);
     assert.match(r.stderr,/rejected: the run has ended/);
   }
   assert.ok(!fs.existsSync(path.join(run,'work/entries/questions.jsonl')));
@@ -441,7 +569,7 @@ test('a row two readers answered still stops: conflict resolution is not impleme
 });
 for(const [label,owner] of [['no recorded owner',{}],['the same session and process',{CLAUDE_CODE_SESSION_ID:'session-a',CLAUDE_PID:'4242'}]])
 test(`every stale takeover re-dispatches missing work, a second one in the same phase included (${label})`,t=>{
-  const {env,call}=setup(t);Object.assign(env,owner);
+  const {env,call,exec}=setup(t);Object.assign(env,owner);
   const cassette=path.join(import.meta.dirname,'fixtures/cassettes/default');
   const a=JSON.parse(call(['start','example/replay#1']));
   const log=()=>fs.readFileSync(path.join(a.run,'events.jsonl'),'utf8');
@@ -451,12 +579,19 @@ test(`every stale takeover re-dispatches missing work, a second one in the same 
   call(['explain',cassette,a.run],0,path.join(import.meta.dirname,'harness/fake-agent.mjs'));
   const first=JSON.parse(call(['next',a.run]));
   assert.deepEqual([first.action,first.phase,first.attempt],['dispatch','questions',1]);
+  let handed=commands(a.run,'questions').record;
+  const row=JSON.stringify(JSON.parse(fs.readFileSync(entriesFixture)).agents.questions[0].entry);
   // Stale at once instead of sleeping. Each caller then dies before launching
   // what it was handed: same phase, same idle minutes, same owner every time.
   env.REVIEW_STALE_MINUTES='-1';
   for(const attempt of [2,3]){
     const taken=JSON.parse(call(['start','example/replay#1']));
     assert.deepEqual([taken.action,taken.phase,taken.attempt],['dispatch','questions',attempt],`takeover ${attempt-1}`);
+    // The takeover hands out a ticket of its own, and the one before is spent.
+    const stale=exec(withVerb(handed,'ledger-row'),row);
+    assert.equal(stale.status,1,`the command handed out before takeover ${attempt-1}: ${stale.stdout}${stale.stderr}`);
+    assert.match(stale.stderr,new RegExp(`rejected: this ticket was questions's for attempt ${attempt-1}, and a later attempt replaced it`));
+    handed=commands(a.run,'questions').record;
     const before=log();
     assert.equal(JSON.parse(call(['next',a.run])).action,'wait','one dispatch per takeover');
     assert.equal(log(),before);

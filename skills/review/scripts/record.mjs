@@ -16,11 +16,20 @@
 // a name anywhere (the driver asks that way) and still answers a ticket whose
 // agent has said it is done.
 //
+// A ticket is checked when the call starts, and the entry may be a long time
+// arriving. Nothing is held between that check and the write, so in a run that
+// issues tickets the call looks again once its line is in the log, and answers
+// for where the line landed. A line after the agent's done line is not read,
+// and neither is one under a ticket that was replaced meanwhile: that call is
+// rejected, though its line stays in the log, where nothing reads it. A call
+// that prints `recorded` or `withdrew` wrote a line that is part of what its
+// attempt hands in.
+//
 // A call validates the entry against the run (the agent's assigned rows, the
 // questions manifest, evidence paths, the merged candidates), appends one line
 // to work/entries/<id>.jsonl, and prints `recorded <verb> <key>` and what is
 // still open (`open: rows 3 and 5 still need a decision`, or `open: nothing`).
-// A rejected call records nothing: each reason goes to stderr as
+// A call rejected for its entry records nothing: each reason goes to stderr as
 // `rejected: ...`, the open work to stdout, exit 1. `withdraw` takes
 // {"verb", "key"} and removes an entry from the render; a newer entry for the
 // same key replaces the older. History is never rewritten.
@@ -39,7 +48,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_ID, ALL_VERBS, VERBS, describeKey, entriesPath, openWork, roleOf, validate } from './entries.mjs';
-import { resolve, takesTickets } from './tickets.mjs';
+import { handInOne, resolve, takesTickets, unread } from './tickets.mjs';
 
 const USAGE = [
   'usage: record.mjs <verb> <run> --ticket <ticket>   (entry as JSON on stdin)',
@@ -60,13 +69,13 @@ function main(argv) {
   if (!fs.existsSync(run)) { console.error(`record: run ${run} does not exist`); return 2; }
 
   try {
-    // The ticket a stored line carries, in a run that issues them.
-    let stamp;
+    // Who holds the ticket, in a run that issues them.
+    let holder;
     if (ticket !== undefined) {
       const t = resolve(run, ticket);
       if (t.refused && !(verb === 'status' && t.why === 'done')) { console.error(`rejected: ${t.refused}`); return 1; }
-      agent = t.holder.agent;
-      stamp = t.holder.ticket;
+      holder = t.holder;
+      agent = holder.agent;
     } else if (verb !== 'status' && takesTickets(run)) {
       console.error('rejected: this run takes a ticket, not an agent name; run the record command from your prompt exactly as it is written there');
       return 1;
@@ -88,9 +97,19 @@ function main(argv) {
 
     const v = validate(run, agent, role, verb, entry);
     if (v.errors) return reject(run, agent, role, v.errors);
-    const file = entriesPath(run, agent);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${JSON.stringify({ verb, key: v.key, entry, ...(stamp ? { ticket: stamp } : {}) })}\n`);
+    const stored = { verb, key: v.key, entry };
+    if (holder) {
+      // The ticket was good when this call was checked, and the entry may have
+      // been a long time arriving. Nothing is held between that check and this
+      // write, so look again now that the line is in the log, and answer for
+      // where it landed: never "recorded" for a line that is not read.
+      const late = unread(run, ticket, handInOne(run, holder, stored));
+      if (late) { console.error(`rejected: ${late}`); return 1; }
+    } else {
+      const file = entriesPath(run, agent);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.appendFileSync(file, `${JSON.stringify(stored)}\n`);
+    }
     const what = verb === 'withdraw' ? `withdrew ${entry.verb} ${describeKey(entry.verb, entry.key)}` : `recorded ${verb} ${describeKey(verb, v.key)}`;
     console.log(what.trimEnd());
     console.log(say(openWork(run, agent, role)));

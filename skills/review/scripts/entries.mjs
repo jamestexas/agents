@@ -10,7 +10,8 @@
 // run that issues tickets (tickets.mjs) each line also carries the "ticket"
 // its call was made under, and only the agent's current ticket's lines are
 // read: what a replaced attempt wrote is not this attempt's work. The agent's
-// done call adds one more line there, {"done": true}, which is not an entry.
+// done call adds one more line there, {"done": true}, which is not an entry:
+// it closes the log, and nothing written after it is read.
 //
 // Roles come from the agent id: `questions`, `refute` and `triage` are fixed;
 // a reader is any id work/assignments.json lists under `readers`, with the
@@ -31,7 +32,7 @@ import { splitCells } from './cells.mjs';
 import { parseCandidates } from './passthrough.mjs';
 import { reviewRefutations } from './runstate.mjs';
 import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
-import { current, logPath } from './tickets.mjs';
+import { current, handedIn, logPath } from './tickets.mjs';
 
 export const AGENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -158,21 +159,32 @@ function citedInText(run, text, probes) {
 
 // ── stored entries ─────────────────────────────────────────────────────────
 
-/** The agent's live entries: verb → Map(String(key) → {key, entry}). */
+/**
+ * The agent's live entries: verb → Map(String(key) → {key, entry}).
+ *
+ * A run that issues tickets reads the log as the agent's current ticket handed
+ * it in (tickets.mjs): the lines under that ticket, up to its done line. So a
+ * finished agent's entries are the same for every reader, whenever it reads.
+ * A run without tickets reads every line: all of them are this agent's.
+ */
 export function load(run, agent) {
-  const text = readText(entriesPath(run, agent)) ?? '';
   const state = new Map();
   const of = (verb) => { if (!state.has(verb)) state.set(verb, new Map()); return state.get(verb); };
-  // undefined: the run issues no tickets, so every line is this agent's.
+  const take = (rec) => {
+    if (rec.verb === 'withdraw') of(rec.entry.verb).delete(String(rec.entry.key));
+    else of(rec.verb).set(String(rec.key), { key: rec.key, entry: rec.entry });
+  };
   const holder = current(run, agent);
-  const mine = holder === undefined ? undefined : holder?.ticket ?? null;
-  text.split('\n').forEach((line, i) => {
+  if (holder !== undefined) {
+    // null: the run issues tickets and this agent holds none, so nothing is its.
+    for (const rec of holder ? handedIn(run, holder) : []) take(rec);
+    return state;
+  }
+  (readText(entriesPath(run, agent)) ?? '').split('\n').forEach((line, i) => {
     if (!line.trim()) return;
     let rec;
     try { rec = JSON.parse(line); } catch { throw new Error(`work/entries/${agent}.jsonl line ${i + 1} is not JSON`); }
-    if (rec.done === true || (mine !== undefined && rec.ticket !== mine)) return;
-    if (rec.verb === 'withdraw') of(rec.entry.verb).delete(String(rec.entry.key));
-    else of(rec.verb).set(String(rec.key), { key: rec.key, entry: rec.entry });
+    take(rec);
   });
   return state;
 }

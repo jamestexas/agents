@@ -44,9 +44,11 @@ prompt describes, a script parses it afterwards, and a slip surfaces at a
 gate once the agent has gone. Q05 is the same hazard one step later: the
 orchestrator edits a file that a script then rebuilds.
 
-Three gaps remain. A scratch run of the default cassette shows the first two:
+Three gaps remained when this was written. A scratch run of the default
+cassette showed the first two, and the ticket below has since closed both for
+a driven run:
 
-| Call | Result today |
+| Call | Result before the ticket |
 | --- | --- |
 | `reader-git` records a decision for row 6, which is `reader-pr`'s | refused: `row 6 is not assigned to reader-git` |
 | The same process passes `--agent reader-pr` | recorded |
@@ -84,7 +86,7 @@ dependency that every session must have configured before it starts. One can
 be generated from the same contract later.
 
 **Landed: the ticket**, as `scripts/tickets.mjs`, for the four agents that
-record entries. Three things differ from the wording above.
+record entries. It differs from the wording above in these ways.
 
 - *The ticket is not one of the attempt's owned files.* Tickets are lines in
   one append-only file, and the newest line for an agent is its ticket. A
@@ -99,11 +101,27 @@ record entries. Three things differ from the wording above.
 - *Every line carries its ticket, and only the current ticket's lines are
   read.* Refusing a call covers a caller that is checked after the retry. This
   covers one that was checked just before it and writes just after.
+- *The done line closes the log.* Nothing written after it is read, so what a
+  finished agent handed in is the same for every reader, whenever it reads. An
+  independent review of the first version found why this is needed: the
+  driver checked status in one read and rendered from another, and a
+  withdrawal that landed between the two closed the phase on entries that no
+  longer passed.
+- *A recording call looks again after it has written.* Its ticket is checked
+  when it starts, and its entry may be a long time arriving, so it answers for
+  where its line landed: rejected when that is after the done line, or under
+  a ticket replaced meanwhile. Each line carries an id of its own, so the
+  call finds its own line and not another that reads the same.
+- *The done call is not refused once its agent is done.* Run again, it changes
+  nothing and gives the same answer, and so does asking for status. Only
+  recording is refused.
 
 One case found on the way: when a required phase misses twice the planner
 ends the run and leaves the phase marked as running, so "the phase is open"
 is not enough to accept a call. A ticket is also refused once the run has
 ended.
+
+What stays open is listed in [the adapter contract](../adapter/README.md).
 
 ### The contract is review's; the recorder need not be
 
