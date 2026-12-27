@@ -328,6 +328,28 @@ test('agent ids are names, not paths, and need a role in this run', (t) => {
   assert.equal(ctx.exists('work/entries/reader-zzz.jsonl'), false);
 });
 
+test('a run that issues no tickets takes a name and refuses a ticket; a call names its caller one way only', (t) => {
+  const ctx = setup(t);
+  const rec = path.join(scripts, 'record.mjs');
+  const row = fixture.agents.questions[0].entry;
+  // Nothing drives this run, so nothing issued a ticket: a name is all there is.
+  assert.equal(ctx.exists('work/tickets.jsonl'), false);
+  ctx.record('questions', 'ledger-row', row);
+  assert.doesNotMatch(ctx.entriesOf('questions'), /"ticket"/, 'a line recorded under a name carries no ticket');
+  const before = ctx.entriesOf('questions');
+  const ticketed = ctx.node(rec, ['ledger-row', ctx.run, '--ticket', '0'.repeat(16)], JSON.stringify({ ...row, row: 2 }));
+  assert.equal(ticketed.status, 1, ticketed.stderr);
+  assert.match(ticketed.stderr, /rejected: this run has issued no tickets/);
+  assert.equal(ticketed.stdout, '');
+  for (const flags of [['--agent', 'questions', '--ticket', '0'.repeat(16)], ['--ticket'], []]) {
+    assert.equal(ctx.node(rec, ['ledger-row', ctx.run, ...flags], JSON.stringify(row)).status, 2, flags.join(' '));
+  }
+  const asked = ctx.node(rec, ['status', ctx.run, '--ticket', '0'.repeat(16)]);
+  assert.equal(asked.status, 1);
+  assert.match(asked.stderr, /rejected: this run has issued no tickets/);
+  assert.equal(ctx.entriesOf('questions'), before);
+});
+
 test('usage errors exit 2', (t) => {
   const ctx = setup(t);
   const rec = path.join(scripts, 'record.mjs');

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawnSync} from 'node:child_process';
+import {current,saidDone} from '../scripts/tickets.mjs';
 export const skill = path.resolve(import.meta.dirname,'..');
 export const read = p => fs.existsSync(p) ? fs.readFileSync(p,'utf8') : null;
 export const json = p => {const t=read(p); return t===null ? null : JSON.parse(t);};
@@ -19,8 +20,12 @@ export const script=(name,args,options)=>command([process.execPath,path.join(ski
 export const state=(run,...args)=>script('state.mjs',[run,...args]);
 export const events=run=>(read(path.join(run,'events.jsonl'))??'').split('\n').filter(Boolean).map(JSON.parse);
 export function record(run,op,value){script('state.mjs',[run,op],{input:JSON.stringify(value)});}
-// A structured agent has finished when it said so (ready.mjs) and its entries
-// still pass status. Status alone passes mid-stream; the marker alone could be
-// stale. Neither rendered markdown nor either half stands in for both.
-export const readyFile=(run,agent)=>path.join(run,'work/entries-ready',agent);
-export const finished=(run,agent)=>fs.existsSync(readyFile(run,agent))&&script('record.mjs',['status',run,'--agent',agent],{accept:[0,1]}).status===0;
+// A structured agent has finished when it said so (ready.mjs, under the ticket
+// it holds now) and its entries still pass status. Status alone passes
+// mid-stream. Having said so alone is not enough either, and only the current
+// ticket's done line says so: a replaced attempt's does not. Neither rendered
+// markdown nor either half stands in for both.
+export const finished=(run,agent)=>{
+  const holder=current(run,agent);
+  return !!holder&&saidDone(run,holder)&&script('record.mjs',['status',run,'--agent',agent],{accept:[0,1]}).status===0;
+};

@@ -6,7 +6,11 @@
 // Storage: one append-only file per agent, work/entries/<agent>.jsonl, one
 // line per accepted call: {"verb", "key", "entry"}. A newer line for the same
 // verb and key replaces the older one in the render (it keeps the older one's
-// position); a `withdraw` line removes the key. Nothing rewrites a line.
+// position); a `withdraw` line removes the key. Nothing rewrites a line. In a
+// run that issues tickets (tickets.mjs) each line also carries the "ticket"
+// its call was made under, and only the agent's current ticket's lines are
+// read: what a replaced attempt wrote is not this attempt's work. The agent's
+// done call adds one more line there, {"done": true}, which is not an entry.
 //
 // Roles come from the agent id: `questions`, `refute` and `triage` are fixed;
 // a reader is any id work/assignments.json lists under `readers`, with the
@@ -27,6 +31,7 @@ import { splitCells } from './cells.mjs';
 import { parseCandidates } from './passthrough.mjs';
 import { reviewRefutations } from './runstate.mjs';
 import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
+import { current, logPath } from './tickets.mjs';
 
 export const AGENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 
@@ -74,7 +79,7 @@ const isRowNum = (v) => Number.isInteger(v) && v >= 1;
 export const list = (xs) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
 const counted = (n, one, many) => (n === 1 ? one : many);
 
-export const entriesPath = (run, agent) => path.join(run, 'work', 'entries', `${agent}.jsonl`);
+export const entriesPath = logPath;
 
 // ── the run's inputs ───────────────────────────────────────────────────────
 
@@ -158,10 +163,14 @@ export function load(run, agent) {
   const text = readText(entriesPath(run, agent)) ?? '';
   const state = new Map();
   const of = (verb) => { if (!state.has(verb)) state.set(verb, new Map()); return state.get(verb); };
+  // undefined: the run issues no tickets, so every line is this agent's.
+  const holder = current(run, agent);
+  const mine = holder === undefined ? undefined : holder?.ticket ?? null;
   text.split('\n').forEach((line, i) => {
     if (!line.trim()) return;
     let rec;
     try { rec = JSON.parse(line); } catch { throw new Error(`work/entries/${agent}.jsonl line ${i + 1} is not JSON`); }
+    if (rec.done === true || (mine !== undefined && rec.ticket !== mine)) return;
     if (rec.verb === 'withdraw') of(rec.entry.verb).delete(String(rec.entry.key));
     else of(rec.verb).set(String(rec.key), { key: rec.key, entry: rec.entry });
   });

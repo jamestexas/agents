@@ -17,8 +17,26 @@ function setup(t) {
     const r=spawnSync(process.execPath,[file,...args],{cwd:path.join(dir,'clone'),env,encoding:'utf8',input});
     assert.equal(r.status,code,`${r.stdout}\n${r.stderr}`); return r.stdout;
   };
-  return {dir,env,call};
+  // A whole argv as given, for the calls whose refusal a test reads.
+  const exec=(argv,input)=>spawnSync(argv[0],argv.slice(1),{cwd:path.join(dir,'clone'),env,encoding:'utf8',input});
+  return {dir,env,call,exec};
 }
+// The agent's only source for its commands is the prompt it was handed.
+const promptArgvs=(run,agent)=>fs.readFileSync(path.join(run,`work/prompts/${agent}.md`),'utf8').split('\n')
+  .flatMap(line=>{try{const v=JSON.parse(line);return Array.isArray(v)?[v]:[];}catch{return [];}});
+function commands(run,agent){
+  const of=name=>{
+    const argv=promptArgvs(run,agent).find(v=>path.basename(v[1]??'')===name);
+    assert.ok(argv,`${agent}'s prompt carries a ${name} argv`);
+    assert.equal(argv[0],process.execPath);
+    return argv;
+  };
+  return {record:of('record.mjs'),ready:of('ready.mjs')};
+}
+const withVerb=(argv,verb)=>argv.map(x=>x==='VERB'?verb:x);
+const later=(iso,seconds)=>new Date(Date.parse(iso)+seconds*1000).toISOString();
+const entriesFixture=path.join(import.meta.dirname,'fixtures/entries/default.json');
+const fakeEntries=path.join(import.meta.dirname,'harness/fake-entries.mjs');
 test('start records evidence dispatch; repeated next waits without another event',t=>{
   const {dir,call}=setup(t);
   const a=JSON.parse(call(['start','example/replay#1','full']));
@@ -146,10 +164,9 @@ test('structured completion ignores stale markdown and renders only complete ent
   call(['questions',cassette,a.run],0,path.join(harness,'fake-agent.mjs'));
   const wait=JSON.parse(call(['next',a.run]));assert.equal(wait.action,'wait');assert.equal(wait.phase,'questions');
   assert.ok(wait.argv.some(x=>x.endsWith('/wait.mjs')));
-  const fixture=JSON.parse(fs.readFileSync(path.join(import.meta.dirname,'fixtures/entries/default.json')));
-  const record=path.resolve(import.meta.dirname,'../scripts/record.mjs');
-  for(const entry of fixture.agents.questions)call([entry.verb,a.run,'--agent','questions'],0,record,JSON.stringify(entry.entry));
-  call([a.run,'--agent','questions'],0,path.resolve(import.meta.dirname,'../adapter/ready.mjs'));
+  const fixture=JSON.parse(fs.readFileSync(entriesFixture));
+  // The agent records and finishes through the commands in its own prompt.
+  call(['questions',entriesFixture,a.run],0,fakeEntries);
   const settle=JSON.parse(call(['next',a.run]));assert.equal(settle.phase,'settle');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(a.run,'work/assignments.json'))),fixture.assignments);
 });
@@ -160,23 +177,20 @@ function atQuestions(t){
   call([path.join(import.meta.dirname,'fixtures/cassettes/default'),a.run],0,path.join(import.meta.dirname,'harness/fake-evidence.mjs'));
   assert.equal(JSON.parse(call(['next',a.run])).phase,'explain');
   const dispatch=JSON.parse(call(['next',a.run]));assert.equal(dispatch.phase,'questions');
-  const fixture=JSON.parse(fs.readFileSync(path.join(import.meta.dirname,'fixtures/entries/default.json')));
+  const fixture=JSON.parse(fs.readFileSync(entriesFixture));
   const recordCLI=path.resolve(import.meta.dirname,'../scripts/record.mjs');
-  const record=(agent,{verb,entry},code=0)=>call([verb,a.run,'--agent',agent],code,recordCLI,JSON.stringify(entry));
+  // An agent's calls are the argvs in its prompt as it stands now; a test that
+  // needs an earlier attempt's commands keeps what `cmds` returned then.
+  const cmds=agent=>commands(a.run,agent);
+  const recordWith=(argv,{verb,entry},code=0)=>{const v=withVerb(argv,verb);return call(v.slice(2),code,v[1],JSON.stringify(entry));};
+  const record=(agent,entry,code=0)=>recordWith(cmds(agent).record,entry,code);
+  const ready=(agent,code=0)=>{const argv=cmds(agent).ready;return call(argv.slice(2),code,argv[1]);};
+  // The adapter's own read; it names the agent, as wait.mjs does.
   const status=(agent,code)=>call(['status',a.run,'--agent',agent],code,recordCLI);
-  // The agent's only source for its commands is the prompt it was handed.
-  const argvs=agent=>fs.readFileSync(path.join(a.run,`work/prompts/${agent}.md`),'utf8').split('\n')
-    .flatMap(line=>{try{const v=JSON.parse(line);return Array.isArray(v)?[v]:[];}catch{return [];}});
-  const ready=(agent,code=0)=>{
-    const argv=argvs(agent).find(v=>path.basename(v[1]??'')==='ready.mjs');
-    assert.ok(argv,`${agent}'s prompt carries a ready argv`);
-    assert.equal(argv[0],process.execPath);
-    return call(argv.slice(2),code,argv[1]);
-  };
   const next=()=>JSON.parse(call(['next',a.run]));
   const wait=(code,...agents)=>call([a.run,'0',...agents],code,path.resolve(import.meta.dirname,'../adapter/wait.mjs'));
   const ledgerRows=()=>(fs.existsSync(path.join(a.run,'work/ledger.md'))?fs.readFileSync(path.join(a.run,'work/ledger.md'),'utf8'):'').split('\n').filter(l=>/^\|\s*\d+\s*\|/.test(l)).length;
-  return {...ctx,run:a.run,dispatch,fixture,record,status,ready,next,wait,ledgerRows,argvs};
+  return {...ctx,run:a.run,dispatch,fixture,record,recordWith,status,ready,next,wait,ledgerRows,cmds};
 }
 test('a structured phase closes on the agent\'s ready step, not when status first passes',t=>{
   const {run,fixture,record,status,ready,next,wait,ledgerRows}=atQuestions(t);
@@ -198,31 +212,207 @@ test('a structured phase closes on the agent\'s ready step, not when status firs
   assert.equal(ledgerRows(),rows.length,'every recorded row reaches the ledger');
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(run,'work/assignments.json'))),fixture.assignments);
 });
-test('ready refuses open work, and a stray marker cannot stand in for complete entries',t=>{
+test('ready refuses open work, and nothing but the agent\'s own done call says it is done',t=>{
   const {run,fixture,record,ready,next,wait}=atQuestions(t);
-  const marker=path.join(run,'work/entries-ready/questions');
-  record('questions',fixture.agents.questions[0]);
+  const rows=fixture.agents.questions,log=path.join(run,'work/entries/questions.jsonl');
+  const lines=()=>fs.readFileSync(log,'utf8').split('\n').filter(Boolean);
+  record('questions',rows[0]);
   assert.match(ready('questions',1),/open: /);
-  assert.ok(!fs.existsSync(marker),'no marker while work is open');
-  fs.mkdirSync(path.dirname(marker),{recursive:true});fs.writeFileSync(marker,'');
+  assert.equal(lines().length,1,'nothing says done while work is open');
+  // A done line that no ticket of the agent's wrote says nothing: a bare one,
+  // one under a ticket this run never issued, and the marker file this step
+  // used to write are all in place here.
+  fs.appendFileSync(log,`{"done":true}\n{"done":true,"ticket":"${'0'.repeat(16)}"}\n`);
+  fs.mkdirSync(path.join(run,'work/entries-ready'),{recursive:true});fs.writeFileSync(path.join(run,'work/entries-ready/questions'),'ready\n');
+  for(const row of rows.slice(1))record('questions',row);
+  // Status passes now, and the agent has not said it is done.
   wait(3,'questions');
-  assert.equal(next().action,'wait');
-  fs.rmSync(marker);
-  for(const row of fixture.agents.questions.slice(1))record('questions',row);
-  ready('questions');
-  assert.ok(fs.existsSync(marker));
-  // A withdrawal after ready reopens the work: the marker alone is not enough.
+  assert.equal(next().action,'wait','only the agent\'s own done call closes its phase');
+  // The bytes a withdrawal writes, kept for later.
   record('questions',{verb:'withdraw',entry:{verb:'ledger-row',key:2}});
+  const withdrawal=lines().at(-1);
+  record('questions',rows[1]);
+  ready('questions');
+  wait(0,'questions');
+  // Having said done is not enough alone either. A withdrawal that was checked
+  // before the done call and lands after it leaves the entries failing status,
+  // and that keeps the phase open.
+  fs.appendFileSync(log,`${withdrawal}\n`);
   wait(3,'questions');
   assert.equal(next().action,'wait');
 });
-test('ready is scoped to one agent of the run and writes nothing for anyone else',t=>{
-  const {run,argvs,call}=atQuestions(t);
-  const cli=argvs('questions').find(v=>path.basename(v[1]??'')==='ready.mjs')?.[1];
-  assert.ok(cli,'the prompt carries a ready argv');
-  for(const [args,code] of [[[run,'--agent','../escape'],2],[[run,'--agent','nobody'],1],[[run],2],[[run,'--agent','questions','extra'],2]])call(args,code,cli);
-  assert.ok(!fs.existsSync(path.join(run,'work/entries-ready')));
+test('the done call takes the ticket from the prompt and nothing else, and writes nothing when refused',t=>{
+  const {run,cmds,exec}=atQuestions(t);
+  const ready=cmds('questions').ready;const [node,cli]=ready;
+  for(const [args,code] of [
+    [[run,'--agent','questions'],2],          // a name is not a ticket
+    [[run,'--ticket','../escape'],1],
+    [[run,'--ticket','0'.repeat(16)],1],      // well formed, never issued
+    [[run],2],
+    [[...ready.slice(2),'extra'],2],
+  ]){const r=exec([node,cli,...args]);assert.equal(r.status,code,`${args.slice(1).join(' ')}: ${r.stdout}${r.stderr}`);}
+  assert.ok(!fs.existsSync(path.join(run,'work/entries')),'no refused call wrote a done line');
   assert.ok(!fs.existsSync(path.join(run,'work/escape')));
+  assert.deepEqual(ready.slice(2,4),[run,'--ticket'],'the prompt\'s done command carries a ticket');
+});
+// The three gaps the ticket closes (docs/stage1-proposals.md): the name was the
+// caller's word, nothing closed after "done", and a retry's predecessor could
+// still write (Q16). Each call below was accepted before.
+test('a driven run takes tickets from its start: a name is refused before any agent is dispatched',t=>{
+  const {call,exec}=setup(t);
+  const a=JSON.parse(call(['start','example/replay#1']));
+  const row=JSON.parse(fs.readFileSync(entriesFixture)).agents.questions[0].entry;
+  const r=exec([process.execPath,path.resolve(import.meta.dirname,'../scripts/record.mjs'),'ledger-row',a.run,'--agent','questions'],JSON.stringify(row));
+  assert.equal(r.status,1,r.stdout+r.stderr);
+  assert.match(r.stderr,/rejected: this run takes a ticket, not an agent name/);
+  assert.ok(!fs.existsSync(path.join(a.run,'work/entries')));
+});
+test('a recording call is tied to the ticket in the caller\'s own prompt, not to a name it passes',t=>{
+  const {run,fixture,record,ready,next,cmds,exec}=atQuestions(t);
+  for(const row of fixture.agents.questions)record('questions',row);
+  ready('questions');
+  const settle=next();assert.equal(settle.phase,'settle');
+  const git=cmds('reader-git'),pr=cmds('reader-pr');
+  const say=JSON.stringify(fixture.agents['reader-pr'].find(c=>c.verb==='decide'&&c.entry.row===6).entry);
+  // Under its own command reader-git cannot answer reader-pr's row...
+  const own=exec(withVerb(git.record,'decide'),say);
+  assert.equal(own.status,1);assert.match(own.stderr,/row 6 is not assigned to reader-git/);
+  // ...and it cannot borrow reader-pr's name instead.
+  const named=exec([git.record[0],git.record[1],'decide',run,'--agent','reader-pr'],say);
+  assert.equal(named.status,1,`a name in place of the ticket: ${named.stdout}${named.stderr}`);
+  assert.match(named.stderr,/rejected: .*ticket/);
+  // A ticket nobody was issued is refused too, and the refusal says what to do.
+  const forged=exec([git.record[0],git.record[1],'decide',run,'--ticket','0'.repeat(16)],say);
+  assert.equal(forged.status,1,forged.stdout+forged.stderr);
+  assert.match(forged.stderr,/rejected: .*not a ticket this run issued.*exactly/);
+  assert.ok(!fs.existsSync(path.join(run,'work/entries/reader-pr.jsonl')),'nothing was recorded for reader-pr');
+  // reader-pr's own command records the same entry.
+  assert.match(exec(withVerb(pr.record,'decide'),say).stdout,/recorded decide row 6/);
+  const tickets=settle.agents.map(({id})=>{
+    const c=cmds(id);
+    assert.deepEqual([c.record.at(-2),c.ready.at(-2)],['--ticket','--ticket'],`${id}'s commands carry a ticket`);
+    assert.equal(c.record.at(-1),c.ready.at(-1),`${id} has one ticket for both commands`);
+    assert.ok(!c.record.includes('--agent')&&!c.ready.includes('--agent'));
+    return c.record.at(-1);
+  });
+  assert.equal(new Set(tickets).size,settle.agents.length,'each reader has its own ticket');
+});
+test('after an agent says it is done its ticket is spent: nothing more is recorded or withdrawn',t=>{
+  const {run,fixture,record,ready,next,cmds,exec}=atQuestions(t);
+  const rows=fixture.agents.questions;
+  for(const row of rows)record('questions',row);
+  assert.match(ready('questions'),/complete/);
+  const entries=path.join(run,'work/entries/questions.jsonl');
+  const before=fs.readFileSync(entries,'utf8');
+  const mine=cmds('questions');
+  for(const [verb,entry] of [['ledger-row',{...rows[0].entry,question:'Changed after done?'}],['withdraw',{verb:'ledger-row',key:2}]]){
+    const r=exec(withVerb(mine.record,verb),JSON.stringify(entry));
+    assert.equal(r.status,1,`${verb} after done: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr,/rejected: .*done/);
+    assert.equal(r.stdout,'','a spent ticket is told nothing about the entries');
+  }
+  // Saying done again changes nothing and gets the same answer, and so does asking.
+  for(const argv of [mine.ready,withVerb(mine.record,'status')]){
+    const again=exec(argv);
+    assert.equal(again.status,0,again.stderr);assert.match(again.stdout,/complete/);
+  }
+  assert.equal(fs.readFileSync(entries,'utf8'),before,'the log is as it was handed in');
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.doesNotMatch(fs.readFileSync(path.join(run,'work/ledger.md'),'utf8'),/Changed after done/);
+});
+test('a retry replaces the ticket: the old attempt\'s calls are refused and only the new attempt\'s are read',t=>{
+  const {run,env,fixture,next,cmds,exec,recordWith,ledgerRows}=atQuestions(t);
+  const rows=fixture.agents.questions,old=cmds('questions');
+  recordWith(old.record,rows[0]);               // attempt 1 got one row in, then went quiet
+  env.REVIEW_NOW=later(env.REVIEW_NOW,1801);
+  const retry=next();assert.deepEqual([retry.action,retry.phase,retry.attempt],['dispatch','questions',2]);
+  const entries=path.join(run,'work/entries/questions.jsonl');
+  assert.ok(!fs.existsSync(entries),'the retry starts from nothing');
+  // The old attempt wakes up and carries on with the command it was handed.
+  const late=exec(withVerb(old.record,'ledger-row'),JSON.stringify(rows[1].entry));
+  assert.equal(late.status,1,`the replaced attempt's call: ${late.stdout}${late.stderr}`);
+  assert.match(late.stderr,/rejected: .*replaced/);
+  for(const argv of [old.ready,withVerb(old.record,'status')]){
+    const r=exec(argv);
+    assert.equal(r.status,1,r.stdout+r.stderr);assert.match(r.stderr,/rejected: .*replaced/);
+    assert.equal(r.stdout,'','a replaced ticket is told nothing about the new attempt');
+  }
+  assert.ok(!fs.existsSync(entries),'it wrote nothing');
+  const now=cmds('questions');
+  assert.notDeepEqual(now.record,old.record,'the retry is handed a command of its own');
+  for(const row of rows)recordWith(now.record,row);
+  assert.equal(exec(now.ready).status,0);
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.equal(ledgerRows(),rows.length);
+});
+test('what a replaced attempt writes after the retry cleared its log is not read, and its done line closes nothing',t=>{
+  const {run,env,fixture,next,wait,cmds,exec,recordWith,ledgerRows}=atQuestions(t);
+  const rows=fixture.agents.questions,old=cmds('questions');
+  const entries=path.join(run,'work/entries/questions.jsonl');
+  // Attempt 1 records every row, marked so it can be told apart, and says it is done...
+  for(const row of rows)recordWith(old.record,{...row,entry:{...row.entry,question:`STALE ${row.entry.question}`}});
+  assert.equal(exec(old.ready).status,0);
+  // ...but none of it has reached the run yet: these are the bytes its calls
+  // write, held back the way a slow call is.
+  const late=fs.readFileSync(entries,'utf8');
+  assert.match(late,/"done":true/);
+  fs.rmSync(entries);
+  env.REVIEW_NOW=later(env.REVIEW_NOW,1801);
+  const retry=next();assert.deepEqual([retry.action,retry.phase,retry.attempt],['dispatch','questions',2]);
+  // They land now, after the clean-up before the retry: the late writer of Q16.
+  fs.mkdirSync(path.dirname(entries),{recursive:true});fs.appendFileSync(entries,late);
+  wait(3,'questions');
+  assert.equal(next().action,'wait','a replaced attempt cannot close the retry\'s phase');
+  // The retry asks four questions where the first attempt asked six. Status
+  // passes on its four, and the only done line is still the replaced attempt's.
+  const now=cmds('questions');
+  for(const row of rows.slice(0,4))recordWith(now.record,row);
+  wait(3,'questions');
+  assert.equal(next().action,'wait','the retry has not said it is done');
+  assert.equal(exec(now.ready).status,0);
+  const settle=next();assert.deepEqual([settle.action,settle.phase],['dispatch','settle']);
+  assert.equal(ledgerRows(),4,'the ledger is the retry\'s, with none of the replaced attempt\'s rows');
+  assert.doesNotMatch(fs.readFileSync(path.join(run,'work/ledger.md'),'utf8'),/STALE/);
+});
+test('once a phase has closed, a ticket issued for it is refused',t=>{
+  const {run,env,fixture,record,ready,next,cmds,exec,recordWith,call}=atQuestions(t);
+  for(const row of fixture.agents.questions)record('questions',row);
+  ready('questions');
+  const settle=next();assert.equal(settle.phase,'settle');
+  for(const id of ['reader-git','reader-probes'])call([id,entriesFixture,run],0,fakeEntries);
+  // reader-pr misses twice, and the second miss closes settle with gaps.
+  env.REVIEW_NOW=later(env.REVIEW_NOW,2701);
+  const retry=next();assert.deepEqual([retry.action,retry.phase,retry.agents.map(a=>a.id)],['dispatch','settle',['reader-pr']]);
+  const pr=cmds('reader-pr');
+  const [first,second]=fixture.agents['reader-pr'].filter(c=>c.verb==='decide');
+  recordWith(pr.record,first);                  // one row in time; it never says done
+  env.REVIEW_NOW=later(env.REVIEW_NOW,2701);
+  const after=next();assert.deepEqual([after.action,after.phase],['dispatch','refute'],after.reason);
+  const entries=path.join(run,'work/entries/reader-pr.jsonl'),before=fs.readFileSync(entries,'utf8');
+  const late=exec(withVerb(pr.record,'decide'),JSON.stringify(second.entry));
+  assert.equal(late.status,1,`a call after settle closed: ${late.stdout}${late.stderr}`);
+  assert.match(late.stderr,/rejected: .*settle.*closed/);
+  assert.equal(fs.readFileSync(entries,'utf8'),before);
+  const lateDone=exec(pr.ready);
+  assert.equal(lateDone.status,1,lateDone.stdout+lateDone.stderr);assert.match(lateDone.stderr,/rejected: .*settle.*closed/);
+  assert.equal(fs.readFileSync(entries,'utf8'),before,'and it is not marked done');
+});
+test('once the run has stopped, a ticket for the phase it stopped in is refused',t=>{
+  const {run,env,fixture,next,cmds,exec}=atQuestions(t);
+  // questions misses twice; it is required, so the run stops there.
+  env.REVIEW_NOW=later(env.REVIEW_NOW,1801);
+  assert.deepEqual([next().action,cmds('questions').record.at(-2)],['dispatch','--ticket']);
+  const mine=cmds('questions');
+  env.REVIEW_NOW=later(env.REVIEW_NOW,1801);
+  const stopped=next();assert.deepEqual([stopped.action,stopped.reason],['stop','questions-no-output']);
+  // The planner never closed the phase: it ended the run with the phase open.
+  assert.equal(JSON.parse(fs.readFileSync(path.join(run,'state.json'))).engine.tasks.questions.status,'running');
+  for(const argv of [withVerb(mine.record,'ledger-row'),mine.ready]){
+    const r=exec(argv,JSON.stringify(fixture.agents.questions[0].entry));
+    assert.equal(r.status,1,`a call after the run stopped: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr,/rejected: the run has ended/);
+  }
+  assert.ok(!fs.existsSync(path.join(run,'work/entries/questions.jsonl')));
 });
 // Settle through to its close: every reader records its fixture entries and readies.
 function settled(t,{question}={}){

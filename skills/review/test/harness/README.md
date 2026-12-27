@@ -57,9 +57,12 @@ one reader's decision and proves the ledger gate fails. That fixed test remains 
 
 `node test/harness/drive.mjs <shape> <temporary-directory>` drives the public
 review CLI with fake gh and isolated HOME/HUD_ROOT. Structured phases use
-`fake-entries.mjs` and the entries fixture through record.mjs, and finish as
-a real agent must, with `adapter/ready.mjs` last; explain/teach use the file
-cassette. Shape-specific prose is in cassettes/variants.json.
+`fake-entries.mjs` and the entries fixture. It acts as a real agent must: it
+takes its two commands from the prompt the driver prepared for it, the ticket
+in them included, records each entry through record.mjs, and runs
+`adapter/ready.mjs` last. It builds no command of its own, so a prompt that
+stops carrying a working command fails every driven test. Explain/teach use
+the file cassette. Shape-specific prose is in cassettes/variants.json.
 The driver writes result.json containing actions, final state, check text and
 review.md. It never executes the emitted evidence argv against GitHub.
 

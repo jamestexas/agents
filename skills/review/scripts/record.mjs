@@ -3,8 +3,18 @@
 // records each entry through it instead of writing its output file; code
 // keeps storage, order and completeness (entries.mjs has the contract).
 //
-//   record.mjs <verb> <run> --agent <id>     the entry is one JSON object on stdin
-//   record.mjs status <run> --agent <id>
+//   record.mjs <verb> <run> --ticket <ticket>   the entry is one JSON object on stdin
+//   record.mjs <verb> <run> --agent <id>        the same, in a run that issues no tickets
+//   record.mjs status <run> --ticket <ticket> | --agent <id>
+//
+// Who is calling: in a run review.mjs drives, the caller is named by the
+// ticket in its own prompt (tickets.mjs), never by a name it passes. A ticket
+// that is not the newest issued to its agent, whose agent has said it is done,
+// or whose phase has closed is refused, and so is a name in place of one. A
+// run that issues no tickets (this command driven by hand, or by its own
+// tests) takes `--agent`, as before. `status` writes nothing, so it also takes
+// a name anywhere (the driver asks that way) and still answers a ticket whose
+// agent has said it is done.
 //
 // A call validates the entry against the run (the agent's assigned rows, the
 // questions manifest, evidence paths, the merged candidates), appends one line
@@ -21,28 +31,46 @@
 // closes on the agent's own last step (adapter/ready.mjs) over a passing
 // status. Together those stand in for an output file existing.
 //
-// Isolation: a call is scoped to one agent id. It reads the run's shared
-// inputs and that agent's own entries, and prints nothing from another
-// agent's. Exit 2 on usage (unknown verb, bad agent id, missing argument).
+// Isolation: a call is scoped to one agent. It reads the run's shared inputs
+// and that agent's own entries, and prints nothing from another agent's. A
+// refused ticket is told why and nothing else. Exit 2 on usage (unknown verb,
+// bad agent id, missing argument, both or neither of --ticket and --agent).
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { AGENT_ID, ALL_VERBS, VERBS, describeKey, entriesPath, openWork, roleOf, validate } from './entries.mjs';
+import { resolve, takesTickets } from './tickets.mjs';
 
-const USAGE = 'usage: record.mjs <verb|status> <run> --agent <id>   (entry as JSON on stdin)';
+const USAGE = [
+  'usage: record.mjs <verb> <run> --ticket <ticket>   (entry as JSON on stdin)',
+  '       record.mjs <verb> <run> --agent <id>        (a run that issues no tickets)',
+  '       record.mjs status <run> --ticket <ticket> | --agent <id>',
+].join('\n');
 
 const say = (open) => (open.length ? open.map((o) => `open: ${o}`).join('\n') : 'open: nothing; status will pass');
 
 function main(argv) {
   const [verb, run, ...flags] = argv;
-  const ai = flags.indexOf('--agent');
-  const agent = ai >= 0 ? flags[ai + 1] : undefined;
-  if (!verb || !run || run.startsWith('--') || agent === undefined) { console.error(USAGE); return 2; }
+  const flag = (name) => { const i = flags.indexOf(name); return i >= 0 ? flags[i + 1] : undefined; };
+  let agent = flag('--agent');
+  const ticket = flag('--ticket');
+  if (!verb || !run || run.startsWith('--') || (agent === undefined) === (ticket === undefined)) { console.error(USAGE); return 2; }
   if (verb !== 'status' && !ALL_VERBS.has(verb)) { console.error(`record: unknown verb ${verb}; verbs are ${[...ALL_VERBS].join(', ')}, status`); console.error(USAGE); return 2; }
-  if (!AGENT_ID.test(agent)) { console.error(`record: agent id ${JSON.stringify(agent)} is not a name (lowercase letters, digits, single hyphens)`); return 2; }
+  if (agent !== undefined && !AGENT_ID.test(agent)) { console.error(`record: agent id ${JSON.stringify(agent)} is not a name (lowercase letters, digits, single hyphens)`); return 2; }
   if (!fs.existsSync(run)) { console.error(`record: run ${run} does not exist`); return 2; }
 
   try {
+    // The ticket a stored line carries, in a run that issues them.
+    let stamp;
+    if (ticket !== undefined) {
+      const t = resolve(run, ticket);
+      if (t.refused && !(verb === 'status' && t.why === 'done')) { console.error(`rejected: ${t.refused}`); return 1; }
+      agent = t.holder.agent;
+      stamp = t.holder.ticket;
+    } else if (verb !== 'status' && takesTickets(run)) {
+      console.error('rejected: this run takes a ticket, not an agent name; run the record command from your prompt exactly as it is written there');
+      return 1;
+    }
     const role = roleOf(run, agent);
     if (!role) { console.error(`rejected: ${agent} has no role in this run (questions, refute, triage, or a reader in work/assignments.json)`); return 1; }
 
@@ -62,7 +90,7 @@ function main(argv) {
     if (v.errors) return reject(run, agent, role, v.errors);
     const file = entriesPath(run, agent);
     fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.appendFileSync(file, `${JSON.stringify({ verb, key: v.key, entry })}\n`);
+    fs.appendFileSync(file, `${JSON.stringify({ verb, key: v.key, entry, ...(stamp ? { ticket: stamp } : {}) })}\n`);
     const what = verb === 'withdraw' ? `withdrew ${entry.verb} ${describeKey(entry.verb, entry.key)}` : `recorded ${verb} ${describeKey(verb, v.key)}`;
     console.log(what.trimEnd());
     console.log(say(openWork(run, agent, role)));
