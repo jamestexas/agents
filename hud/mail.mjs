@@ -50,7 +50,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { SESSION, claudeDir, hooksOff, installHooks as installMarked, sessionName } from "./claude-code.mjs";
+import { CHAT_HOOK_MARK as CHAT_MARK, SESSION, chatHookCommands, claudeDir, hooksInstalled, hooksOff, installHooks as installMarked, sessionName } from "./claude-code.mjs";
 import { hostPrefix } from "./remote/config.mjs";
 
 // Where Claude Code keeps its files, what a session is called and when a hook
@@ -839,12 +839,32 @@ async function main(argv) {
     const { defaultRoot } = await import("./tree.mjs");
     const machinery = path.dirname(fileURLToPath(import.meta.url));
     const file = path.join(claudeDir(), "settings.json");
-    const r = installHooks({ file, commands: hookCommands({ root: defaultRoot(), machinery }), dryRun });
+    // The chat-note hook comes with the mail hooks: one command a machine
+    // runs once, so neither is left out by forgetting the second.
     const out = [];
-    for (const e of r.present) out.push(`${e}: already installed`);
-    for (const e of r.added) out.push(`${e}: ${dryRun ? "would add" : "added"}`);
-    out.push(r.added.length ? `${dryRun ? "would write" : "wrote"} ${r.file}` : `${r.file} unchanged`);
+    let added = 0;
+    for (const [label, commands, mark] of [
+      ["mail", hookCommands({ root: defaultRoot(), machinery }), HOOK_MARK],
+      ["chat notes", chatHookCommands({ root: defaultRoot(), machinery }), CHAT_MARK],
+    ]) {
+      const r = installHooks({ file, commands, dryRun, mark });
+      for (const e of r.present) out.push(`${label} ${e}: already installed`);
+      for (const e of r.added) out.push(`${label} ${e}: ${dryRun ? "would add" : "added"}`);
+      added += r.added.length;
+    }
+    out.push(added ? `${dryRun ? "would write" : "wrote"} ${file}` : `${file} unchanged`);
     process.stdout.write(`${out.join("\n")}\n`);
+    return;
+  }
+  if (args[0] === "--check-hooks") {
+    const file = path.join(claudeDir(), "settings.json");
+    const r = hooksInstalled({ file, marks: { mail: HOOK_MARK, chat: CHAT_MARK } });
+    const missing = Object.entries(r.installed).filter(([, v]) => !v).map(([k]) => k);
+    if (args.includes("--json")) process.stdout.write(`${JSON.stringify({ ...r, missing })}\n`);
+    else if (r.error) process.stdout.write(`unreadable: ${r.error}\n`);
+    else if (missing.length) process.stdout.write(`missing ${missing.join(", ")}; 'hud mail --install-hooks' adds them\n`);
+    else process.stdout.write("mail and chat notes installed\n");
+    process.exitCode = r.error || missing.length ? 1 : 0;
     return;
   }
   const ctx = await context();

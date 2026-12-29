@@ -147,3 +147,44 @@ test("install adds one compact SessionStart hook, once, beside the mail hooks", 
   assert.equal(s[1].matcher, "compact");
   assert.match(s[1].hooks[0].command, />\/dev\/null 2>&1 \|\| true$/);
 });
+
+const MAIL = path.join(HERE, "..", "mail.mjs");
+
+function mailCli(args, claude, root) {
+  const env = { ...process.env, CLAUDE_CONFIG_DIR: claude, HUD_ROOT: root };
+  return spawnSync(process.execPath, [MAIL, ...args], { env, encoding: "utf8" });
+}
+
+test("hud mail --install-hooks adds the chat-note hook too, and --check-hooks says so", () => {
+  const d = tmp();
+  const claude = path.join(d, "claude");
+  const root = path.join(d, "hud");
+  fs.mkdirSync(root);
+
+  let r = mailCli(["--check-hooks"], claude, root);
+  assert.equal(r.status, 1);
+  assert.match(r.stdout, /missing mail, chat; 'hud mail --install-hooks' adds them/);
+
+  r = mailCli(["--install-hooks"], claude, root);
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /chat notes SessionStart: added/);
+  const s = JSON.parse(fs.readFileSync(path.join(claude, "settings.json"), "utf8")).hooks.SessionStart;
+  assert.deepEqual(s.map((e) => e.matcher), ["startup|resume|clear", "compact"]);
+
+  r = mailCli(["--install-hooks"], claude, root);
+  assert.match(r.stdout, /unchanged/);
+
+  r = mailCli(["--check-hooks", "--json"], claude, root);
+  assert.equal(r.status, 0);
+  assert.deepEqual(JSON.parse(r.stdout).installed, { mail: true, chat: true });
+});
+
+test("--check-hooks reports an unreadable settings file instead of calling it empty", () => {
+  const d = tmp();
+  const claude = path.join(d, "claude");
+  fs.mkdirSync(claude);
+  fs.writeFileSync(path.join(claude, "settings.json"), "{ not json");
+  const r = mailCli(["--check-hooks", "--json"], claude, d);
+  assert.equal(r.status, 1);
+  assert.ok(JSON.parse(r.stdout).error);
+});
