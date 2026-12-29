@@ -4,7 +4,8 @@
 # Subcommands:
 #   lint     Validate frontmatter of every agent + skill against Anthropic +
 #            Gemini specs (no unknown fields, valid color/model values, etc).
-#   readme   Regenerate the auto-managed sections of README.md from filesystem.
+#   readme   Regenerate the auto-managed sections of README.md from filesystem:
+#            the agent and skill tables, and the sentence that counts them.
 #   all      lint + readme (default)
 #
 # Exit non-zero on lint failure. Used by pre-commit.
@@ -264,20 +265,36 @@ replace_section() {
     mv "$tmp" "$README"
 }
 
+# How many entries the two tables hold, as the sentence the README opens its
+# "Start here" section with. It was written by hand, and stayed at 65 while the
+# tables grew to 71: nothing compared the two. Counted from the rows just
+# generated, so it cannot disagree with the tables it describes.
+gen_counts() {
+    local agents="$1" skills="$2"
+    printf 'There are %d entries in the tables below: %d agents and %d skills.\n' \
+        "$((agents + skills))" "$agents" "$skills"
+}
+
 gen_readme() {
     if ! grep -q "<!-- BEGIN: AGENTS -->" "$README"; then
         echo "❌ README.md is missing <!-- BEGIN: AGENTS --> / <!-- END: AGENTS --> markers."
         echo "   Add them where the agent table should live, then re-run."
         return 1
     fi
-    local agents_tmp skills_tmp
-    agents_tmp="$(mktemp)"; skills_tmp="$(mktemp)"
+    local agents_tmp skills_tmp counts_tmp n_agents n_skills
+    agents_tmp="$(mktemp)"; skills_tmp="$(mktemp)"; counts_tmp="$(mktemp)"
     gen_agents_table > "$agents_tmp"
     gen_skills_table > "$skills_tmp"
+    # A row is a line that opens with a linked name; the two header lines do not.
+    n_agents="$(grep -c '^| \[' "$agents_tmp" || true)"
+    n_skills="$(grep -c '^| \[' "$skills_tmp" || true)"
+    gen_counts "$n_agents" "$n_skills" > "$counts_tmp"
     replace_section AGENTS "$agents_tmp"
     replace_section SKILLS "$skills_tmp"
-    rm -f "$agents_tmp" "$skills_tmp"
-    echo "✅ Regenerated AGENTS and SKILLS sections of README.md"
+    # A README without the COUNTS markers is left as it is.
+    replace_section COUNTS "$counts_tmp"
+    rm -f "$agents_tmp" "$skills_tmp" "$counts_tmp"
+    echo "✅ Regenerated AGENTS, SKILLS and COUNTS sections of README.md"
 }
 
 # ---------------------------------------------------------------------------

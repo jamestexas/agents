@@ -1,9 +1,9 @@
 ---
 name: claim-ledger
 description: >
-  Before opening a PR, enumerate every behavior it claims — stated, callers-
-  unaffected, invariants-preserved — and tag each with the strongest evidence
-  actually held: RAN, READ, or ASSUMED with a closed-set reason. Ship the
+  Before opening a PR, enumerate every behavior it claims — stated,
+  callers-unaffected, invariants-preserved — and tag each with the strongest
+  evidence actually held: RAN, READ, or ASSUMED with a closed-set reason. Ship the
   ASSUMED residue in the PR description; log harness blockers durably. After
   review, reconcile each correctness comment against the ledger so misses
   are classified as harness / context / attention / lying-test with data,
