@@ -126,7 +126,8 @@
 #                idle session), --hook for a SessionStart hook (silent when nothing
 #                waits), --hook --event prompt|stop|start for one Claude Code
 #                session's UserPromptSubmit/Stop/SessionStart hooks,
-#                --install-hooks to add those to ~/.claude/settings.json; bare,
+#                --install-hooks to add those and the chat-note hook to
+#                ~/.claude/settings.json, --check-hooks to say which are; bare,
 #                lists and archives (mail.mjs)
 #   chat <verb>  a note per Claude Code chat under sessions/<host>/, so it
 #                syncs: note <session-id|transcript> [--name N] [--dry-run]
@@ -933,6 +934,14 @@ report_backup() {
 # the CLI is installed — and all three are the things you want a program to see
 # when the HUD is NOT answering. jq is required only on this path, so the human
 # default keeps working on a box without it.
+# The Claude Code hooks this checkout installs (mail and chat notes), as JSON;
+# null when node cannot say. A missing one is a status line, not a failure.
+hooks_json() {
+    local out
+    out="$(node "$MACHINERY_DIR/mail.mjs" --check-hooks --json 2>/dev/null)"
+    [[ -n "$out" ]] && printf '%s' "$out" || printf 'null'
+}
+
 emit_status_json() {  # port-holder pid, HTTP code, service pid
     command -v jq >/dev/null 2>&1 || die "status --json needs jq on PATH"
     local holder="$1" code="$2" pid="$3"
@@ -1065,11 +1074,13 @@ emit_status_json() {  # port-holder pid, HTTP code, service pid
         --argjson backup "$backup" \
         --argjson upstreams "$ups" \
         --argjson mail "${MAIL_ROW:-null}" \
+        --argjson hooks "$(hooks_json)" \
         '{schema: "hud-status/v1",
           generated_at: $generated_at,
           root: $root,
           stores: $stores,
           mail: $mail,
+          hooks: $hooks,
           config: {file: (if $config_file == "" then null else $config_file end),
                    found: ($config_file != ""),
                    local: (if $config_local == "" then null else $config_local end),
@@ -1153,6 +1164,7 @@ cmd_status() {
                                  elif .status == "auth-failed" then "AUTH FAILED: \(.reason)"
                                  else "\(.status | ascii_upcase): \(.reason)" end)' <<<"$MAIL_ROW"
     fi
+    printf '  hooks     %s\n' "$(node "$MACHINERY_DIR/mail.mjs" --check-hooks 2>/dev/null || true)"
     for warn in ${CONFIG_WARNS[@]+"${CONFIG_WARNS[@]}"}; do
         printf '  config!   %s\n' "$warn"
     done

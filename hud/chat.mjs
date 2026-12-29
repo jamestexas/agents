@@ -24,7 +24,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { claudeDir, hooksOff, installHooks, sessionName } from "./claude-code.mjs";
+import { CHAT_HOOK_MARK as HOOK_MARK, chatHookCommands as hookCommands, claudeDir, hooksOff, installHooks, sessionName } from "./claude-code.mjs";
 
 const MARKER = '"isCompactSummary":true';
 const NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
@@ -168,14 +168,9 @@ export function writeNote({ root, host, transcript, name = null, sessionId = nul
 
 // ------------------------------------------------------------ hook install
 
-const HOOK_MARK = "chat note --hook";
-
-export function hookCommands({ root, machinery }) {
-  const q = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
-  return {
-    SessionStart: { matcher: "compact", command: `HUD_ROOT=${q(root)} ${q(path.join(machinery, "hud"))} ${HOOK_MARK} >/dev/null 2>&1 || true` },
-  };
-}
+// The hook's command and marker live in claude-code.mjs, so `hud mail
+// --install-hooks` can add it without importing a command.
+export { CHAT_HOOK_MARK as HOOK_MARK, chatHookCommands as hookCommands } from "./claude-code.mjs";
 
 // --------------------------------------------------------------------- cli
 

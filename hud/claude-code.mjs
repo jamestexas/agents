@@ -110,6 +110,44 @@ export function installHooks({ file, commands, dryRun = false, mark }) {
   return { file, added, present, text };
 }
 
+// `hud chat note --hook`: refreshes a chat's note in the tree after each
+// compaction (chat.mjs). Here rather than there so `hud mail
+// --install-hooks`, which adds it beside the mail hooks, imports no command.
+export const CHAT_HOOK_MARK = "chat note --hook";
+
+/** The chat-note hook's settings.json entry for this checkout and tree. */
+export function chatHookCommands({ root, machinery }) {
+  const q = (s) => `'${String(s).replaceAll("'", `'\\''`)}'`;
+  return {
+    SessionStart: { matcher: "compact", command: `HUD_ROOT=${q(root)} ${q(path.join(machinery, "hud"))} ${CHAT_HOOK_MARK} >/dev/null 2>&1 || true` },
+  };
+}
+
+/**
+ * Which of the given marks have a hook in a Claude Code settings file: for
+ * each name, true when some hook command contains its mark. A file that is
+ * missing has none; one that cannot be read or parsed is an error, never a
+ * silent "none".
+ * @returns {{file: string, installed: Record<string, boolean>, error: string|null}}
+ */
+export function hooksInstalled({ file, marks }) {
+  const installed = Object.fromEntries(Object.keys(marks).map((k) => [k, false]));
+  let settings;
+  try {
+    settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch (err) {
+    if (err.code === "ENOENT") return { file, installed, error: null };
+    return { file, installed, error: `${file}: ${err.message}` };
+  }
+  const commands = [];
+  for (const list of Object.values(settings?.hooks ?? {})) {
+    if (!Array.isArray(list)) continue;
+    for (const e of list) for (const h of Array.isArray(e?.hooks) ? e.hooks : []) if (typeof h?.command === "string") commands.push(h.command);
+  }
+  for (const [k, mark] of Object.entries(marks)) installed[k] = commands.some((c) => c.includes(mark));
+  return { file, installed, error: null };
+}
+
 /**
  * Whether the mail hooks stay silent in this process: HUD_MAIL=off (the
  * loop sets it on everything it starts), or a headless Claude Code session

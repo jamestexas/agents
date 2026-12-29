@@ -923,6 +923,18 @@ it adds only `SessionStart`. An existing entry running
 `hud mail --hook --event` counts as installed, so a second run changes nothing.
 A file that is not valid JSON is left alone and reported.
 
+The same command adds the chat-note hook ([A note per chat](#a-note-per-chat)),
+under its own marker, so a machine set up once has both and a second run still
+changes nothing. To see which are in place:
+
+```
+hud mail --check-hooks          # exit 1 when one is missing or the file is unreadable
+hud mail --check-hooks --json   # {installed: {mail, chat}, missing, error}
+```
+
+`hud status` prints the same as its `hooks` line, and `hud status --json`
+carries it as `hooks`.
+
 ### No mail hooks in loop acts or headless sessions
 
 A loop's acts and every headless session get no mail hooks: the three hooks
@@ -973,8 +985,8 @@ has no summary yet, and gets no note.
 
 ```bash
 hud chat note <session-id | transcript.jsonl> [--name N] [--dry-run]
-hud chat --install-hooks --dry-run   # what it would add
-hud chat --install-hooks
+hud mail --install-hooks             # the mail hooks and this one, once
+hud chat --install-hooks             # this one alone
 ```
 
 The hook it installs is one `SessionStart` entry with the matcher `compact`,
