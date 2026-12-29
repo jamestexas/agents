@@ -134,18 +134,32 @@ SKILL.md remain unchanged. Assignments are persisted as version 1 with a
 readers map. Questions/readers/refute/triage complete on the agent's own ready
 step over a passing status, never on stale markdown and never on status alone:
 an agent passes status as soon as its required entries exist, while it is
-still recording, and closing then dropped what it recorded next. The marker
-`adapter/ready.mjs` writes is the "I am done" that writing an output file once
-used to be. The adapter then renders the entries for the existing merge and
-gates. Explain and teach remain file outputs. Retry removes the selected
-agents' entries, marker and outputs; missing readers' final partial entries
+still recording, and closing then dropped what it recorded next. The done line
+`adapter/ready.mjs` adds to the agent's log is the "I am done" that writing an
+output file once used to be. The adapter then renders the entries for the
+existing merge and gates. Explain and teach remain file outputs. Retry removes
+the selected agents' logs and outputs; missing readers' final partial entries
 merge with gaps.
+
+Those four agents are named by a ticket in their prompt, not by a name they
+pass (`scripts/tickets.mjs`). It is the first answer of
+[the stage-1 proposals](stage1-proposals.md) to land, and that note records
+where the code differs from its wording. A retry or a takeover issues the
+agent a new ticket, and only lines under the current one are read. For entries
+that closes the late-writer risk accepted above: a replaced attempt's calls
+are refused, and what it had already begun to write is not read. The done line
+closes the agent's log, so a finished agent's entries are the same for every
+reader, and a call that lands after it is told it was not read. The risk
+stands for files written directly (explain, teach), and so does the launch
+before a crash.
 
 State operations engine-start and engine append through the existing writer.
 Their additive fold fields are engine_config and engine. No generic engine
 code changed and no receipts, cancel path, locks or stronger recovery promises
-were added. The injected clock affects planner budgets; legacy state timestamps
-are normalized in the result oracle.
+were added. The ticket adds none of those either: it is two append-only files
+the adapter reads, and the planner does not know it exists. The injected clock
+affects planner budgets; legacy state timestamps are normalized in the result
+oracle.
 
 One more edit to the existing writer: an engine run's `resume` event carries
 `n`, the run's takeover count. The adapter acts on a takeover through that

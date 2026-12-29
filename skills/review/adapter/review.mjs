@@ -7,6 +7,7 @@ import {plan} from '../engine/plan.mjs';
 import {loadDefinition,jobs} from '../engine/definition.mjs';
 import {skill,read,json,write,command,script,state,events,record,finished} from './io.mjs';
 import {preparePrompt,handover} from './steps.mjs';
+import {openStore} from '../scripts/tickets.mjs';
 const stop=reason=>({action:'stop',reason});
 function parse(args) {
   const c={version:1,flags:[],mode:'default',repo_dir:process.cwd(),operator:'',project:null};
@@ -101,6 +102,9 @@ export function next(directory){
   const c=s.engine_config;
   if(['failed','abandoned'].includes(s.phase))return {...stop(s.failed??s.abandoned),run,handover_file:'work/handover.md'};
   if(s.owner?.session_id && process.env.CLAUDE_CODE_SESSION_ID!==s.owner.session_id)return stop('run belongs to another session; use start for existing stale takeover');
+  // A run driven from here takes tickets from before its first dispatch:
+  // record.mjs refuses a name once the store exists.
+  openStore(run);
   // The planner's cursor is an index into the phases selected below, so a
   // condition may only add or drop phases the cursor has not reached when it
   // is decided. fast is fixed at start. bypass is decided by init (auto-light)
@@ -124,9 +128,12 @@ export function next(directory){
         const files=p.fanout?[`work/decisions/${g.id}.md`]:p.files;
         const owned=p.fanout?[...files,`work/claims/${g.id}.jsonl`]:[...(p.owned??files)];
         const structured=['questions','settle','refute','triage'].includes(p.name);
-        const completion=structured?[`work/entries-ready/${g.id}`]:files;
-        if(structured)owned.push(`work/entries/${g.id}.jsonl`,...completion);
-        return {id:g.id,prompt_file:`work/prompts/${g.id}.md`,model:null,effort:null,files:completion,owned};
+        // A structured agent hands in through its log, and the log is what
+        // completes it: not by existing, but once the agent has said it is
+        // done under its ticket and the entries pass status (finished).
+        const handIn=`work/entries/${g.id}.jsonl`;
+        if(structured)owned.push(handIn);
+        return {id:g.id,prompt_file:`work/prompts/${g.id}.md`,model:null,effort:null,files:structured?[handIn]:files,owned};
       })};
     })};
     // The planner loads files; a call that only waits leaves this one as it is.
@@ -140,7 +147,7 @@ export function next(directory){
       // is no substitute, and neither is status passing while it still records.
       if(current.engine?.tasks?.[p.name]?.status!=='running')continue;
       for(const j of jobs(p))for(const f of j.files){
-        if(f.startsWith('work/entries-ready/')){
+        if(f.startsWith('work/entries/')){
           if(finished(run,j.id)){script('render-entries.mjs',[run,'--agent',j.id]);files.push(f);}
         }else if(f==='work/explain.ready'?fs.existsSync(path.join(c.prdir,'explain.md')):fs.existsSync(path.join(run,f)))files.push(f);
       }
@@ -153,7 +160,7 @@ export function next(directory){
       for(const agent of a.agents){
         const model=JSON.parse(script('stage-models.mjs',[a.phase==='settle'?'settle':a.phase]).stdout);
         agent.model=model.model;agent.effort=model.effort;
-        preparePrompt(run,c,agent,template);
+        preparePrompt(run,c,agent,template,{phase:a.phase,attempt:a.attempt});
       }
     }
     for(const prep of proposal.prepare)for(const f of prep.remove)fs.rmSync(path.join(run,f),{force:true,recursive:true});
@@ -168,10 +175,10 @@ export function next(directory){
       result={phase:a.phase,exit_code:r.status};continue;
     }
     if(a.action==='exec')Object.assign(a,{stdout_file:path.join(run,'evidence.log'),stderr_to_stdout:true,completion:{file:path.join(run,'evidence.exit'),content:'process exit code plus newline'}});
-    if(a.action==='wait'&&a.files.some(f=>f.startsWith('work/entries-ready/'))){
+    if(a.action==='wait'&&a.files.some(f=>f.startsWith('work/entries/'))){
       const phase=d.phases.find(p=>p.name===a.phase);
       a.argv=[process.execPath,path.join(skill,'adapter/wait.mjs'),run,String(a.max_s),...phase.agents.map(j=>j.id)];
-      a.files=phase.agents.flatMap(j=>j.owned.filter(f=>!f.startsWith('work/entries')));
+      a.files=phase.agents.flatMap(j=>j.owned.filter(f=>!f.startsWith('work/entries/')));
     }
     if(a.action==='wait')a.files=a.files.map(f=>f==='work/explain.ready'?path.join(c.prdir,'explain.md'):f);
     if(a.action==='stop'){

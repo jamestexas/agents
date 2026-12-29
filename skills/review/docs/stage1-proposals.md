@@ -1,9 +1,12 @@
 # Review sequencing: stage 1, proposed answers
 
-Status: proposed answers, written for the operator's review. Merging this note
-accepts them, except where the operator says otherwise in the pull request.
-Each one still lands as its own change, behind the test named for it. This
-note changes no script, prompt, golden transcript or `SKILL.md`.
+Status: accepted. The operator merged this note unchanged (#213). By the rule
+it was written under, that accepts its answers and the four recommendations
+at its end; the fifth item there is a question, and it is still open. Each
+answer still lands as its own change, behind the test named for it. The first
+has landed: the ticket, recorded under "The rule behind several answers" with
+where the code differs from the wording here. The note itself changes no
+script, prompt, golden transcript or `SKILL.md`.
 
 [engine.md](engine.md) lists what stage 1 still needs, and each item waits on a
 question recorded in [stage0.md](stage0.md). This note proposes an answer to
@@ -41,9 +44,11 @@ prompt describes, a script parses it afterwards, and a slip surfaces at a
 gate once the agent has gone. Q05 is the same hazard one step later: the
 orchestrator edits a file that a script then rebuilds.
 
-Three gaps remain. A scratch run of the default cassette shows the first two:
+Three gaps remained when this was written. A scratch run of the default
+cassette showed the first two, and the ticket below has since closed both for
+a driven run:
 
-| Call | Result today |
+| Call | Result before the ticket |
 | --- | --- |
 | `reader-git` records a decision for row 6, which is `reader-pr`'s | refused: `row 6 is not assigned to reader-git` |
 | The same process passes `--agent reader-pr` | recorded |
@@ -79,6 +84,44 @@ commands. It also stays a command. A tool server would spare the agent the
 shell quoting and give it typed arguments, and it would be a process and a
 dependency that every session must have configured before it starts. One can
 be generated from the same contract later.
+
+**Landed: the ticket**, as `scripts/tickets.mjs`, for the four agents that
+record entries. It differs from the wording above in these ways.
+
+- *The ticket is not one of the attempt's owned files.* Tickets are lines in
+  one append-only file, and the newest line for an agent is its ticket. A
+  retry replaces a ticket by issuing the next one. The driver prepares the
+  retry's prompt before it clears the old attempt's files, so a ticket kept
+  among those files would be removed as soon as it was issued; and a log that
+  keeps the replaced ticket can tell a late caller that it was replaced.
+- *Saying done is a line in the agent's own log,* under its ticket, and no
+  longer a marker file. A marker is one file that two attempts can write, so
+  a replaced attempt's late call could overwrite the retry's. Nothing
+  overwrites a line.
+- *Every line carries its ticket, and only the current ticket's lines are
+  read.* Refusing a call covers a caller that is checked after the retry. This
+  covers one that was checked just before it and writes just after.
+- *The done line closes the log.* Nothing written after it is read, so what a
+  finished agent handed in is the same for every reader, whenever it reads. An
+  independent review of the first version found why this is needed: the
+  driver checked status in one read and rendered from another, and a
+  withdrawal that landed between the two closed the phase on entries that no
+  longer passed.
+- *A recording call looks again after it has written.* Its ticket is checked
+  when it starts, and its entry may be a long time arriving, so it answers for
+  where its line landed: rejected when that is after the done line, or under
+  a ticket replaced meanwhile. Each line carries an id of its own, so the
+  call finds its own line and not another that reads the same.
+- *The done call is not refused once its agent is done.* Run again, it changes
+  nothing and gives the same answer, and so does asking for status. Only
+  recording is refused.
+
+One case found on the way: when a required phase misses twice the planner
+ends the run and leaves the phase marked as running, so "the phase is open"
+is not enough to accept a call. A ticket is also refused once the run has
+ended.
+
+What stays open is listed in [the adapter contract](../adapter/README.md).
 
 ### The contract is review's; the recorder need not be
 
@@ -252,6 +295,10 @@ The ticket answers it for entries: the replaced attempt's ticket is refused,
 so its calls cannot race the retry's. Files an old worker writes directly
 (teach, explain) stay exposed until the retry's own done call. The driver
 removes the phase's files before the retry, as today.
+
+Landed for entries, with one addition: a call that was checked before the
+retry and writes after it is not read either, because its line carries the
+replaced ticket.
 
 ## What this note does not answer
 
