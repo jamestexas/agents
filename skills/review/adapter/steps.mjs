@@ -3,6 +3,10 @@ import path from 'node:path';
 import {splitCells} from '../scripts/cells.mjs';
 import {skill,read,json,write,writeJSON,command,script,state} from './io.mjs';
 import {issue} from '../scripts/tickets.mjs';
+import {contractOf} from '../scripts/hand-in.mjs';
+// The contract this skill's definition names. A phase the definition marks
+// `records` hands in under it, as the role named there.
+const contract=await contractOf(path.join(skill,'adapter/definition.json'));
 export function readers(run){
   const rows=(read(path.join(run,'work/ledger.phase2.bak'))??read(path.join(run,'work/ledger.md'))??'').split('\n').filter(l=>/^\|\s*\d+\s*\|/.test(l));
   const groups=['git','probes','pr'].map(type=>({id:`reader-${type}`,type,rows:[]}));
@@ -16,7 +20,7 @@ export function readers(run){
   }
   return groups.filter(g=>g.rows.length);
 }
-export function preparePrompt(run,c,agent,template,{phase,attempt}){
+export function preparePrompt(run,c,agent,template,{phase,attempt,records}){
   const s=json(path.join(run,'state.json'));const meta=json(path.join(run,'work/engine-meta.json'))??{};
   const manifest=json(path.join(run,'work/questions-manifest.json'));
   const bindings={EVIDENCE:path.join(run,'evidence'),WORK:path.join(run,'work'),RUN:run,
@@ -27,17 +31,11 @@ export function preparePrompt(run,c,agent,template,{phase,attempt}){
     ROWS:(json(path.join(run,'work/readers.json'))??[]).find(g=>g.id===agent.id)?.rows.join('\n')??''};
   let text=read(path.join(skill,'prompts',`${template}.md`));
   text=text.replace(/\{\{([A-Z_]+)\}\}/g,(_,key)=>{if(bindings[key]===undefined)throw new Error(`unbound ${key}`);return String(bindings[key]);});
-  if(['questions','reader','refute','triage'].includes(template)){
-    const schemas={
-      questions:'ledger-row: row (key), question, sources (manifest source_id list), settled_by. Do not put source marks in question text.',
-      reader:'decide: row (key), decision, candidate (optional; omit for clean rows). claim: id (key; '+agent.id+'-<n>), class, kind (behavior|text|history), text, source, row, unobservable/unavailable (optional). Claims and decisions use only assigned rows.',
-      refute:'refute: finding (candidate number or title; key is candidate number), verdict, why. claim: id (key; refute-<n>), class, kind (behavior|text|history), text, source, row, unobservable/unavailable (optional).',
-      triage:'disposition: candidate (number/key), disposition, reason. finding: title (key), tag, file_line, blast, rows, claims, could_block (Questions only), dimension, audience (optional reviewer), raised_in, not_raised_in. dimension: dimension (key), result, evidence. shape: shape (key is shape).'
-    };
+  if(records){
     // One ticket for this agent's attempt. Its commands carry it in place of
     // the agent's name, and issuing it here replaces the attempt before.
     const ticket=issue(run,{agent:agent.id,phase,attempt});
-    const values={AGENT:agent.id,RUN:run,SCHEMA:schemas[template],PHASE_PROMPT:text,
+    const values={AGENT:agent.id,RUN:run,SCHEMA:contract.schema(records,agent.id),PHASE_PROMPT:text,
       RECORD_ARGV:JSON.stringify([process.execPath,path.join(skill,'scripts/record.mjs'),'VERB',run,'--ticket',ticket]),
       READY_ARGV:JSON.stringify([process.execPath,path.join(skill,'adapter/ready.mjs'),run,'--ticket',ticket])};
     text=read(path.join(skill,'adapter/prompts/entries.md')).replace(/\{\{([A-Z_]+)\}\}/g,(_,k)=>{if(values[k]===undefined)throw new Error(`unbound ${k}`);return values[k];});

@@ -42,6 +42,42 @@ line stands in for the output file an agent used to write once, at the end.
 Neither a done line under another ticket nor markdown existence can complete
 these tasks.
 
+What those agents may record is review's entry contract, `contract.mjs`: four
+roles, the verbs and fields of each, the check for one entry, what a role
+still owes, and the files its entries render to. `definition.json` names the
+contract (`contract`) and marks each phase that records with the role its
+agents record as (`records`). A marked phase gets the hand-in log, and its
+prompts get the record block, whose line about verbs and fields is the
+contract's own. `withdraw` is the recorder's verb and `status` is its
+command's word, so no contract lists either.
+
+The recorder is `scripts/record.mjs`, `render-entries.mjs`, `hand-in.mjs` and
+`tickets.mjs`, with `ready.mjs` and `wait.mjs` here and `io.mjs`, the helpers
+those two share with the adapter. Their code names no role, verb or phase of
+review's and none of its output files, and they import nothing else of this
+skill, so another pipeline can use them as they are. A run is held to this
+skill's contract unless it names another skill, and a review names none.
+The recorder obeys a run that names one, so `next` stops on a review run that
+has `work/contract.json`, says so, and dispatches nothing until the file is
+removed.
+
+Another pipeline's driver calls `nameContract(run, '<skill>')`
+(`scripts/hand-in.mjs`) before its first dispatch and then uses the same
+commands. The call writes the skill's name to `work/contract.json`, which is
+the driver's file as the ticket store is. The recorder looks for that skill
+beside this one and takes the contract which that skill's own
+`adapter/definition.json` names, a file in that skill's `adapter/`. Beside
+this one means next to the directory this skill's own files are in.
+`scripts/install.sh` links each skill into `~/.claude/skills/` on its own, so
+those neighbours are the checkout's other skills and not whatever else is
+linked there: a skill of this repository is found whether or not it is
+linked, and a skill that only sits beside the links is not. The file holds a
+name and never a path: a run directory can arrive from another machine with
+the HUD tree, so nothing in one says which file to load. A driver that issues
+tickets also keeps a `state.json` that says which phase is running and
+whether the run has ended, as this adapter's does (`scripts/tickets.mjs`).
+`scripts/hand-in.mjs` says what a contract module exports.
+
 A call is refused, and told why, in four cases: it passes a name, or a ticket
 the run never issued; a retry or a takeover has issued its agent a newer
 ticket; its phase has closed or the run has ended; or it is a recording call

@@ -1,17 +1,11 @@
-// entries.mjs — structured entries: what each agent records, how a call is
-// validated against the run, what is still open, and how today's files are
-// rendered from the entries. Used by record.mjs (the agent-facing command)
-// and render-entries.mjs (the renderer). No I/O beyond reading the run.
-//
-// Storage: one append-only file per agent, work/entries/<agent>.jsonl, one
-// line per accepted call: {"verb", "key", "entry"}. A newer line for the same
-// verb and key replaces the older one in the render (it keeps the older one's
-// position); a `withdraw` line removes the key. Nothing rewrites a line. In a
-// run that issues tickets (tickets.mjs) each line also carries the "ticket"
-// its call was made under, and only the agent's current ticket's lines are
-// read: what a replaced attempt wrote is not this attempt's work. The agent's
-// done call adds one more line there, {"done": true}, which is not an entry:
-// it closes the log, and nothing written after it is read.
+// Review's entry contract: what each of a review's agents records, how one
+// entry is checked against the run, what an agent still owes, and how today's
+// files are rendered from its entries. adapter/definition.json names this file
+// and says which phase records as which role. The recorder takes the contract
+// from there (scripts/record.mjs, scripts/render-entries.mjs), and so do the
+// done call and the wait, which ask the recorder. Storage, tickets, the done
+// line and `withdraw` are the recorder's (scripts/hand-in.mjs,
+// scripts/tickets.mjs). No I/O beyond reading the run.
 //
 // Roles come from the agent id: `questions`, `refute` and `triage` are fixed;
 // a reader is any id work/assignments.json lists under `readers`, with the
@@ -24,17 +18,14 @@
 //   refute     refute, claim                           work/refutations.md, work/claims/refute.jsonl
 //   triage     disposition, finding, dimension, shape  work/triage.md, findings.json, dimensions.json, shape.json
 //
-// Every role also has `withdraw` ({verb, key}). Prose outputs (explain,
-// teach's files) stay files written directly.
+// Prose outputs (explain, teach's files) stay files written directly.
 import fs from 'node:fs';
 import path from 'node:path';
-import { splitCells } from './cells.mjs';
-import { parseCandidates } from './passthrough.mjs';
-import { reviewRefutations } from './runstate.mjs';
-import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from './taxonomy.mjs';
-import { current, handedIn, logPath } from './tickets.mjs';
-
-export const AGENT_ID = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+import { splitCells } from '../scripts/cells.mjs';
+import { live, load } from '../scripts/hand-in.mjs';
+import { parseCandidates } from '../scripts/passthrough.mjs';
+import { reviewRefutations } from '../scripts/runstate.mjs';
+import { DIMENSIONS, SHAPES, SWEEP_RESULTS } from '../scripts/taxonomy.mjs';
 
 export const VERBS = Object.freeze({
   questions: ['ledger-row'],
@@ -42,11 +33,12 @@ export const VERBS = Object.freeze({
   refute: ['refute', 'claim'],
   triage: ['disposition', 'finding', 'dimension', 'shape'],
 });
-export const ALL_VERBS = new Set([...Object.values(VERBS).flat(), 'withdraw']);
+// Who has a role, for the recorder's refusal of an agent that has none.
+export const ROLES = 'questions, refute, triage, or a reader in work/assignments.json';
 
 // The fields each verb takes. JSON-shaped outputs (claims, findings) keep the
 // field order the agent recorded, as the files they replace did.
-const FIELDS = {
+export const FIELDS = {
   'ledger-row': ['row', 'question', 'sources', 'settled_by'],
   decide: ['row', 'decision', 'candidate'],
   claim: ['id', 'class', 'kind', 'text', 'source', 'row', 'unobservable', 'unavailable'],
@@ -55,8 +47,17 @@ const FIELDS = {
   finding: ['tag', 'title', 'file_line', 'blast', 'rows', 'claims', 'could_block', 'dimension', 'audience', 'raised_in', 'not_raised_in'],
   dimension: ['dimension', 'result', 'evidence'],
   shape: ['shape'],
-  withdraw: ['verb', 'key'],
 };
+
+/** What a role's prompt says about the verbs it records and their fields. */
+export function schema(role, agent) {
+  return {
+    questions: 'ledger-row: row (key), question, sources (manifest source_id list), settled_by. Do not put source marks in question text.',
+    reader: 'decide: row (key), decision, candidate (optional; omit for clean rows). claim: id (key; '+agent+'-<n>), class, kind (behavior|text|history), text, source, row, unobservable/unavailable (optional). Claims and decisions use only assigned rows.',
+    refute: 'refute: finding (candidate number or title; key is candidate number), verdict, why. claim: id (key; refute-<n>), class, kind (behavior|text|history), text, source, row, unobservable/unavailable (optional).',
+    triage: 'disposition: candidate (number/key), disposition, reason. finding: title (key), tag, file_line, blast, rows, claims, could_block (Questions only), dimension, audience (optional reviewer), raised_in, not_raised_in. dimension: dimension (key), result, evidence. shape: shape (key is shape).'
+  }[role];
+}
 
 // The vocabularies check.mjs gates on; the same lists, so the two cannot drift
 // unnoticed (taxonomy.mjs exports the sweep's; these three are check.mjs's).
@@ -79,8 +80,6 @@ const isRowNum = (v) => Number.isInteger(v) && v >= 1;
 /** "1", "1 and 3", "1, 2 and 3". */
 export const list = (xs) => (xs.length <= 1 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs.at(-1)}`);
 const counted = (n, one, many) => (n === 1 ? one : many);
-
-export const entriesPath = logPath;
 
 // ── the run's inputs ───────────────────────────────────────────────────────
 
@@ -157,38 +156,6 @@ function citedInText(run, text, probes) {
   return [...String(text).matchAll(/`([^`]+)`/g)].map((m) => unheld(run, m[1].trim().split(/\s+/)[0], probes)).filter(Boolean);
 }
 
-// ── stored entries ─────────────────────────────────────────────────────────
-
-/**
- * The agent's live entries: verb → Map(String(key) → {key, entry}).
- *
- * A run that issues tickets reads the log as the agent's current ticket handed
- * it in (tickets.mjs): the lines under that ticket, up to its done line. So a
- * finished agent's entries are the same for every reader, whenever it reads.
- * A run without tickets reads every line: all of them are this agent's.
- */
-export function load(run, agent) {
-  const state = new Map();
-  const of = (verb) => { if (!state.has(verb)) state.set(verb, new Map()); return state.get(verb); };
-  const take = (rec) => {
-    if (rec.verb === 'withdraw') of(rec.entry.verb).delete(String(rec.entry.key));
-    else of(rec.verb).set(String(rec.key), { key: rec.key, entry: rec.entry });
-  };
-  const holder = current(run, agent);
-  if (holder !== undefined) {
-    // null: the run issues tickets and this agent holds none, so nothing is its.
-    for (const rec of holder ? handedIn(run, holder) : []) take(rec);
-    return state;
-  }
-  (readText(entriesPath(run, agent)) ?? '').split('\n').forEach((line, i) => {
-    if (!line.trim()) return;
-    let rec;
-    try { rec = JSON.parse(line); } catch { throw new Error(`work/entries/${agent}.jsonl line ${i + 1} is not JSON`); }
-    take(rec);
-  });
-  return state;
-}
-const live = (state, verb) => [...(state.get(verb)?.values() ?? [])];
 const byKey = (a, b) => a.key - b.key;
 
 export function describeKey(verb, key) {
@@ -221,12 +188,6 @@ export function validate(run, agent, role, verb, entry) {
   const cites = (name) => { if (typeof entry[name] === 'string') for (const m of citedInText(run, entry[name], probes)) no(`${name} ${m}`); };
   const state = load(run, agent);
   let key;
-
-  if (verb === 'withdraw') {
-    if (!VERBS[role].includes(entry.verb)) return { errors: [`withdraw takes the verb of an entry you recorded: ${VERBS[role].join(', ')}`] };
-    if (!state.get(entry.verb)?.has(String(entry.key))) return { errors: [`nothing recorded for ${entry.verb} ${describeKey(entry.verb, entry.key)} to withdraw`] };
-    return errors.length ? { errors } : { key: entry.key };
-  }
 
   if (verb === 'ledger-row') {
     row(); line('question'); line('settled_by'); cites('settled_by');
