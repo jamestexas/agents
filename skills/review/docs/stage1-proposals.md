@@ -304,7 +304,8 @@ replaced ticket.
 
 - **Stage 1b**: full re-review, prior-only, engage and several PRs, with
   their questions (Q11 to Q15). The transcripts exist. The answers are the
-  next note.
+  next note. What review practice says about that round, and where the skill
+  differs from it, is in [second-round.md](second-round.md).
 - **Paths with no transcript**: posting, follow-up, pinned head and deep
   mode, about a third of `SKILL.md` by words. Each needs a reviewed
   transcript before it is driven, as stage 0 wrote for the rest.
