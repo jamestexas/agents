@@ -1,7 +1,11 @@
 // hud chat: a short note per Claude Code chat, kept in the tree so it syncs.
 //
-//   sessions/<host>/<name>.md      one note per chat: who, where, and the
-//                                  newest summary Claude Code wrote of it
+//   sessions/<host>/<session-id>.md   one note per chat: who, where, and the
+//                                     newest summary Claude Code wrote of it
+//
+// The file is named by the session id, not by the chat's name. Two chats can
+// have the same name, and a chat can be given another; neither changes its
+// id. The name is the note's title.
 //
 // Claude Code writes a summary into a chat's transcript each time it compacts
 // the chat. That summary is the note: nothing here asks a model for one, so a
@@ -98,15 +102,25 @@ export function cleanSummary(text) {
     .replace(/^Summary:\s*\n/, "");
 }
 
-/** The note's file name: the chat's name, else its id. */
-export function noteFile({ root, host, name, sessionId }) {
-  const base = name && NAME.test(name) ? name : sessionId;
-  if (!base || !(NAME.test(base) || SESSION_ID.test(base))) throw new Error(`no usable name for the note: ${JSON.stringify(base)}`);
+/**
+ * The note's file: the chat's session id. Never its name, which another chat
+ * on the same host can share and which a rename changes.
+ */
+export function noteFile({ root, host, sessionId }) {
+  if (!sessionId || !NAME.test(sessionId)) throw new Error(`no usable session id for the note: ${JSON.stringify(sessionId)}`);
   if (!NAME.test(host)) throw new Error(`host ${JSON.stringify(host)} is not a usable directory name`);
-  return path.join(root, "sessions", host, `${base}.md`);
+  return path.join(root, "sessions", host, `${sessionId}.md`);
 }
 
 const yamlStr = (s) => JSON.stringify(String(s));
+
+// The line of a note that says which chat it is of, and where it sits: after
+// a front matter of exactly title and date, and a blank line. noteText writes
+// it there and noteSession reads it there, and nowhere else, because the
+// summary below it is the chat's own text and can quote anything.
+const sessionLine = (sessionId) => `- session: \`${sessionId}\``;
+const SESSION_LINE = /^- session: `([^`]+)`$/;
+const SESSION_LINE_AT = 5;
 
 /** The note's markdown. */
 export function noteText({ name, sessionId, host, cwd, at, summary }) {
@@ -118,7 +132,7 @@ export function noteText({ name, sessionId, host, cwd, at, summary }) {
     `date: ${date}`,
     "---",
     "",
-    `- session: \`${sessionId}\``,
+    sessionLine(sessionId),
     `- host: ${host}`,
     ...(cwd ? [`- directory: \`${cwd}\``] : []),
     `- summary written: ${at ?? "unknown"}`,
@@ -127,6 +141,45 @@ export function noteText({ name, sessionId, host, cwd, at, summary }) {
     summary,
     "",
   ].join("\n");
+}
+
+/**
+ * The session id a note says it is of; null for text that is not one of
+ * these notes. Only the header noteText writes is read.
+ */
+export function noteSession(text) {
+  const lines = String(text).split("\n", SESSION_LINE_AT + 1);
+  if (lines[0] !== "---" || lines[3] !== "---" || lines[4] !== "") return null;
+  return SESSION_LINE.exec(lines[SESSION_LINE_AT] ?? "")?.[1] ?? null;
+}
+
+/**
+ * The file this chat's note had when notes were named by the chat's name, if
+ * it is still there and is this chat's. It is the one file an earlier `hud
+ * chat` would have overwritten with this very note, so replacing it loses
+ * nothing; any other file is someone's to keep. Whose it is comes from the
+ * note, not from its name: another chat called the same may have written it.
+ * @returns {string|null}
+ */
+function formerNote({ file, name, sessionId }) {
+  if (!name || !NAME.test(name)) return null;
+  // A chat named by its own id has one file, and where file names ignore
+  // letter case that holds however the name is capitalised.
+  if (name.toLowerCase() === String(sessionId).toLowerCase()) return null;
+  const former = path.join(path.dirname(file), `${name}.md`);
+  let head;
+  try {
+    const fd = fs.openSync(former, "r");
+    try {
+      const buf = Buffer.alloc(4096);
+      head = buf.subarray(0, fs.readSync(fd, buf, 0, buf.length, 0)).toString("utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return null;
+  }
+  return noteSession(head) === sessionId ? former : null;
 }
 
 /** The transcript for a session id, under any project. */
@@ -147,23 +200,34 @@ export function findTranscript(sessionId, { dir = claudeDir() } = {}) {
 }
 
 /**
- * Write (or with dryRun, plan) one chat's note.
- * @returns {{file: string, written: boolean, redacted: number, reason?: string}}
+ * Write (or with dryRun, plan) one chat's note. `replaced` is the chat's note
+ * under its name, from before notes were named by session id, which this
+ * write removes (or with dryRun, would).
+ * @returns {{file: string, written: boolean, redacted: number, replaced?: string|null, reason?: string}}
  */
 export function writeNote({ root, host, transcript, name = null, sessionId = null, dryRun = false }) {
   const s = latestSummary(transcript);
   if (!s) return { file: null, written: false, redacted: 0, reason: "no compaction summary in the transcript yet" };
   const id = sessionId ?? s.sessionId ?? path.basename(transcript, ".jsonl");
-  const file = noteFile({ root, host, name, sessionId: id });
+  const file = noteFile({ root, host, sessionId: id });
   const { text: summary, redacted } = redact(cleanSummary(s.text));
   const text = noteText({ name, sessionId: id, host, cwd: s.cwd, at: s.at, summary });
+  const replaced = formerNote({ file, name, sessionId: id });
   if (!dryRun) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     const tmp = `${file}.hud-${process.pid}.tmp`;
     fs.writeFileSync(tmp, text, { mode: 0o600 });
     fs.renameSync(tmp, file);
+    // Only once the note is in place under its id.
+    if (replaced) {
+      try {
+        fs.rmSync(replaced, { force: true });
+      } catch (err) {
+        throw new Error(`wrote ${file}, but could not remove this chat's note under its name, ${replaced}: ${err.message}`);
+      }
+    }
   }
-  return { file, written: !dryRun, redacted, text };
+  return { file, written: !dryRun, redacted, text, replaced };
 }
 
 // ------------------------------------------------------------ hook install
@@ -241,6 +305,7 @@ async function main(argv) {
   }
   if (dryRun) process.stdout.write(res.text);
   process.stdout.write(`${dryRun ? "would write" : "wrote"} ${res.file}${res.redacted ? ` (${res.redacted} token-shaped string${res.redacted === 1 ? "" : "s"} replaced)` : ""}\n`);
+  if (res.replaced) process.stdout.write(`${dryRun ? "would remove" : "removed"} ${res.replaced}: this chat's note under its name, from before notes were named by session id\n`);
   return 0;
 }
 
