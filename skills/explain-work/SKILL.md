@@ -1,11 +1,11 @@
 ---
 name: explain-work
 description: >
-  Review a PR, ticket, or path and explain it so it sticks — mache/CODEOWNERS/
-  ticket context synthesized into a taught explanation, not a bare findings
-  list. Own work gets onboarding framing; a peer's gets findings-teaching. Not
-  for posting reviews (/review does that, and runs this skill as its
-  independent explain pass). Local only.
+  Review a PR, ticket, or path and explain it so it sticks —
+  mache/CODEOWNERS/ticket context synthesized into a taught explanation, not a
+  bare findings list. Own work gets onboarding framing; a peer's gets
+  findings-teaching. Not for posting reviews (/review does that, and runs this
+  skill as its independent explain pass). Local only.
 allowed-tools: "Bash,Read,Glob,Grep,Agent,mcp__mache__*"
 argument-hint: "<PR number, owner/repo#N, LINEAR-ID, or path> [--deep]"
 ---

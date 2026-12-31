@@ -5,8 +5,10 @@ it was written under, that accepts its answers and the four recommendations
 at its end; the fifth item there is a question, and it is still open. Each
 answer still lands as its own change, behind the test named for it. The first
 has landed: the ticket, recorded under "The rule behind several answers" with
-where the code differs from the wording here. The note itself changes no
-script, prompt, golden transcript or `SKILL.md`.
+where the code differs from the wording here. So has the contract
+reorganisation, which is not one of the answers; it is recorded the same way
+under "The contract is review's; the recorder need not be". The note itself
+changes no script, prompt, golden transcript or `SKILL.md`.
 
 [engine.md](engine.md) lists what stage 1 still needs, and each item waits on a
 question recorded in [stage0.md](stage0.md). This note proposes an answer to
@@ -127,9 +129,10 @@ What stays open is listed in [the adapter contract](../adapter/README.md).
 
 The planner (`engine/`) knows nothing about reviews. It has phases, agents,
 files and budgets, and later definition files replace named phases whole. The
-entry contract is the opposite: `scripts/entries.mjs` holds review's four
-roles, eight verbs, their fields, the checks and the renderers in one file of
-426 lines. A different pipeline cannot use `record.mjs` without editing it.
+entry contract was the opposite when this was written: `scripts/entries.mjs`
+held review's four roles, eight verbs, their fields, the checks and the
+renderers in one file of 426 lines. A different pipeline could not use
+`record.mjs` without editing it.
 
 Proposed, as a reorganisation with no change in behaviour: `record`, `ready`,
 the wait and the renderer take the contract from the skill's definition. A
@@ -143,6 +146,60 @@ mutation check recorded, the self-review clean).
 
 The flip does not need this and it does not shorten `SKILL.md`. It needs no
 live reviews, so it can land whenever it is wanted.
+
+**Landed: the reorganisation.** Review's contract is `adapter/contract.mjs`.
+`adapter/definition.json` names it, and marks each of the four phases that
+record with the role its agents record as. `scripts/hand-in.mjs` keeps what
+any pipeline's recorder needs: an agent's log as it is read, and which
+contract a run is held to. `record.mjs` and the renderer ask it for the
+contract. The done call and the wait ask `record.mjs status`, as they did, and
+are unchanged. In a run a review made, no command answers differently: the
+entries, adapter and ticket tests pass unedited. It differs from the wording
+above in these ways.
+
+- *A contract has more than four parts.* The recorder calls five: the verbs
+  each role may record, who has which role in a run, the check for one entry,
+  what a role still owes, and the renderers. The wording left out the second.
+  Two more are optional: how a key reads in an answer, and one line on who
+  has a role. Review's contract also carries the line each role's prompt
+  gives about its verbs and fields, which used to be in the adapter's code. A
+  test holds each line to the verbs and fields the check accepts, with none
+  missing and none extra, and to its wording.
+- *`withdraw` belongs to the recorder.* Every role can take back an entry it
+  recorded, whatever the pipeline, so that check moved into
+  `scripts/hand-in.mjs` and no contract lists the verb, nor `status`, which
+  is the command's own word. It is the one place where review's contract is
+  not the old file's text: the withdraw branch of its check is gone from it,
+  and so is that verb's field list. The same checks answer in the same order
+  with the same words, and a test holds them to the old file's answers.
+- *A run names a skill, and a review names none.* "From the skill's
+  definition" leaves open how a command knows which skill. A run that says
+  nothing is held to this skill's contract. That is every review: the driver
+  writes nothing new, and a review's run directory holds what it held before.
+  Another pipeline's driver calls `nameContract(run, '<its skill>')` once.
+  That writes the skill's name to `work/contract.json`, and the recorder
+  finds that skill beside its own and takes the contract its
+  `adapter/definition.json` names, a file in that skill's `adapter/`. The
+  file holds a name and never a path. Run directories live in the HUD tree
+  and travel with it, so a file in one must not be able to say which code to
+  load. All it can select is a contract that a skill beside this one names
+  for itself. Beside means next to the directory this skill's own files are
+  in: for skills linked into place by `scripts/install.sh`, that is another
+  skill of the same checkout, and not one that only sits where the links are.
+- *One answer is new.* A file named `work/contract.json` in a review's run
+  meant nothing before and now the recorder obeys it. So `next` stops on a
+  review run that has one and says why, where the agents' calls would
+  otherwise fail one by one and the run end without a word about the cause.
+- *Nothing layers a contract yet.* Definition layers are not enabled in the
+  adapter, so there is one definition and it names one contract. How a
+  layered definition's contract is reached is for the change that enables
+  layers: a run can only name a skill beside this one, and a definition can
+  only name a file in its own directory or below it.
+- *`skills/implement` is unchanged.* The second user so far is a test: two
+  small skills under `test/fixtures/skills/`, placed beside a copy of this
+  one, whose runs the same commands record, finish, wait for and render. A
+  real second pipeline needs its skill beside this one, a contract module, a
+  definition that names it, and that one call in its driver.
 
 ## Proposed answers
 
@@ -326,7 +383,7 @@ replaced ticket.
    the pack key for invariant skills.
 
 `SKILL.md` does not get shorter until step 4. The contract reorganisation is
-independent of all five.
+independent of all five, and has landed.
 
 ## Found while writing this
 

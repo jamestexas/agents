@@ -123,7 +123,8 @@ Keep the existing skill entry point until stage 2 is explicitly authorized.
 ## Experimental adapter slice
 
 `adapter/definition.json` declares review phase order, budgets, sidecar, skips,
-outputs and mechanical step names. `scripts/review.mjs` compiles only that
+outputs and mechanical step names, and names the entry contract with the
+phases that record under it. `scripts/review.mjs` compiles only that
 skill-owned definition for the generic planner. `adapter/step.mjs` executes
 review-specific commands. See [the adapter contract](../adapter/README.md).
 
@@ -152,6 +153,21 @@ closes the agent's log, so a finished agent's entries are the same for every
 reader, and a call that lands after it is told it was not read. The risk
 stands for files written directly (explain, teach), and so does the launch
 before a crash.
+
+What those four agents may record is review's entry contract,
+`adapter/contract.mjs`. The definition names it (`contract`) and marks each
+recording phase with the role its agents record as (`records`). The adapter
+reads both, where its code used to name those phases in two lists. The
+recorder's code (`scripts/record.mjs`, `render-entries.mjs`, `hand-in.mjs`
+and `tickets.mjs`, with the adapter's `ready.mjs`, `wait.mjs` and `io.mjs`)
+names no role, verb or phase of review's and none of its output files. A run
+of another pipeline is held to its own skill's contract by naming that skill
+in `work/contract.json`. A review names none, and `next` stops on a review
+run that has that file. This was a reorganisation: in a run a review made, no
+command answers differently, and the planner's compiled definition is byte
+for byte what it was, because `contract` and `records` stay in the adapter.
+[The stage-1 proposals](stage1-proposals.md) record where it differs from
+the wording there.
 
 State operations engine-start and engine append through the existing writer.
 Their additive fold fields are engine_config and engine. No generic engine

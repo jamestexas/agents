@@ -16,7 +16,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-/** A session name the HUD will address mail to or file a note under. */
+/** A session name the HUD will address mail to, or give a chat's note as its title. */
 export const SESSION = /^[A-Za-z0-9_-]+$/;
 
 /** Where Claude Code keeps its per-process session files. */

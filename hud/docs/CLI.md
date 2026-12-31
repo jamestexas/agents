@@ -974,8 +974,13 @@ carrying, a short note per chat, into the tree, where it syncs like anything
 else:
 
 ```
-sessions/<host>/<name>.md     the chat's name, else its session id
+sessions/<host>/<session-id>.md
 ```
+
+The file is named by the chat's session id, not by its name. Two chats can
+have the same name, and a chat can be given another; neither changes its id.
+So each chat has one note and no two chats share one. The name is the note's
+title, which is what the HUD lists it under, and `--name` sets it by hand.
 
 The note is the newest summary Claude Code wrote into the chat's transcript
 when it last compacted the chat, plus the session id, host, directory and the
@@ -988,6 +993,13 @@ hud chat note <session-id | transcript.jsonl> [--name N] [--dry-run]
 hud mail --install-hooks             # the mail hooks and this one, once
 hud chat --install-hooks             # this one alone
 ```
+
+Notes used to be named for the chat, `<name>.md`, and a second chat with the
+same name wrote over the first one's. The next note a chat gets removes the
+file under its name when that file says it is this chat's, and `hud chat note`
+prints that it did. A file under the name that is another chat's note, or is
+not one of these notes at all, is left as it is, and so is every other file in
+the folder. A chat that is never compacted again keeps the file it has.
 
 The hook it installs is one `SessionStart` entry with the matcher `compact`,
 so a note is refreshed each time a chat compacts. It prints nothing (a

@@ -8,6 +8,7 @@ import {loadDefinition,jobs} from '../engine/definition.mjs';
 import {skill,read,json,write,command,script,state,events,record,finished} from './io.mjs';
 import {preparePrompt,handover} from './steps.mjs';
 import {openStore} from '../scripts/tickets.mjs';
+import {namesContract} from '../scripts/hand-in.mjs';
 const stop=reason=>({action:'stop',reason});
 function parse(args) {
   const c={version:1,flags:[],mode:'default',repo_dir:process.cwd(),operator:'',project:null};
@@ -102,6 +103,9 @@ export function next(directory){
   const c=s.engine_config;
   if(['failed','abandoned'].includes(s.phase))return {...stop(s.failed??s.abandoned),run,handover_file:'work/handover.md'};
   if(s.owner?.session_id && process.env.CLAUDE_CODE_SESSION_ID!==s.owner.session_id)return stop('run belongs to another session; use start for existing stale takeover');
+  // A review names no contract: its entries are held to this skill's own. The
+  // recorder obeys a run that names one, so nothing is dispatched under that.
+  if(namesContract(run))return stop('work/contract.json names a contract for this run, and a review names none; remove that file, then run next again');
   // A run driven from here takes tickets from before its first dispatch:
   // record.mjs refuses a name once the store exists.
   openStore(run);
@@ -127,7 +131,9 @@ export function next(directory){
       return {...common,kind:'task',agents:assignments.map(g=>{
         const files=p.fanout?[`work/decisions/${g.id}.md`]:p.files;
         const owned=p.fanout?[...files,`work/claims/${g.id}.jsonl`]:[...(p.owned??files)];
-        const structured=['questions','settle','refute','triage'].includes(p.name);
+        // A phase the definition marks `records` is structured: its agents
+        // record entries under the contract, as the role named there.
+        const structured=Boolean(p.records);
         // A structured agent hands in through its log, and the log is what
         // completes it: not by existing, but once the agent has said it is
         // done under its ticket and the entries pass status (finished).
@@ -156,11 +162,11 @@ export function next(directory){
     const proposal=plan(d,{version:1,run_id:c.run_id,now:process.env.REVIEW_NOW??new Date().toISOString(),events:log,files,...(result?{result}:{}),...(takeover?{resume_id:takeover.id}: {})});
     const a={...proposal.action,run};
     if(a.action==='dispatch'){
-      const template=selected.find(p=>p.name===a.phase).template;
+      const {template,records}=selected.find(p=>p.name===a.phase);
       for(const agent of a.agents){
         const model=JSON.parse(script('stage-models.mjs',[a.phase==='settle'?'settle':a.phase]).stdout);
         agent.model=model.model;agent.effort=model.effort;
-        preparePrompt(run,c,agent,template,{phase:a.phase,attempt:a.attempt});
+        preparePrompt(run,c,agent,template,{phase:a.phase,attempt:a.attempt,records});
       }
     }
     for(const prep of proposal.prepare)for(const f of prep.remove)fs.rmSync(path.join(run,f),{force:true,recursive:true});

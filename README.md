@@ -8,6 +8,8 @@ they support.
 - `agents/` — focused subagent definitions with enforced tool posture.
 - `skills/` — user-invocable workflows such as review, handoff, and work-board
   access.
+- `_shared/` — text several agents and skills carry word for word, kept once
+  and copied into each of them by `scripts/build.sh`.
 - `scripts/` — lint, generation, and idempotent local installation, plus the
   helpers skills call by name rather than re-describe, which `install.sh`
   links onto `PATH`: `pr-context.sh` (read-only: gathers a PR's claims,
@@ -16,47 +18,64 @@ they support.
   not a changed line), `newproj.sh` (a new worktree, tmux or Rex session and
   Claude Code session, all with one name) and `relay.sh` (messages a Claude
   Code session on another host through hud mail).
-- `hud/` — the work-HUD server and its authoring skill; the content it renders
-  lives in a private tree outside this repository.
+- `hud/` — the work HUD: its server, the `hud` command and its authoring
+  skill; the content it renders lives in a private tree outside this
+  repository.
 - `work-board/` — a workerd-native UI staged here before transfer to
   Canonical Hours.
+- `hooks/` — a Claude Code hook that suggests a session name from the active
+  beads, for a status line to show.
+- `docs/` — the decision records, plans and prior-art notes behind the agents
+  and skills.
 
 ## Start here — the doors
 
-There are 65 entries in the tables below. You invoke about eight of them. The
-rest are the library those eight call.
+<!-- BEGIN: COUNTS -->
+There are 71 entries in the tables below: 25 agents and 46 skills.
+<!-- END: COUNTS -->
+You invoke about eight of them. The rest are the library those eight call.
 
 | You want to | Type | It calls |
 |---|---|---|
-| Review a PR (incl. one you have no context on) | `/review <pr>` | `review-evidence.sh`, `finding-triage`, `explain-work`, `check.mjs`; `/structural-pr-review` remains the structural slice |
+| Review a PR (incl. one you have no context on) | `/review <pr>` | `review-evidence.sh`, `finding-triage`, `explain-work`, `check.mjs` |
 | Know what's waiting on you | `/pr-board` | lectio, `gh` |
-| Review several PRs at once | `/review-queue` | one isolated `/structural-pr-review` per PR |
-| Build a feature or fix | `/implement <task>` | `problem-decomposer`, `feature-impl`, TDD, `self-audit`, `test-fidelity`, `structural-pr-review` |
+| Review several PRs at once | `/review <pr> <pr> ...` | one isolated review per PR, then one summary across them |
+| Build a feature or fix | `/implement <task>` | `problem-decomposer`, `feature-impl`, TDD, `taskfile-ci-parity`, `self-audit`, `test-fidelity`, then `/review` on the branch |
 | Slice a huge branch into small PRs | `/pr-buckets` then `/jj-stack` | jj, `gh` |
 | Cut a findings list down to what matters | `/finding-triage` | — |
 | Keep a note, playbook, or peer record | `/hud` | the HUD tree |
 | Stop mid-task, or resume | `/handoff`, `/park-work` | rosary, jj |
 
-**Called, not invoked.** `pr-review-kit` (the review discipline),
-`review-prep`, `explain-work`, `DIMENSIONS.md`, `mache-usage`, `feature-impl`,
-`work-scope`, `taskfile-ci-parity` — these are libraries. Reading them is
-useful; typing them usually means you wanted one of the doors above. The
-orchestrators are deliberately thin: they name what they call and don't
-restate it, so the discipline lives in exactly one place.
+**Called, not invoked.** `explain-work`, `skills/pr-review/DIMENSIONS.md`,
+`mache-usage`, `feature-impl`, `work-scope`, `taskfile-ci-parity` — these are
+libraries. Reading them is useful; typing them usually means you wanted one of
+the doors above. The orchestrators are deliberately thin: they name what they
+call and don't restate it, so the discipline lives in exactly one place.
+
+**Folded into `/review`.** `pr-review`, `pr-review-kit`, `review-prep`,
+`review-queue` and `structural-pr-review` each used to be a door or a library
+of their own. Each is still in the table below, as a short page that says
+where its parts went, so an old invocation lands somewhere.
 
 **Browse it as a site instead of a table.** The HUD renders this repository —
 sections derive from the directories, every file gets a deep link:
 
 ```bash
-HUD_ROOT=$(pwd) hud start && hud open      # or: HUD_ROOT=$(pwd) node hud/server.mjs
+HUD_ROOT=$(pwd) HUD_PORT=4871 node hud/server.mjs    # then open http://127.0.0.1:4871
 ```
+
+It takes a port of its own in case a HUD of yours already holds the default
+one, 4870. `hud start` would not put a second server on that port: it refuses,
+or it reports the server already running, and `hud open` then shows your own
+tree. What this server caches goes to a git-ignored `.generated/` in this
+checkout.
 
 ## Install
 
 ```bash
-scripts/install.sh
-scripts/install.sh --apply
-scripts/install.sh --doctor
+scripts/install.sh            # dry run: prints what it would link
+scripts/install.sh --apply    # links, and removes its links whose target is gone
+scripts/install.sh --doctor   # only reports the links whose target is gone
 ```
 
 `install.sh` is idempotent. Re-run any time you pull. Use `--doctor` to find broken symlinks left over from path moves.
@@ -105,14 +124,14 @@ It links three things, not two: `agents/` and `skills/` into `~/.claude/`, and t
 | Skill | Tool grant | Purpose |
 |-------|------------|---------|
 | [`break-glass`](skills/break-glass/SKILL.md) | prompts | Emergency IAM elevation for oncall/debugging. |
-| [`claim-ledger`](skills/claim-ledger/SKILL.md) | pre-approved | Before opening a PR, enumerate every behavior it claims — stated, callers- unaffected, invariants-preserved — and tag each with the strongest evidence actually held: RAN, READ, or ASSUMED with a closed-set reason. |
+| [`claim-ledger`](skills/claim-ledger/SKILL.md) | pre-approved | Before opening a PR, enumerate every behavior it claims — stated, callers-unaffected, invariants-preserved — and tag each with the strongest evidence actually held: RAN, READ, or ASSUMED with a closed-set reason. |
 | [`contract-parity-audit`](skills/contract-parity-audit/SKILL.md) | prompts | Use when one interface/trait has multiple implementations that are assumed equivalent (storage backends, providers, transports), when several public surfaces (CLI/API/webhook/worker) expose the same verb, when bugs cluster as "works on X but not Y", or to scope a guardrail-parity fix before estimating it. |
 | [`counterfactual-audit`](skills/counterfactual-audit/SKILL.md) | prompts | Use when asked whether a repo's architecture is still right — a counterfactual "how would this be designed today?" question, a suspicion of over/under-engineering or monolith-vs-split, recurring bug families that smell structural, or before committing to a major refactor. |
 | [`design-doc-review`](skills/design-doc-review/SKILL.md) | pre-approved | Review a design doc for the decision it asks you to ratify — not the prose. |
 | [`diagram-gen-emergent`](skills/diagram-gen-emergent/SKILL.md) | pre-approved | Generate a bottom-up diagram of actual code coupling from cross-references — what the code does, not what was intended. |
 | [`diagram-gen-spec`](skills/diagram-gen-spec/SKILL.md) | pre-approved | Generate a top-down diagram of intended architecture from a mache schema file — what the PR proposes, not what the code does. |
 | [`doc-triage`](skills/doc-triage/SKILL.md) | prompts | Find internal docs (not for external consumers), review against code reality, bead real items, archive stale files. |
-| [`explain-work`](skills/explain-work/SKILL.md) | pre-approved | Review a PR, ticket, or path and explain it so it sticks — mache/CODEOWNERS/ ticket context synthesized into a taught explanation, not a bare findings list. |
+| [`explain-work`](skills/explain-work/SKILL.md) | pre-approved | Review a PR, ticket, or path and explain it so it sticks — mache/CODEOWNERS/ticket context synthesized into a taught explanation, not a bare findings list. |
 | [`feature-impl`](skills/feature-impl/SKILL.md) | prompts | Research-first feature implementation workflow. |
 | [`finding-triage`](skills/finding-triage/SKILL.md) | pre-approved | Triage a list of candidate findings — from a PR review, a self-audit, an adversarial agent, a counterfactual or parity audit — and decide which ones deserve to be raised. |
 | [`first-party-audit`](skills/first-party-audit/SKILL.md) | pre-approved | Before writing glue, a wrapper, or a "small helper", audit whether the capability already exists first-party — in the binary, the codebase, or the platform — and whether existing glue bypasses a better first-party implementation. |
@@ -165,17 +184,18 @@ For full semantics, see Anthropic's [subagents](https://code.claude.com/docs/en/
 
 ## The work HUD (`hud/`)
 
-`hud/` is a local-only work HUD: one page that renders a markdown knowledge
-tree on the left and, on the right, panels for whatever local services you
-point it at — your pull requests, an activity digest, colleagues' PRs, your
-agent sessions, and which skills and agents are actually linked into
-`~/.claude`. It is watch-only by construction: content routes are GET-only and
-tested to stay that way, and every "do" is a link out into the tool where a
-human acts.
+`hud/` is a local-only work HUD: one page with a nav of your projects and
+sections on the left, the markdown knowledge tree in the middle and, on the
+right, panels for whatever local services you point it at — your pull
+requests, an activity digest, colleagues' PRs, your agent sessions, and which
+skills and agents are actually linked into `~/.claude`. It is watch-only by
+construction: content routes are GET-only and tested to stay that way, and
+every "do" is a link out into the tool where a human acts.
 
 **The code is here; the content is not.** This directory holds only the
-machinery — server, UI, tests, the launchd service scripts, the mache index
-projection, and the canonical `hud` skill that `skills/hud` symlinks to.
+machinery — server, UI, the `hud` command, tests, the launchd service scripts,
+the mache index projection, and the canonical `hud` skill that `skills/hud`
+symlinks to.
 Everything the HUD renders lives in a separate private tree selected by
 `HUD_ROOT` (default `~/hud`), along with its `hud.toml` and everything the HUD
 writes back (snapshots, logs, indexes, all under a gitignored
@@ -186,20 +206,31 @@ here needs them to run.
 Node stdlib only — no npm packages, no build step, no `node_modules`.
 
 ```bash
+hud/hud init                           # no content tree yet: this scaffolds one
 HUD_ROOT=~/hud node hud/server.mjs     # then open http://127.0.0.1:4870
 ```
 
 You need a content tree first: a directory with a `hud.toml` and at least one
-content directory. `hud/skills/hud/SKILL.md` documents the tree's shape and is
-also the skill agents load to write into it correctly; a tree that already
-exists carries its own `HUD.md`, which wins over the skill on any conflict.
+content directory. `hud/hud init` makes one, and never overwrites a `hud.toml`
+that is already there. `hud/skills/hud/SKILL.md` documents the tree's shape
+and is also the skill agents load to write into it correctly; a tree that
+already exists carries its own `HUD.md`, which wins over the skill on any
+conflict.
 
 ```bash
-node --test hud/test/                  # hermetic suite; touches no real tree
+node --test 'hud/test/*.test.mjs'      # hermetic suite; touches no real tree
 bash hud/smoke.sh                      # 13 asserts against a real HUD_ROOT
 bash hud/service/install.sh            # optional macOS launchd agent
 bash hud/service/uninstall.sh          # leaves zero resident state
 ```
+
+The suite is named by a pattern, not by its folder: given `hud/test/`, Node 22
+and 24 stop with "Cannot find module".
+
+Beyond the server, `hud/hud` is one command for the rest: writing notes into
+the tree, syncing it between machines, mail between Claude Code sessions, a
+note per chat, loops and jobs. `hud/hud link` puts it on your `PATH`, and
+[`hud/README.md`](hud/README.md) has the table of what it does.
 
 The service is sugar and nothing depends on it — `node hud/server.mjs` stays
 the canonical way to run the HUD, and the server has no idea launchd exists.
@@ -270,13 +301,19 @@ documented check separately.
 
 ```bash
 scripts/build.sh lint        # validate frontmatter only
-scripts/build.sh readme      # regenerate README tables only
-scripts/build.sh             # both (default)
+scripts/build.sh readme      # regenerate the README's tables and their count only
+scripts/build.sh             # lint, refresh the _shared/ text in each file, regenerate (default)
+scripts/build.sh check       # what CI runs: lint, then fail if the _shared/ text or the
+                             #   README is out of date, or hud/ imports from outside itself
 
 scripts/install.sh           # dry-run: show planned symlinks
-scripts/install.sh --apply   # create/update symlinks in ~/.claude/ and on PATH
-scripts/install.sh --doctor  # remove broken symlinks (with --apply)
+scripts/install.sh --apply   # create/update symlinks in ~/.claude/ and on PATH,
+                             #   and remove its own broken ones
+scripts/install.sh --doctor  # report broken symlinks only
 ```
+
+`build.sh` reads front matter with `yq` (mikefarah/yq v4) and stops with a
+message when it is not installed.
 
 A pre-commit hook is configured in `.pre-commit-config.yaml`:
 
