@@ -11,6 +11,12 @@ CONTEXT matches take precedence; multiple matches require an explicit project.
 The default clone is cwd. Unsupported flags and multi-PR invocations stop
 before starting a run. Older runs remain on the old procedure.
 
+The driver asks `gh` for the PR's files and its head in `start`, and for the
+viewer once the evidence is in, and goes on without an answer to any of the
+three. A `gh` that is not on the path is a `gh` with no answer: no project is
+chosen by the paths the PR touches, `start` reuses no finished review, and
+the run records no viewer.
+
 Actions:
 
 - `exec`: execute argv in the background, redirect to `stdout_file`, and

@@ -14,6 +14,11 @@ export function command(argv,{input,accept=[0]}={}) {
   if(process.env.REVIEW_TRACE_FILE)fs.appendFileSync(process.env.REVIEW_TRACE_FILE,JSON.stringify(argv)+'\n');
   const r=spawnSync(argv[0],argv.slice(1),{encoding:'utf8',input,maxBuffer:64*1024*1024});
   if(!accept.includes(r.status)) { const e=new Error(`${path.basename(argv[1]??argv[0])}: ${r.stderr||r.error?.message||r.stdout||`exit ${r.status}`}`);e.status=r.status;throw e; }
+  // A program that could not be started printed nothing, and spawnSync then
+  // gives no stdout or stderr at all. A caller that accepts that outcome
+  // (null) reads them as it reads any other run's: gh not being there is gh
+  // having no answer, and the review goes on without one.
+  r.stdout??='';r.stderr??='';
   return r;
 }
 export const script=(name,args,options)=>command([process.execPath,path.join(skill,'scripts',name),...args],options);

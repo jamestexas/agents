@@ -394,6 +394,12 @@ Two things in the experimental adapter. Neither is live.
   Q09's answer covers it.
 - With no `gh` on the path, `start` exits with a TypeError where it means to
   go on without knowing the head. It needs its own regression and fix.
+  **Landed**, behind `test/no-gh.test.mjs`. The driver reads `gh` in three
+  places and all three ended that way: the head in `start`, for a new run
+  and for one that has ended, and the viewer once the evidence is in, where
+  the run was failed with the TypeError as its reason. A `gh` that cannot be
+  started is now the answer each of those calls already took from a `gh`
+  that printed nothing.
 
 ## For the operator to decide
 
