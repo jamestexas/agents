@@ -10,7 +10,9 @@ import {preparePrompt,handover} from './steps.mjs';
 import {openStore} from '../scripts/tickets.mjs';
 import {namesContract} from '../scripts/hand-in.mjs';
 const stop=reason=>({action:'stop',reason});
-function parse(args) {
+// One reading of the arguments. With `bare`, a number that comes before any
+// word of the operator's own text is the PR, of the clone's own repository.
+function scan(args,bare) {
   const c={version:1,flags:[],mode:'default',repo_dir:process.cwd(),operator:'',project:null};
   const words=[];
   for(let i=0;i<args.length;i++){
@@ -24,11 +26,43 @@ function parse(args) {
     if(a.startsWith('--'))throw new Error(`${a}: not supported by stage 1a; use the old procedure`);
     const m=a.match(/^([^/#\s]+\/[^#\s]+)#(\d+)$/)??a.match(/^https:\/\/github.com\/([^/]+\/[^/]+)\/pull\/(\d+)\/?$/);
     if(m){if(c.pr)throw new Error('several PRs require stage 1b');c.repo=m[1];c.number=Number(m[2]);c.pr=`${c.repo}#${c.number}`;}
+    else if(bare&&/^\d+$/.test(a)&&(c.number!==undefined||!words.length)){
+      // A second number may be another PR or a word of the question, and
+      // nothing here can tell which. Named in full, the PR leaves no doubt.
+      if(c.number!==undefined)throw new Error(`PR ${c.number} and a second number (${a}): several PRs require stage 1b; if ${a} belongs to the question, name the PR as owner/repo#${c.number}`);
+      // Past this a number is no longer exact, and would name another PR.
+      if(!Number.isSafeInteger(Number(a)))throw new Error(`${a} is too large to be a PR number`);
+      c.repo=null;c.number=Number(a);c.pr=null;
+    }
     else words.push(a);
   }
-  if(!c.pr)throw new Error('stage 1a needs owner/repo#N or a GitHub PR URL');
+  return {c,words};
+}
+function parse(args) {
+  // First as the arguments have always been read: with a PR named in full,
+  // a number is a word of the operator's and nothing about it changes. Only
+  // when no PR is named that way does a number get to name one.
+  let r=scan(args,false);
+  if(!r.c.pr)r=scan(args,true);
+  const {c,words}=r;
+  if(c.number===undefined)throw new Error('stage 1a needs a PR: N before any other word, owner/repo#N, or a GitHub PR URL');
   if(c.flags.length>1)throw new Error('conflicting explicit mode flags');
   c.repo_dir=fs.realpathSync(c.repo_dir);
+  if(!c.pr){
+    // Which repository that is, is review-evidence.sh's rule for `--pr N`:
+    // the clone's upstream remote, else origin. Both ask scripts/pr-repo.sh.
+    const named=`name the PR as owner/repo#${c.number}`;
+    const asked=command(['bash',path.join(skill,'scripts/pr-repo.sh'),c.repo_dir],{accept:[0,1]});
+    // Exit 1 covers a clone with neither remote, a directory that is no
+    // repository, and a git that will not read it. The reason claims no more.
+    if(asked.status!==0)throw new Error(`PR ${c.number}: git gave no upstream or origin remote for ${c.repo_dir}; ${named}, or pass --repo-dir with its clone`);
+    // The helper cuts any URL to its last two segments. Only what
+    // elsewhere.mjs and gh take as a repository goes on from here. The URL is
+    // not repeated in the reason: it can hold a password.
+    const repo=asked.stdout.replace(/\n$/,'');
+    if(!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo))throw new Error(`PR ${c.number}: the upstream or origin remote of ${c.repo_dir} does not end in owner/repo; ${named}`);
+    c.repo=repo;c.pr=`${repo}#${c.number}`;
+  }
   c.operator=words.join(' ')+(c.ask_file ? `${words.length?'\n':''}${fs.readFileSync(c.ask_file,'utf8')}`:'');
   return c;
 }

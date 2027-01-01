@@ -77,8 +77,12 @@ unchanged; the original review-chain design source is still unavailable (Q23).
 The operator accepted qualified PR references or GitHub PR URLs, optional
 `--repo-dir`, explicit project selection for tied CONTEXT matches, bare `full`
 meaning explicit default, bare `fast` meaning fast, and rejecting conflicting
-explicit modes. HUD_REVIEW_MODE precedence and path-only/numeric invocations
-still need explicit adapter contracts (Q01, Q09).
+explicit modes. A bare PR number is accepted too (Q01), when it comes before
+any other word and is the only number: a PR of the repository the clone's
+`upstream` remote names, else `origin`'s, by the rule `review-evidence.sh`
+has for `--pr N`, which the two now take from `scripts/pr-repo.sh`.
+HUD_REVIEW_MODE precedence and path-only invocations still need explicit
+adapter contracts (Q01, Q09).
 
 The proposed reader grouping rule remains for review: classify by the first
 referenced git/probes/pr evidence path in Settled by; preserve file groups where

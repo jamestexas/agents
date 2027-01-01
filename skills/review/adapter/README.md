@@ -1,15 +1,31 @@
 # Review adapter (experimental)
 
-`node skills/review/scripts/review.mjs start owner/repo#N [--repo-dir PATH]`
+`node skills/review/scripts/review.mjs start <N | owner/repo#N> [--repo-dir PATH]`
 prints the first action. `next <run>` performs the mechanical work up to the
 next external action. The existing SKILL.md entry point is unchanged.
 
-Supported: a qualified PR or GitHub PR URL, `full`/`--default`,
-`fast`/`--fast`, `--light`, `--project NAME`, and operator text/`--ask-file`.
+Supported: a PR as a bare number, a qualified reference or a GitHub PR URL,
+`full`/`--default`, `fast`/`--fast`, `--light`, `--project NAME`, and
+operator text/`--ask-file`.
 No flag retains mode.mjs auto-light. Conflicting mode flags stop. Project
 CONTEXT matches take precedence; multiple matches require an explicit project.
 The default clone is cwd. Unsupported flags and multi-PR invocations stop
 before starting a run. Older runs remain on the old procedure.
+
+A bare number is a PR of the clone's own repository: the one its `upstream`
+remote names, else `origin`'s. That is how `review-evidence.sh --pr N` has
+always read one. Both now ask `scripts/pr-repo.sh`, which holds the evidence
+script's own two commands for it, so a number cannot mean one repository to
+the driver and another to the evidence. The clone is `--repo-dir`, else cwd.
+`start` stops before a run starts when git gives neither remote for the
+clone, and when the remote's URL is not cut to an owner and a repository in
+the characters GitHub's names use. The host is not looked at. The number
+comes before any other word, flags aside, and is the only number in the
+arguments: `start 12 why does it retry` reviews PR 12. A second number stops
+before a run starts, because `start 12 and 13` and `start 12 why 3 retries`
+cannot be told apart, and the reason says to name the PR in full. With a PR
+named in full the arguments are read as they were: a number is a word of the
+operator's.
 
 The driver asks `gh` for the PR's files and its head in `start`, and for the
 viewer once the evidence is in, and goes on without an answer to any of the
@@ -150,7 +166,7 @@ the merge's own conflict count rather than on the word appearing in a row;
 dispatched gate repairs and invariant-skill discovery still need their open
 contracts settled. Light/zero retain the golden's classification skip, even
 though teach references postable.json (Q10). Failed gates are recorded by
-finish, not hidden. HUD_REVIEW_MODE, path-only/numeric invocation, queue,
+finish, not hidden. HUD_REVIEW_MODE, path-only invocation, queue,
 re-review/engage, posting, follow-up, pinned/deep modes and definition layers
 are not enabled here. Same-head reuse is supported for completed engine runs.
 A failed or abandoned engine run is not restarted here either: `start` stops

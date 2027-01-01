@@ -7,7 +7,8 @@ answer still lands as its own change, behind the test named for it. The first
 has landed: the ticket, recorded under "The rule behind several answers" with
 where the code differs from the wording here. So has the contract
 reorganisation, which is not one of the answers; it is recorded the same way
-under "The contract is review's; the recorder need not be". The note itself
+under "The contract is review's; the recorder need not be". Q01's bare PR
+number has landed as well, recorded under its answer. The note itself
 changes no script, prompt, golden transcript or `SKILL.md`.
 
 [engine.md](engine.md) lists what stage 1 still needs, and each item waits on a
@@ -214,6 +215,36 @@ above in these ways.
   starts.
 - **Test first.** A clone with both remotes resolves to `upstream`; with
   neither, `start` stops and creates nothing.
+- **Landed**, behind `test/pr-repo.test.mjs`. The helper is
+  `scripts/pr-repo.sh`: the two commands the evidence script had inline,
+  moved there unchanged, so that script answers as it did. Nothing tested
+  `--pr N` before, so the first tests there hold the script to it: for a
+  clone of each kind, for a clone whose path is not UTF-8, and for forty-one
+  shapes of remote URL. The wording above left these open, and they landed
+  like this.
+  - *Which number is a PR.* A number can also be a word of the operator's
+    question, and the driver cannot tell `start 12 and 13` from `start 12 why
+    3 retries`. So a number names the PR only when it comes before any other
+    word, flags aside, and is the only number in the arguments. A second
+    number stops before a run starts, and the reason says to name the PR in
+    full.
+  - *A PR named in full is read as before.* With one in the arguments a
+    number is a word of the operator's, as it was. No input that started a
+    run before now starts a different one, or stops.
+  - *The number has to be exact.* Past 9007199254740991 a number can be
+    rounded to another, so a larger one stops.
+  - *The remote has to be cut to an owner and a repository*, in the
+    characters GitHub's names use, or the driver stops before a run starts.
+    Its reason does not repeat the URL, which can hold a password. The
+    evidence script goes on with whatever it cut and fails at its first read
+    from GitHub, as it did.
+  - *When git gives no remote, the driver says only that.* A clone with
+    neither remote, a directory that is no repository and a git that will
+    not read the clone all end the evidence script in the same words, and
+    all stop the driver with one reason.
+  - *The evidence script says when the helper fails*, as with its file
+    missing. Its refusal for a clone with neither remote is word for word
+    what it was.
 
 ### Q01: a local path, with no pull request
 
@@ -400,6 +431,37 @@ Two things in the experimental adapter. Neither is live.
   the run was failed with the TypeError as its reason. A `gh` that cannot be
   started is now the answer each of those calls already took from a `gh`
   that printed nothing.
+
+Six more, found while landing the bare PR number. None is new with it,
+and it fixes none of them.
+
+- A run's folder is named for the project and the PR number, not the
+  repository. In one HUD tree and one project, `start acme/widget#7` and
+  then `start other/thing#7` answer with the first run: the second call
+  waits on the first one's evidence. A bare number makes this easier to
+  meet, as the same `start 7` from two clones. It needs its own regression
+  and fix.
+- With a PR named in full, a number beside it is the operator's question.
+  `start acme/widget#12 13` reviews PR 12 with `13` as the question, where
+  `SKILL.md`'s arguments read two PRs. Stopping there would also stop
+  `start acme/widget#12 3 retries is too few`, so it is the operator's to
+  decide.
+- The rule for a bare number reads no host. A remote on another forge is
+  cut to its last two path segments like any other, and the review then
+  asks `gh` about a repository of that name. `review-evidence.sh --pr N`
+  has always done so, and `start N` now does the same.
+- `review-evidence.sh --pr N` prints what it cut from the remote's URL in
+  its `cannot resolve PR` line and in the manifest. A URL it cannot cut is
+  printed whole, as with a trailing slash, and a cut can keep a password, as
+  in `https://user:secret@host/widget.git`. The live procedure always names
+  the PR in full, so it never has a URL there.
+- A PR named in full with a number past 9007199254740991 can be rounded,
+  and `start` then reviews another number. With 22 digits or more `start`
+  ends with exit 1 and no answer. A bare number that large stops.
+- `gh` exits 4 when it needs a login. The driver takes 0, 1 and 99 from it,
+  and a `gh` that could not be started. On a 4, `start` stops with the
+  reason `pr: exit 4` where there is a HUD tree, and ends with exit 1 and no
+  answer where there is none.
 
 ## For the operator to decide
 

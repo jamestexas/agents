@@ -172,9 +172,15 @@ printf '%q ' "$(basename "$0")" "${ARGS[@]}" > "$OUTDIR/replay.txt"; echo >> "$O
 if [ "$MODE" = pr ]; then
     if [[ "$PR" == */*#* ]]; then REPO="${PR%%#*}"; PR="${PR##*#}"; fi
     if [ -z "$REPO" ]; then
-        REPO="$(git -C "$REPO_DIR" remote get-url upstream 2>/dev/null || git -C "$REPO_DIR" remote get-url origin 2>/dev/null)" \
-            || die "no origin/upstream remote in $REPO_DIR"
-        REPO="$(echo "$REPO" | sed -E 's#\.git$##; s#.*[:/]([^/]+/[^/]+)$#\1#')"
+        # A bare number is a PR of this clone's repository: its upstream
+        # remote, else origin. pr-repo.sh holds that rule, and the driver's
+        # `start N` asks it too, so the two agree on what a number means.
+        repo_rc=0
+        REPO="$(bash "$HERE/pr-repo.sh" "$REPO_DIR" 2>/dev/null)" || repo_rc=$?
+        # Exit 1 is its answer that the clone has neither remote. Anything
+        # else is the helper itself failing, which is a different fault.
+        [ "$repo_rc" -le 1 ] || die "cannot read the remotes of $REPO_DIR: $HERE/pr-repo.sh failed (exit $repo_rc)"
+        [ "$repo_rc" -eq 0 ] || die "no origin/upstream remote in $REPO_DIR"
     fi
     # one GraphQL query for the shas
     # shellcheck disable=SC2016  # $o/$r/$n are GraphQL variables, not shell ones
